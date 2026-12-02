@@ -1,0 +1,91 @@
+---
+name: agenticket
+description: Manage local, git-friendly project tickets using the `agenticket` CLI binary (`.tickets/*.md`). Use whenever asked to create, file, check, pick up, claim, list, triage, or close local tickets for bugs, improvements, ideas, or tasks—or whenever you discover an out-of-scope bug or follow-up idea during work and want to leave a ticket for a fresh agent session.
+---
+
+# agenticket
+
+`agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
+
+Always prefer `--json` when reading or mutating tickets programmatically so output is structured and unambiguous.
+
+## Standard Categories & Priorities
+
+- `--type`: `bug`, `improvement`, `idea`, `task` (or any lowercase slug)
+- `--priority`: `critical`, `high`, `medium` (default), `low`
+- Statuses: `open`, `in_progress`, `done`, `cancelled`
+
+## Common Workflows
+
+### 1. Inspect open work at session start
+```bash
+agenticket stats --json
+agenticket list --available --json
+agenticket list --available --type bug --json
+agenticket list --available --type idea --json
+agenticket show <id> --json
+```
+Note: `list` and `show` are strictly read-only. If a previous agent's lease expired or its local PID died, `list --available` and `show` immediately report `"status": "open"`, `"available": true`, `"lease_expired": true` without dirtying git status.
+
+### 2. Create tickets (bugs, improvements, ideas, tasks)
+```bash
+agenticket add \
+  --type bug \
+  --priority high \
+  --title "Short actionable summary" \
+  --body "Reproduction steps, file paths, expected vs actual behavior" \
+  --tag parser,crash \
+  --by <your-agent-name> \
+  --json
+```
+Or pipe structured JSON on stdin:
+```bash
+printf '{"type":"idea","priority":"medium","title":"...","body":"...","tags":["ux"]}' \
+  | agenticket add --json
+```
+
+### 3. Claim a ticket with a realistic TTL lease
+Pick the highest-priority oldest available ticket atomically (safe under heavy concurrency):
+```bash
+agenticket claim --next --type bug --by <agent-id> --ttl 30m --pid $$ --json
+```
+Or claim a specific ticket:
+```bash
+agenticket claim <id> --by <agent-id> --ttl 1h --pid $$ --json
+```
+- **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
+- **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
+- Passing `--pid $$` lets other local agents detect a hard crash immediately instead of waiting for `--ttl` to expire.
+
+### 4. Extend lease, log progress, release, or finish
+- **Need more time?** Extend the lease before it expires:
+  ```bash
+  agenticket heartbeat <id> --by <agent-id> --token <claim_token> --ttl 45m --json
+  ```
+- **Leave a note / progress update:**
+  ```bash
+  agenticket comment <id> "Root cause isolated in src/foo.c" --by <agent-id> --json
+  ```
+- **Blocked, aborting, or hitting a usage limit?** Release cleanly so another agent can immediately pick up where you left off:
+  ```bash
+  agenticket release <id> --by <agent-id> --token <claim_token> \
+    --note "Blocked on X; partial notes in log" --json
+  ```
+- **Completed?** Mark done with a concise summary (include commit hash if committed):
+  ```bash
+  agenticket done <id> --by <agent-id> --token <claim_token> \
+    --note "Fixed in commit abc1234; tests pass" --json
+  ```
+
+### 5. Clean up expired leases on disk (optional, e.g. before committing)
+```bash
+agenticket reap --dry-run --json
+agenticket reap --json
+```
+
+## Guidelines for Agents
+
+1. **Always check if `agenticket` is installed** (`command -v agenticket`). If `.tickets/` does not exist yet and the user asks to create a ticket, `agenticket add` creates `.tickets/` automatically at the git root (or current directory).
+2. **Never edit `.tickets/*.md` manually** while other agents may be running; use the CLI so file locking and atomic renames prevent corruption.
+3. **Never silently abandon a claimed ticket.** If you cannot finish, call `agenticket release` with a brief note explaining what you tried or why you stopped.
+4. **Keep ticket bodies self-contained** (file paths, reproduction commands, acceptance criteria) so a brand-new agent with zero prior context can solve the ticket immediately.

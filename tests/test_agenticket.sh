@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN="${1:-./agenticket}"
+if [[ ! -x "$BIN" ]]; then
+  echo "FAIL: binary not executable: $BIN" >&2
+  exit 1
+fi
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+TMP="$(cd "$TMP" && pwd -P)"
+unset AGENTICKET_DIR AGENTICKET_AGENT
+
+PASS=0
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+pass() {
+  PASS=$((PASS + 1))
+  echo "PASS: $*"
+}
+
+json_field() {
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for k in sys.argv[1:]:
+    if k.isdigit():
+        d = d[int(k)]
+    else:
+        d = d[k]
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif d is None:
+    print("null")
+else:
+    print(d)
+' "$@"
+}
+
+expect_error() {
+  local output status=0
+  output="$("$BIN" "$@" --json 2>&1)" || status=$?
+  [[ "$status" == 1 ]] || fail "$*: expected exit 1, got $status"
+  [[ "$(printf '%s' "$output" | json_field ok)" == "false" ]] ||
+    fail "$*: expected a JSON error, got $output"
+}
+
+# 1. Init & .gitignore
+mkdir -p "$TMP/repo/sub/deep"
+(cd "$TMP/repo" && "$BIN" init --json) | python3 -m json.tool >/dev/null
+[[ -d "$TMP/repo/.tickets" ]] || fail "init did not create .tickets"
+[[ -f "$TMP/repo/.tickets/.gitignore" ]] || fail "init did not create .gitignore"
+pass "init creates .tickets and .gitignore"
+
+# 2. Add via flags and via piped JSON
+ID1="$(cd "$TMP/repo" && "$BIN" add --type bug --priority high --title 'Crash on "empty" input' --body $'Line 1\nLine 2\n\n## Log\nNot a real log' --tag parser,crash --by agent-1)"
+[[ "$ID1" == tk-* ]] || fail "unexpected id: $ID1"
+
+JSON2="$(cd "$TMP/repo/sub/deep" && printf '{"type":"idea","priority":"low","title":"Add dark mode \\u2713","body":"Nice to have\\nmultiline","tags":["ui","ux"],"by":"agent-2"}' | "$BIN" add --json)"
+ID2="$(printf '%s' "$JSON2" | json_field id)"
+[[ "$(printf '%s' "$JSON2" | json_field type)" == "idea" ]] || fail "json input type mismatch"
+[[ "$(printf '%s' "$JSON2" | json_field priority)" == "low" ]] || fail "json input priority mismatch"
+[[ "$(printf '%s' "$JSON2" | json_field tags 0)" == "ui" ]] || fail "json input tag mismatch"
+[[ -f "$TMP/repo/.tickets/$ID2.md" ]] || fail "upward discovery failed from sub/deep"
+
+ID3="$(cd "$TMP/repo" && "$BIN" add --type improvement --priority critical --title 'Speed up index' --by agent-1)"
+pass "add (flags, stdin JSON, upward discovery, special chars)"
+
+# 3. Show & body preservation with fake '## Log' inside body
+SHOW1="$(cd "$TMP/repo" && "$BIN" show "$ID1" --json)"
+[[ "$(printf '%s' "$SHOW1" | json_field title)" == 'Crash on "empty" input' ]] || fail "title mismatch"
+BODY1="$(printf '%s' "$SHOW1" | json_field body)"
+[[ "$BODY1" == *"Not a real log"* ]] || fail "body corrupted by ## Log inside body"
+pass "show preserves multiline body and quotes in JSON"
+
+# 4. List filtering and priority sorting (critical > high > low)
+LIST_ALL="$(cd "$TMP/repo" && "$BIN" list --json)"
+[[ "$(printf '%s' "$LIST_ALL" | json_field 0 id)" == "$ID3" ]] || fail "expected critical ticket first"
+[[ "$(printf '%s' "$LIST_ALL" | json_field 1 id)" == "$ID1" ]] || fail "expected high ticket second"
+[[ "$(printf '%s' "$LIST_ALL" | json_field 2 id)" == "$ID2" ]] || fail "expected low ticket third"
+
+LIST_BUGS="$(cd "$TMP/repo" && "$BIN" list --type bug --json)"
+BUG_COUNT="$(printf '%s' "$LIST_BUGS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+[[ "$BUG_COUNT" == "1" ]] || fail "expected 1 bug, got $BUG_COUNT"
+pass "list sorts by priority and filters by type"
+
+# 5. Claim --next, heartbeat, double-claim rejection
+CLAIMED="$(cd "$TMP/repo" && "$BIN" claim --next --by worker-a --ttl 30m --json)"
+CID="$(printf '%s' "$CLAIMED" | json_field id)"
+CTOK="$(printf '%s' "$CLAIMED" | json_field claim_token)"
+[[ "$CID" == "$ID3" ]] || fail "claim --next did not pick highest priority ($CID vs $ID3)"
+[[ -n "$CTOK" && "$CTOK" != "null" ]] || fail "missing claim_token"
+
+if (cd "$TMP/repo" && "$BIN" claim "$ID3" --by worker-b --json >/dev/null 2>&1); then
+  fail "second claim on active ticket should have failed"
+fi
+
+HB="$(cd "$TMP/repo" && "$BIN" heartbeat "$ID3" --by worker-a --token "$CTOK" --ttl 1h --json)"
+REM="$(printf '%s' "$HB" | json_field lease_remaining_sec)"
+(( REM > 3500 )) || fail "heartbeat did not extend TTL (remaining=$REM)"
+pass "claim --next, double-claim rejection, heartbeat"
+
+# 6. TTL expiration (lazy read-only detection + auto-reclaim + zombie protection)
+CLAIMED_SHORT="$(cd "$TMP/repo" && "$BIN" claim "$ID1" --by slow-agent --ttl 1s --json)"
+OLD_TOK="$(printf '%s' "$CLAIMED_SHORT" | json_field claim_token)"
+cp "$TMP/repo/.tickets/$ID1.md" "$TMP/before-expiry.md"
+
+sleep 2
+
+# Read-only show & list must report available=true, lease_expired=true WITHOUT modifying the file!
+SHOW_EXP="$(cd "$TMP/repo" && "$BIN" show "$ID1" --json)"
+[[ "$(printf '%s' "$SHOW_EXP" | json_field status)" == "open" ]] || fail "expired ticket effective status not open"
+[[ "$(printf '%s' "$SHOW_EXP" | json_field stored_status)" == "in_progress" ]] || fail "stored_status changed on read"
+[[ "$(printf '%s' "$SHOW_EXP" | json_field lease_expired)" == "true" ]] || fail "lease_expired should be true"
+[[ "$(printf '%s' "$SHOW_EXP" | json_field expired_reason)" == "lease_expired" ]] || fail "wrong expired_reason"
+cmp -s "$TMP/before-expiry.md" "$TMP/repo/.tickets/$ID1.md" || fail "show mutated file on disk!"
+
+(cd "$TMP/repo"
+  expect_error heartbeat "$ID1" --by slow-agent --token "$OLD_TOK"
+  expect_error done "$ID1" --by slow-agent --token "$OLD_TOK"
+)
+cmp -s "$TMP/before-expiry.md" "$TMP/repo/.tickets/$ID1.md" || fail "expired token mutated ticket"
+
+# Reusing an actor name must not let an old process work without the new token.
+RECLAIMED="$(cd "$TMP/repo" && "$BIN" claim --next --type bug --by slow-agent --ttl 30m --json)"
+[[ "$(printf '%s' "$RECLAIMED" | json_field id)" == "$ID1" ]] || fail "claim --next did not reclaim expired bug"
+NEW_TOK="$(printf '%s' "$RECLAIMED" | json_field claim_token)"
+[[ "$NEW_TOK" != "$OLD_TOK" ]] || fail "claim token was not rotated on reclaim"
+
+(cd "$TMP/repo"
+  expect_error done "$ID1" --by slow-agent --token "$OLD_TOK"
+  expect_error heartbeat "$ID1" --by slow-agent --token "$OLD_TOK"
+  expect_error done "$ID1" --by slow-agent
+  expect_error heartbeat "$ID1" --by slow-agent
+  expect_error release "$ID1"
+  expect_error cancel "$ID1"
+  expect_error reopen "$ID1" --force
+)
+
+DONE1="$(cd "$TMP/repo" && "$BIN" done "$ID1" --by slow-agent --token "$NEW_TOK" --json)"
+[[ "$(printf '%s' "$DONE1" | json_field status)" == "done" ]] || fail "done failed for valid owner"
+pass "TTL expiration (lazy read-only), auto-reclaim, zombie rejection, done"
+
+# 7. Dead local PID instant detection + reap
+(exit 0) &
+DEAD_PID=$!
+wait "$DEAD_PID"
+
+(cd "$TMP/repo" && "$BIN" claim "$ID2" --by crashed-agent --ttl 1h --pid "$DEAD_PID" --json >/dev/null)
+SHOW_PID="$(cd "$TMP/repo" && "$BIN" show "$ID2" --json)"
+[[ "$(printf '%s' "$SHOW_PID" | json_field lease_expired)" == "true" ]] || fail "dead PID not detected"
+[[ "$(printf '%s' "$SHOW_PID" | json_field expired_reason)" == "pid_dead" ]] || fail "expected pid_dead reason"
+
+REAP_DRY="$(cd "$TMP/repo" && "$BIN" reap --dry-run --json)"
+[[ "$(printf '%s' "$REAP_DRY" | json_field reaped)" == "1" ]] || fail "reap --dry-run count wrong"
+REAP_REAL="$(cd "$TMP/repo" && "$BIN" reap --json)"
+[[ "$(printf '%s' "$REAP_REAL" | json_field reaped)" == "1" ]] || fail "reap count wrong"
+SHOW_REAPED="$(cd "$TMP/repo" && "$BIN" show "$ID2" --json)"
+[[ "$(printf '%s' "$SHOW_REAPED" | json_field stored_status)" == "open" ]] || fail "reap did not reset stored_status to open"
+pass "dead local PID instant detection + reap"
+
+# Release, cancel, reopen, update, comment, stats
+(cd "$TMP/repo" && "$BIN" release "$ID3" --by worker-a --token "$CTOK" --note "need more info" --json >/dev/null)
+[[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "open" ]] || fail "release failed"
+(cd "$TMP/repo"
+  expect_error release "$ID1"
+  expect_error reopen "$ID3"
+)
+(cd "$TMP/repo" && "$BIN" update "$ID3" --priority medium --add-tag perf --json >/dev/null)
+(cd "$TMP/repo" && "$BIN" comment "$ID3" "Profiled hot loop" --by worker-a --json >/dev/null)
+(cd "$TMP/repo" && "$BIN" cancel "$ID3" --note "duplicate" --json >/dev/null)
+[[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "cancelled" ]] || fail "cancel failed"
+(cd "$TMP/repo" && "$BIN" reopen "$ID3" --note "actually needed" --json >/dev/null)
+[[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "open" ]] || fail "reopen failed"
+
+STATS="$(cd "$TMP/repo" && "$BIN" stats --json)"
+[[ "$(printf '%s' "$STATS" | json_field total)" == "3" ]] || fail "stats total mismatch"
+[[ "$(printf '%s' "$STATS" | json_field done)" == "1" ]] || fail "stats done mismatch"
+[[ "$(printf '%s' "$STATS" | json_field open)" == "2" ]] || fail "stats open mismatch"
+pass "release, update, comment, cancel, reopen, stats"
+
+# Outside Git, neither a parent store nor an empty .git directory overrides init.
+mkdir -p "$TMP/repo/standalone/.git" "$TMP/repo/standalone/src"
+(cd "$TMP/repo/standalone/src" && "$BIN" init >/dev/null)
+[[ -f "$TMP/repo/standalone/src/.tickets/.gitignore" ]] || fail "init reused an ancestor store outside Git"
+
+# A nested checkout must neither read nor write its parent's tickets.
+INNER="$TMP/repo/nested"
+mkdir -p "$INNER/src"
+git init -q --template= --separate-git-dir "$TMP/nested-git" "$INNER"
+(
+  cd "$INNER/src"
+  [[ "$("$BIN" list --json)" == '[]' ]] || fail "nested checkout read parent tickets"
+  INNER_ID="$("$BIN" add --title "Nested project")"
+  [[ -f "$INNER/.tickets/$INNER_ID.md" ]] || fail "first add missed nearest Git root"
+  INIT="$(AGENTICKET_DIR="$TMP/custom" "$BIN" init --json)"
+  [[ "$(printf '%s' "$INIT" | json_field dir)" == "$TMP/custom" ]] ||
+    fail "init ignored AGENTICKET_DIR"
+  [[ -f "$TMP/custom/.gitignore" ]] || fail "init did not create the configured store"
+  [[ ! -e "$INNER/src/.tickets" ]] || fail "init created a stray store"
+)
+git init -q --template= "$TMP/repo"
+(cd "$TMP/repo/sub/deep" && "$BIN" init --json) |
+  python3 -c 'import json, sys; assert json.load(sys.stdin)["dir"] == sys.argv[1]' "$TMP/repo/.tickets"
+expect_error --dir "$(printf '%04096d' 0)" list
+pass "discovery isolates nested Git projects and init respects the configured store"
+
+# A missing or misnamed file must not crash or redirect a write to another ticket.
+(
+  cd "$TMP/repo"
+  expect_error show tk-missing
+  expect_error comment tk-missing "not saved"
+  cp ".tickets/$ID3.md" .tickets/tk-copy.md
+  mkdir .tickets/tk-directory.md
+  expect_error comment tk-copy "not saved"
+  cmp -s ".tickets/$ID3.md" .tickets/tk-copy.md || fail "misnamed file changed the original"
+  [[ "$("$BIN" stats --json | json_field total)" == 3 ]] || fail "invalid entries affected stats"
+)
+pass "missing and misnamed ticket files are rejected safely"
+
+# The serialized tag line must round-trip all 32 tags at their maximum length.
+(
+  cd "$TMP/repo"
+  TAGS=""
+  for ((i = 0; i < 32; i++)); do
+    printf -v TAG '%02d%061d' "$i" 0
+    TAGS+="${TAGS:+,}$TAG"
+  done
+  TAGGED="$("$BIN" add --title "Many tags" --tag "$TAGS")"
+  "$BIN" comment "$TAGGED" "Rewrite the ticket" >/dev/null
+  "$BIN" show "$TAGGED" --json |
+    python3 -c 'import json, sys; assert json.load(sys.stdin)["tags"] == sys.argv[1].split(",")' "$TAGS"
+)
+pass "maximum tag list survives reading and rewriting"
+
+# Concurrency stress test: 40 parallel agents claiming 25 tickets
+STRESS="$TMP/stress"
+mkdir -p "$STRESS"
+"$BIN" init --dir "$STRESS/.tickets" >/dev/null
+for i in $(seq 1 25); do
+  "$BIN" --dir "$STRESS/.tickets" add --type task --title "Job $i" >/dev/null
+done
+
+RESULTS="$TMP/stress_results"
+mkdir -p "$RESULTS"
+PIDS=()
+for w in $(seq 1 40); do
+  (
+    set +e
+    out="$("$BIN" --dir "$STRESS/.tickets" claim --next --by "worker-$w" --ttl 10m --json 2>/dev/null)"
+    rc=$?
+    if [[ $rc -eq 0 ]]; then
+      printf '%s' "$out" | json_field id > "$RESULTS/$w.id"
+    elif [[ $rc -eq 2 ]]; then
+      echo "EMPTY" > "$RESULTS/$w.empty"
+    else
+      echo "ERR:$rc" > "$RESULTS/$w.err"
+    fi
+  ) &
+  PIDS+=($!)
+done
+for p in "${PIDS[@]}"; do wait "$p"; done
+
+ERR_FILES=( "$RESULTS"/*.err )
+if [[ -e "${ERR_FILES[0]}" ]]; then
+  fail "concurrency errors occurred: $(cat "${ERR_FILES[@]}")"
+fi
+
+CLAIMED_COUNT="$(ls "$RESULTS"/*.id 2>/dev/null | wc -l)"
+UNIQUE_COUNT="$(cat "$RESULTS"/*.id 2>/dev/null | sort -u | wc -l)"
+EMPTY_COUNT="$(ls "$RESULTS"/*.empty 2>/dev/null | wc -l)"
+
+[[ "$CLAIMED_COUNT" == "25" ]] || fail "expected 25 claims, got $CLAIMED_COUNT"
+[[ "$UNIQUE_COUNT" == "25" ]] || fail "duplicate ticket claimed! unique=$UNIQUE_COUNT total=$CLAIMED_COUNT"
+[[ "$EMPTY_COUNT" == "15" ]] || fail "expected 15 empty queue exits, got $EMPTY_COUNT"
+pass "concurrency stress test (40 parallel agents, 25 tickets, 0 collisions)"
+
+echo "ALL $PASS TESTS PASSED!"

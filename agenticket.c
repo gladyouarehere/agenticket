@@ -1,0 +1,3028 @@
+/*
+ * agenticket - Local, git-friendly, zero-dependency ticket CLI for AI agents.
+ *
+ * Storage: one Markdown file per ticket in .tickets/<id>.md with YAML-like
+ * key: value frontmatter and an append-only ## Log section.
+ * Concurrency: POSIX fcntl(F_SETLKW) file locking + atomic temp-file rename.
+ * Reliability: time-to-live (TTL) claim leases + optional same-host PID checks
+ * + claim tokens to prevent stale/crashed zombie agents from corrupting work.
+ *
+ * Build anywhere with a C99 compiler:
+ *   cc -std=c99 -O2 -Wall -Wextra -Werror agenticket.c -o agenticket
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define AGENTICKET_VERSION "0.1.0"
+#define DEFAULT_TTL_SEC    1800  /* 30 minutes */
+#define MAX_PATH_BUF       4096
+#define MAX_FIELD_LEN      512
+#define MAX_SMALL_LEN      128
+#define MAX_TAGS           32
+#define MAX_TAG_LEN        64
+
+/* ============================================================================
+ * Dynamic String Buffer
+ * ============================================================================ */
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} StrBuf;
+
+static void sb_init(StrBuf *sb) {
+    sb->data = NULL;
+    sb->len  = 0;
+    sb->cap  = 0;
+}
+
+static void sb_free(StrBuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len  = 0;
+    sb->cap  = 0;
+}
+
+static void sb_reserve(StrBuf *sb, size_t extra) {
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) return;
+    size_t new_cap = sb->cap ? sb->cap : 256;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            fprintf(stderr, "agenticket: out of memory\n");
+            exit(1);
+        }
+        new_cap *= 2;
+    }
+    char *p = realloc(sb->data, new_cap);
+    if (!p) {
+        fprintf(stderr, "agenticket: out of memory\n");
+        exit(1);
+    }
+    sb->data = p;
+    sb->cap  = new_cap;
+    if (sb->len == 0) sb->data[0] = '\0';
+}
+
+static void sb_append_mem(StrBuf *sb, const char *s, size_t n) {
+    sb_reserve(sb, n);
+    if (n > 0) memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append(StrBuf *sb, const char *s) {
+    if (!s) return;
+    sb_append_mem(sb, s, strlen(s));
+}
+
+static void sb_append_char(StrBuf *sb, char c) {
+    sb_reserve(sb, 1);
+    sb->data[sb->len++] = c;
+    sb->data[sb->len]   = '\0';
+}
+
+static void sb_append_json_str(StrBuf *sb, const char *s) {
+    sb_append_char(sb, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            switch (c) {
+                case '"':  sb_append(sb, "\\\""); break;
+                case '\\': sb_append(sb, "\\\\"); break;
+                case '\b': sb_append(sb, "\\b");  break;
+                case '\f': sb_append(sb, "\\f");  break;
+                case '\n': sb_append(sb, "\\n");  break;
+                case '\r': sb_append(sb, "\\r");  break;
+                case '\t': sb_append(sb, "\\t");  break;
+                default:
+                    if (c < 0x20) {
+                        char esc[8];
+                        snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
+                        sb_append(sb, esc);
+                    } else {
+                        sb_append_char(sb, (char)c);
+                    }
+                    break;
+            }
+        }
+    }
+    sb_append_char(sb, '"');
+}
+
+/* ============================================================================
+ * Utilities: Strings, Time, Duration, Random Hex
+ * ============================================================================ */
+
+static void copy_str(char *dst, size_t dst_size, const char *src) {
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_size) len = dst_size - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+/* Strip CR/LF and trim leading/trailing whitespace for single-line header fields. */
+static void sanitize_line(char *dst, size_t dst_size, const char *src) {
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    while (*src && isspace((unsigned char)*src)) src++;
+    size_t j = 0;
+    for (const char *p = src; *p && j + 1 < dst_size; p++) {
+        if (*p == '\r' || *p == '\n') {
+            if (j > 0 && dst[j - 1] != ' ') dst[j++] = ' ';
+        } else {
+            dst[j++] = *p;
+        }
+    }
+    while (j > 0 && isspace((unsigned char)dst[j - 1])) j--;
+    dst[j] = '\0';
+}
+
+static bool is_valid_slug(const char *s) {
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool is_valid_id(const char *id) {
+    if (!id || !*id) return false;
+    if (strlen(id) > 64) return false;
+    if (strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return false;
+    return is_valid_slug(id);
+}
+
+static void get_local_hostname(char *buf, size_t size) {
+    if (gethostname(buf, size) != 0) {
+        copy_str(buf, size, "unknown");
+        return;
+    }
+    buf[size - 1] = '\0';
+    sanitize_line(buf, size, buf);
+    if (!buf[0]) copy_str(buf, size, "unknown");
+}
+
+static void get_default_actor(char *buf, size_t size) {
+    const char *env = getenv("AGENTICKET_AGENT");
+    if (env && *env) {
+        sanitize_line(buf, size, env);
+        if (buf[0]) return;
+    }
+    env = getenv("USER");
+    if (!env || !*env) env = getenv("LOGNAME");
+    if (env && *env) {
+        sanitize_line(buf, size, env);
+        if (buf[0]) return;
+    }
+    copy_str(buf, size, "agent");
+}
+
+/* Howard Hinnant's civil date to days since 1970-01-01 (pure portable C99 UTC). */
+static int64_t days_from_civil(int y, unsigned m, unsigned d) {
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? (unsigned)-3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+static void format_iso8601(time_t t, char *buf, size_t size) {
+    if (t <= 0 || size == 0) {
+        if (size > 0) buf[0] = '\0';
+        return;
+    }
+    struct tm tm_utc;
+    if (!gmtime_r(&t, &tm_utc)) {
+        buf[0] = '\0';
+        return;
+    }
+    if (strftime(buf, size, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) {
+        buf[0] = '\0';
+    }
+}
+
+static time_t parse_iso8601(const char *s) {
+    if (!s || !*s) return 0;
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, sc = 0;
+    if (sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sc) != 6) {
+        return 0;
+    }
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 ||
+        mi < 0 || mi > 59 || sc < 0 || sc > 60) {
+        return 0;
+    }
+    int64_t days = days_from_civil(y, (unsigned)mo, (unsigned)d);
+    int64_t sec  = days * 86400LL + h * 3600LL + mi * 60LL + sc;
+    return (time_t)sec;
+}
+
+/* Parse durations like "30m", "1h", "1h30m", "90s", "2d", or plain seconds "600". */
+static bool parse_duration(const char *s, int64_t *out_sec) {
+    if (!s || !*s) return false;
+    const char *p = s;
+    int64_t total = 0;
+    bool any = false;
+
+    while (*p) {
+        if (!isdigit((unsigned char)*p)) return false;
+        int64_t val = 0;
+        while (isdigit((unsigned char)*p)) {
+            if (val > 1000000000LL) return false;
+            val = val * 10 + (*p - '0');
+            p++;
+        }
+        any = true;
+        int64_t mult = 1;
+        if (*p == '\0') {
+            mult = 1;
+        } else if (*p == 's' || *p == 'S') {
+            mult = 1;
+            p++;
+        } else if (*p == 'm' || *p == 'M') {
+            mult = 60;
+            p++;
+        } else if (*p == 'h' || *p == 'H') {
+            mult = 3600;
+            p++;
+        } else if (*p == 'd' || *p == 'D') {
+            mult = 86400;
+            p++;
+        } else {
+            return false;
+        }
+        total += val * mult;
+    }
+    if (!any || total <= 0) return false;
+    *out_sec = total;
+    return true;
+}
+
+static void format_duration_short(int64_t sec, char *buf, size_t size) {
+    if (sec < 0) sec = 0;
+    if (sec >= 86400 && sec % 86400 == 0) {
+        snprintf(buf, size, "%lldd", (long long)(sec / 86400));
+    } else if (sec >= 3600 && sec % 3600 == 0) {
+        snprintf(buf, size, "%lldh", (long long)(sec / 3600));
+    } else if (sec >= 60 && sec % 60 == 0) {
+        snprintf(buf, size, "%lldm", (long long)(sec / 60));
+    } else if (sec >= 3600) {
+        snprintf(buf, size, "%lldh%lldm", (long long)(sec / 3600), (long long)((sec % 3600) / 60));
+    } else if (sec >= 60) {
+        snprintf(buf, size, "%lldm%llds", (long long)(sec / 60), (long long)(sec % 60));
+    } else {
+        snprintf(buf, size, "%llds", (long long)sec);
+    }
+}
+
+static void random_hex(char *buf, size_t hex_len) {
+    static const char digits[] = "0123456789abcdef";
+    unsigned char raw[32];
+    size_t bytes_needed = (hex_len + 1) / 2;
+    if (bytes_needed > sizeof(raw)) bytes_needed = sizeof(raw);
+
+    bool got_rand = false;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t off = 0;
+        while (off < bytes_needed) {
+            ssize_t r = read(fd, raw + off, bytes_needed - off);
+            if (r <= 0) break;
+            off += (size_t)r;
+        }
+        close(fd);
+        if (off == bytes_needed) got_rand = true;
+    }
+    if (!got_rand) {
+        static uint64_t counter = 0;
+        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16) ^ (++counter * 0x9e3779b97f4a7c15ULL);
+        for (size_t i = 0; i < bytes_needed; i++) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            raw[i] = (unsigned char)((seed * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+    }
+    for (size_t i = 0; i < hex_len; i++) {
+        unsigned char b = raw[i / 2];
+        buf[i] = digits[(i % 2 == 0) ? (b >> 4) : (b & 0x0f)];
+    }
+    buf[hex_len] = '\0';
+}
+
+/* ============================================================================
+ * Ticket Data Model
+ * ============================================================================ */
+
+typedef enum {
+    STATUS_OPEN = 0,
+    STATUS_IN_PROGRESS,
+    STATUS_DONE,
+    STATUS_CANCELLED
+} TicketStatus;
+
+typedef enum {
+    PRIO_LOW = 0,
+    PRIO_MEDIUM,
+    PRIO_HIGH,
+    PRIO_CRITICAL
+} TicketPriority;
+
+typedef struct {
+    char           id[MAX_SMALL_LEN];
+    char           type[MAX_SMALL_LEN];
+    TicketStatus   status;
+    TicketPriority priority;
+    char           title[MAX_FIELD_LEN];
+    time_t         created_at;
+    time_t         updated_at;
+    char           created_by[MAX_SMALL_LEN];
+
+    /* Lease / claim state */
+    char           claimed_by[MAX_SMALL_LEN];
+    char           claimed_host[MAX_SMALL_LEN];
+    long           claimed_pid;
+    char           claim_token[MAX_SMALL_LEN];
+    time_t         claimed_at;
+    time_t         lease_until;
+
+    /* Tags */
+    char           tags[MAX_TAGS][MAX_TAG_LEN];
+    int            tag_count;
+
+    /* Content */
+    StrBuf         body;
+    StrBuf         log;
+
+    /* Computed (not persisted) */
+    bool           lease_expired;
+    char           expired_reason[32];
+} Ticket;
+
+static void ticket_init(Ticket *t) {
+    memset(t, 0, sizeof(*t));
+    copy_str(t->type, sizeof(t->type), "task");
+    t->status   = STATUS_OPEN;
+    t->priority = PRIO_MEDIUM;
+    sb_init(&t->body);
+    sb_init(&t->log);
+}
+
+static void ticket_free(Ticket *t) {
+    sb_free(&t->body);
+    sb_free(&t->log);
+}
+
+static const char *status_to_str(TicketStatus s) {
+    switch (s) {
+        case STATUS_OPEN:        return "open";
+        case STATUS_IN_PROGRESS: return "in_progress";
+        case STATUS_DONE:        return "done";
+        case STATUS_CANCELLED:   return "cancelled";
+    }
+    return "open";
+}
+
+static bool str_to_status(const char *s, TicketStatus *out) {
+    if (!s) return false;
+    if (strcmp(s, "open") == 0)        { *out = STATUS_OPEN;        return true; }
+    if (strcmp(s, "in_progress") == 0) { *out = STATUS_IN_PROGRESS; return true; }
+    if (strcmp(s, "done") == 0 || strcmp(s, "closed") == 0) {
+        *out = STATUS_DONE;
+        return true;
+    }
+    if (strcmp(s, "cancelled") == 0 || strcmp(s, "canceled") == 0) {
+        *out = STATUS_CANCELLED;
+        return true;
+    }
+    return false;
+}
+
+static const char *prio_to_str(TicketPriority p) {
+    switch (p) {
+        case PRIO_LOW:      return "low";
+        case PRIO_MEDIUM:   return "medium";
+        case PRIO_HIGH:     return "high";
+        case PRIO_CRITICAL: return "critical";
+    }
+    return "medium";
+}
+
+static bool str_to_prio(const char *s, TicketPriority *out) {
+    if (!s) return false;
+    if (strcmp(s, "low") == 0)      { *out = PRIO_LOW;      return true; }
+    if (strcmp(s, "medium") == 0 || strcmp(s, "med") == 0) {
+        *out = PRIO_MEDIUM;
+        return true;
+    }
+    if (strcmp(s, "high") == 0)     { *out = PRIO_HIGH;     return true; }
+    if (strcmp(s, "critical") == 0 || strcmp(s, "crit") == 0) {
+        *out = PRIO_CRITICAL;
+        return true;
+    }
+    return false;
+}
+
+static void ticket_add_tag(Ticket *t, const char *raw) {
+    if (!raw || !*raw) return;
+    char buf[MAX_TAG_LEN];
+    sanitize_line(buf, sizeof(buf), raw);
+    for (char *p = buf; *p; p++) {
+        *p = (char)tolower((unsigned char)*p);
+    }
+    if (!buf[0]) return;
+    for (int i = 0; i < t->tag_count; i++) {
+        if (strcmp(t->tags[i], buf) == 0) return;
+    }
+    if (t->tag_count < MAX_TAGS) {
+        copy_str(t->tags[t->tag_count++], MAX_TAG_LEN, buf);
+    }
+}
+
+static void ticket_add_tags_csv(Ticket *t, const char *csv) {
+    if (!csv) return;
+    const char *p = csv;
+    while (*p) {
+        while (isspace((unsigned char)*p)) p++;
+        const char *comma = strchr(p, ',');
+        char tmp[MAX_TAG_LEN];
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+        memcpy(tmp, p, len);
+        tmp[len] = '\0';
+        ticket_add_tag(t, tmp);
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+static void ticket_remove_tag(Ticket *t, const char *raw) {
+    if (!raw || !*raw) return;
+    char buf[MAX_TAG_LEN];
+    sanitize_line(buf, sizeof(buf), raw);
+    for (char *p = buf; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (int i = 0; i < t->tag_count; i++) {
+        if (strcmp(t->tags[i], buf) == 0) {
+            for (int j = i; j + 1 < t->tag_count; j++) {
+                copy_str(t->tags[j], MAX_TAG_LEN, t->tags[j + 1]);
+            }
+            t->tag_count--;
+            return;
+        }
+    }
+}
+
+static bool ticket_has_tag(const Ticket *t, const char *tag) {
+    if (!tag || !*tag) return false;
+    for (int i = 0; i < t->tag_count; i++) {
+        if (strcmp(t->tags[i], tag) == 0) return true;
+    }
+    return false;
+}
+
+static void ticket_clear_claim(Ticket *t) {
+    t->claimed_by[0]   = '\0';
+    t->claimed_host[0] = '\0';
+    t->claimed_pid     = 0;
+    t->claim_token[0]  = '\0';
+    t->claimed_at      = 0;
+    t->lease_until     = 0;
+}
+
+static void ticket_append_log(Ticket *t, time_t now, const char *actor, const char *msg) {
+    char ts[32];
+    format_iso8601(now, ts, sizeof(ts));
+    char clean_actor[MAX_SMALL_LEN];
+    char clean_msg[1024];
+    sanitize_line(clean_actor, sizeof(clean_actor), (actor && *actor) ? actor : "system");
+    sanitize_line(clean_msg, sizeof(clean_msg), msg ? msg : "");
+
+    if (t->log.len > 0 && t->log.data[t->log.len - 1] != '\n') {
+        sb_append_char(&t->log, '\n');
+    }
+    sb_append(&t->log, "- ");
+    sb_append(&t->log, ts);
+    sb_append(&t->log, " [");
+    sb_append(&t->log, clean_actor);
+    sb_append(&t->log, "] ");
+    sb_append(&t->log, clean_msg);
+    sb_append_char(&t->log, '\n');
+}
+
+/* Evaluate lazy expiration against current time and local PID liveness. */
+static void ticket_eval_lease(Ticket *t, time_t now, const char *local_host) {
+    t->lease_expired = false;
+    t->expired_reason[0] = '\0';
+
+    if (t->status != STATUS_IN_PROGRESS) return;
+
+    if (t->lease_until > 0 && now >= t->lease_until) {
+        t->lease_expired = true;
+        copy_str(t->expired_reason, sizeof(t->expired_reason), "lease_expired");
+        return;
+    }
+
+    if (t->claimed_pid > 0 && t->claimed_host[0] && local_host &&
+        strcmp(t->claimed_host, local_host) == 0) {
+        if (kill((pid_t)t->claimed_pid, 0) == -1 && errno == ESRCH) {
+            t->lease_expired = true;
+            copy_str(t->expired_reason, sizeof(t->expired_reason), "pid_dead");
+            return;
+        }
+    }
+}
+
+static TicketStatus ticket_effective_status(const Ticket *t) {
+    if (t->status == STATUS_IN_PROGRESS && t->lease_expired) {
+        return STATUS_OPEN;
+    }
+    return t->status;
+}
+
+static bool ticket_is_available(const Ticket *t) {
+    return ticket_effective_status(t) == STATUS_OPEN;
+}
+
+/* ============================================================================
+ * File I/O, Directory Discovery, POSIX Locking
+ * ============================================================================ */
+
+static bool path_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static bool is_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool ensure_dir(const char *path) {
+    if (is_dir(path)) return true;
+    char tmp[MAX_PATH_BUF];
+    copy_str(tmp, sizeof(tmp), path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (!is_dir(tmp) && mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                return false;
+            }
+            *p = '/';
+        }
+    }
+    if (!is_dir(tmp) && mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return true;
+}
+
+static bool write_file_atomic(const char *path, const char *data, size_t len) {
+    char tmp_path[MAX_PATH_BUF];
+    char rand_sfx[9];
+    random_hex(rand_sfx, 8);
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%s",
+                     path, (long)getpid(), rand_sfx);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return false;
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return false;
+
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    if (fsync(fd) != 0) {
+        /* fsync may fail with EINVAL on some virtual filesystems; tolerate only EINVAL */
+        if (errno != EINVAL) {
+            close(fd);
+            unlink(tmp_path);
+            return false;
+        }
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static bool read_entire_file(const char *path, StrBuf *out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        sb_append_mem(out, buf, n);
+    }
+    bool err = ferror(f) != 0;
+    fclose(f);
+    return !err;
+}
+
+static bool read_stdin_all(StrBuf *out) {
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+        sb_append_mem(out, buf, n);
+    }
+    return ferror(stdin) == 0;
+}
+
+static bool init_tickets_dir(const char *dir) {
+    if (!ensure_dir(dir)) return false;
+    char gi_path[MAX_PATH_BUF];
+    int n = snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", dir);
+    if (n < 0 || (size_t)n >= sizeof(gi_path)) return false;
+    if (!path_exists(gi_path)) {
+        const char *gi = ".lock\n*.tmp.*\n";
+        if (!write_file_atomic(gi_path, gi, strlen(gi))) return false;
+    }
+    return true;
+}
+
+/* Use the nearest store without crossing a Git root; init targets the project root. */
+static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_dir,
+                                size_t out_size, bool *existed) {
+    *existed = false;
+    const char *dir = opt_dir && *opt_dir ? opt_dir : getenv("AGENTICKET_DIR");
+    if (dir && *dir) {
+        int n = snprintf(out_dir, out_size, "%s", dir);
+        if (n < 0 || (size_t)n >= out_size) return false;
+        *existed = is_dir(out_dir);
+        return true;
+    }
+
+    char cwd[MAX_PATH_BUF];
+    if (!getcwd(cwd, sizeof(cwd))) return false;
+
+    char cur[MAX_PATH_BUF];
+    copy_str(cur, sizeof(cur), cwd);
+    for (;;) {
+        const char *prefix = cur[1] ? cur : "";
+        int n = snprintf(out_dir, out_size, "%s/.tickets", prefix);
+        if (n < 0 || (size_t)n >= out_size) return false;
+        if (!for_init && is_dir(out_dir)) {
+            *existed = true;
+            return true;
+        }
+
+        char git_path[MAX_PATH_BUF];
+        n = snprintf(git_path, sizeof(git_path), "%s/.git", prefix);
+        struct stat st;
+        if (n > 0 && (size_t)n < sizeof(git_path) && stat(git_path, &st) == 0) {
+            if (S_ISREG(st.st_mode)) return true; /* Linked worktree or submodule. */
+            if (S_ISDIR(st.st_mode) && (size_t)n + sizeof("/HEAD") <= sizeof(git_path)) {
+                memcpy(git_path + n, "/HEAD", sizeof("/HEAD"));
+                if (path_exists(git_path)) return true;
+            }
+        }
+
+        if (!cur[1]) break;
+        char *slash = strrchr(cur, '/');
+        slash[slash == cur ? 1 : 0] = '\0';
+    }
+
+    int n = snprintf(out_dir, out_size, "%s/.tickets", cwd[1] ? cwd : "");
+    return n >= 0 && (size_t)n < out_size;
+}
+
+static int acquire_lock(const char *dir) {
+    char lock_path[MAX_PATH_BUF];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/.lock", dir);
+    if (n < 0 || (size_t)n >= sizeof(lock_path)) return -1;
+    int fd = open(lock_path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return -1;
+
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type   = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start  = 0;
+    fl.l_len    = 0;
+
+    while (fcntl(fd, F_SETLKW, &fl) == -1) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void release_lock(int fd) {
+    if (fd < 0) return;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type   = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start  = 0;
+    fl.l_len    = 0;
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+}
+
+/* ============================================================================
+ * Ticket Markdown Serialization & Parsing
+ * ============================================================================ */
+
+static bool ticket_file_path(const char *dir, const char *id, char *out, size_t out_size) {
+    int n = snprintf(out, out_size, "%s/%s.md", dir, id);
+    return n > 0 && (size_t)n < out_size;
+}
+
+static void serialize_ticket(const Ticket *t, StrBuf *out) {
+    char ts[32];
+
+    sb_append(out, "---\n");
+    sb_append(out, "id: ");       sb_append(out, t->id); sb_append_char(out, '\n');
+    sb_append(out, "type: ");     sb_append(out, t->type); sb_append_char(out, '\n');
+    sb_append(out, "status: ");   sb_append(out, status_to_str(t->status)); sb_append_char(out, '\n');
+    sb_append(out, "priority: "); sb_append(out, prio_to_str(t->priority)); sb_append_char(out, '\n');
+    sb_append(out, "title: ");    sb_append(out, t->title); sb_append_char(out, '\n');
+
+    format_iso8601(t->created_at, ts, sizeof(ts));
+    sb_append(out, "created_at: "); sb_append(out, ts); sb_append_char(out, '\n');
+    format_iso8601(t->updated_at, ts, sizeof(ts));
+    sb_append(out, "updated_at: "); sb_append(out, ts); sb_append_char(out, '\n');
+
+    if (t->created_by[0]) {
+        sb_append(out, "created_by: "); sb_append(out, t->created_by); sb_append_char(out, '\n');
+    }
+    if (t->claimed_by[0]) {
+        sb_append(out, "claimed_by: "); sb_append(out, t->claimed_by); sb_append_char(out, '\n');
+    }
+    if (t->claimed_host[0]) {
+        sb_append(out, "claimed_host: "); sb_append(out, t->claimed_host); sb_append_char(out, '\n');
+    }
+    if (t->claimed_pid > 0) {
+        char pidbuf[32];
+        snprintf(pidbuf, sizeof(pidbuf), "%ld", t->claimed_pid);
+        sb_append(out, "claimed_pid: "); sb_append(out, pidbuf); sb_append_char(out, '\n');
+    }
+    if (t->claim_token[0]) {
+        sb_append(out, "claim_token: "); sb_append(out, t->claim_token); sb_append_char(out, '\n');
+    }
+    if (t->claimed_at > 0) {
+        format_iso8601(t->claimed_at, ts, sizeof(ts));
+        sb_append(out, "claimed_at: "); sb_append(out, ts); sb_append_char(out, '\n');
+    }
+    if (t->lease_until > 0) {
+        format_iso8601(t->lease_until, ts, sizeof(ts));
+        sb_append(out, "lease_until: "); sb_append(out, ts); sb_append_char(out, '\n');
+    }
+    if (t->tag_count > 0) {
+        sb_append(out, "tags: ");
+        for (int i = 0; i < t->tag_count; i++) {
+            if (i > 0) sb_append(out, ", ");
+            sb_append(out, t->tags[i]);
+        }
+        sb_append_char(out, '\n');
+    }
+    sb_append(out, "---\n");
+
+    if (t->body.len > 0) {
+        sb_append_char(out, '\n');
+        /* Trim trailing newlines from body for canonical git diffs */
+        size_t blen = t->body.len;
+        while (blen > 0 && (t->body.data[blen - 1] == '\n' || t->body.data[blen - 1] == '\r')) {
+            blen--;
+        }
+        sb_append_mem(out, t->body.data, blen);
+        sb_append_char(out, '\n');
+    }
+
+    if (t->log.len > 0) {
+        sb_append(out, "\n## Log\n");
+        sb_append_mem(out, t->log.data, t->log.len);
+        if (t->log.data[t->log.len - 1] != '\n') sb_append_char(out, '\n');
+    }
+}
+
+/* Check if text after "## Log\n" consists only of "- " log lines and blank lines. */
+static bool is_valid_log_section(const char *s) {
+    const char *p = s;
+    bool has_entry = false;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        if (len > 0) {
+            if (len < 2 || p[0] != '-' || p[1] != ' ') return false;
+            has_entry = true;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return has_entry;
+}
+
+static bool parse_ticket_content(const char *content, const char *id, Ticket *t) {
+    if (!content) return false;
+
+    const char *p = content;
+    if (strncmp(p, "---\n", 4) == 0) {
+        p += 4;
+    } else if (strncmp(p, "---\r\n", 5) == 0) {
+        p += 5;
+    } else {
+        return false;
+    }
+
+    /* Parse frontmatter lines until closing "---" */
+    bool found_end = false;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        size_t clean_len = (len > 0 && p[len - 1] == '\r') ? len - 1 : len;
+
+        if (clean_len == 3 && strncmp(p, "---", 3) == 0) {
+            p = nl ? nl + 1 : p + len;
+            found_end = true;
+            break;
+        }
+
+        const char *colon = memchr(p, ':', clean_len);
+        if (colon) {
+            size_t klen = (size_t)(colon - p);
+            char key[64];
+            if (klen < sizeof(key)) {
+                memcpy(key, p, klen);
+                key[klen] = '\0';
+                const char *vstart = colon + 1;
+                size_t vlen = clean_len - klen - 1;
+                while (vlen > 0 && (*vstart == ' ' || *vstart == '\t')) {
+                    vstart++;
+                    vlen--;
+                }
+                char val[MAX_TAGS * (MAX_TAG_LEN + 1)];
+                if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
+                memcpy(val, vstart, vlen);
+                val[vlen] = '\0';
+
+                if (strcmp(key, "id") == 0) {
+                    copy_str(t->id, sizeof(t->id), val);
+                } else if (strcmp(key, "type") == 0) {
+                    copy_str(t->type, sizeof(t->type), val);
+                } else if (strcmp(key, "status") == 0) {
+                    (void)str_to_status(val, &t->status);
+                } else if (strcmp(key, "priority") == 0) {
+                    (void)str_to_prio(val, &t->priority);
+                } else if (strcmp(key, "title") == 0) {
+                    copy_str(t->title, sizeof(t->title), val);
+                } else if (strcmp(key, "created_at") == 0) {
+                    t->created_at = parse_iso8601(val);
+                } else if (strcmp(key, "updated_at") == 0) {
+                    t->updated_at = parse_iso8601(val);
+                } else if (strcmp(key, "created_by") == 0) {
+                    copy_str(t->created_by, sizeof(t->created_by), val);
+                } else if (strcmp(key, "claimed_by") == 0) {
+                    copy_str(t->claimed_by, sizeof(t->claimed_by), val);
+                } else if (strcmp(key, "claimed_host") == 0) {
+                    copy_str(t->claimed_host, sizeof(t->claimed_host), val);
+                } else if (strcmp(key, "claimed_pid") == 0) {
+                    t->claimed_pid = strtol(val, NULL, 10);
+                } else if (strcmp(key, "claim_token") == 0) {
+                    copy_str(t->claim_token, sizeof(t->claim_token), val);
+                } else if (strcmp(key, "claimed_at") == 0) {
+                    t->claimed_at = parse_iso8601(val);
+                } else if (strcmp(key, "lease_until") == 0) {
+                    t->lease_until = parse_iso8601(val);
+                } else if (strcmp(key, "tags") == 0) {
+                    ticket_add_tags_csv(t, val);
+                }
+            }
+        }
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    if (!found_end || strcmp(t->id, id) != 0) return false;
+
+    /* Skip leading blank lines after frontmatter */
+    while (*p == '\r' || *p == '\n') p++;
+
+    /* Find the final "## Log\n" section if present and valid */
+    const char *log_hdr = NULL;
+    const char *scan = p;
+    while (*scan) {
+        if ((scan == p || scan[-1] == '\n') && strncmp(scan, "## Log\n", 7) == 0) {
+            if (is_valid_log_section(scan + 7)) {
+                log_hdr = scan;
+            }
+        }
+        const char *nl = strchr(scan, '\n');
+        if (!nl) break;
+        scan = nl + 1;
+    }
+
+    if (log_hdr) {
+        size_t blen = (size_t)(log_hdr - p);
+        while (blen > 0 && (p[blen - 1] == '\n' || p[blen - 1] == '\r')) blen--;
+        if (blen > 0) sb_append_mem(&t->body, p, blen);
+        sb_append(&t->log, log_hdr + 7);
+    } else {
+        size_t blen = strlen(p);
+        while (blen > 0 && (p[blen - 1] == '\n' || p[blen - 1] == '\r')) blen--;
+        if (blen > 0) sb_append_mem(&t->body, p, blen);
+    }
+
+    return true;
+}
+
+static bool load_ticket_file(const char *dir, const char *id, Ticket *t) {
+    ticket_init(t);
+    char path[MAX_PATH_BUF];
+    struct stat st;
+    if (!ticket_file_path(dir, id, path, sizeof(path)) ||
+        lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    StrBuf content;
+    sb_init(&content);
+    if (!read_entire_file(path, &content)) {
+        sb_free(&content);
+        return false;
+    }
+    bool ok = parse_ticket_content(content.data, id, t);
+    sb_free(&content);
+    return ok;
+}
+
+static bool save_ticket_file(const char *dir, const Ticket *t) {
+    char path[MAX_PATH_BUF];
+    if (!ticket_file_path(dir, t->id, path, sizeof(path))) return false;
+    StrBuf out;
+    sb_init(&out);
+    serialize_ticket(t, &out);
+    bool ok = write_file_atomic(path, out.data ? out.data : "", out.len);
+    sb_free(&out);
+    return ok;
+}
+
+/* Load all tickets in dir. Caller must free each ticket and the array. */
+static bool load_all_tickets(const char *dir, Ticket **out_list, size_t *out_count) {
+    *out_list  = NULL;
+    *out_count = 0;
+
+    DIR *d = opendir(dir);
+    if (!d) return false;
+
+    size_t cap = 16;
+    Ticket *list = malloc(cap * sizeof(Ticket));
+    if (!list) {
+        closedir(d);
+        return false;
+    }
+    size_t count = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nlen = strlen(name);
+        if (nlen <= 3 || strcmp(name + nlen - 3, ".md") != 0) continue;
+        char id[65];
+        if (nlen - 3 >= sizeof(id)) continue;
+        memcpy(id, name, nlen - 3);
+        id[nlen - 3] = '\0';
+        if (!is_valid_id(id)) continue;
+
+        Ticket t;
+        if (!load_ticket_file(dir, id, &t)) {
+            ticket_free(&t);
+            continue;
+        }
+        if (count == cap) {
+            cap *= 2;
+            Ticket *nl = realloc(list, cap * sizeof(Ticket));
+            if (!nl) {
+                ticket_free(&t);
+                for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+                free(list);
+                closedir(d);
+                return false;
+            }
+            list = nl;
+        }
+        list[count++] = t;
+    }
+    closedir(d);
+
+    *out_list  = list;
+    *out_count = count;
+    return true;
+}
+
+static int compare_tickets_priority(const void *a, const void *b) {
+    const Ticket *ta = (const Ticket *)a;
+    const Ticket *tb = (const Ticket *)b;
+    if (ta->priority != tb->priority) {
+        return (tb->priority > ta->priority) ? 1 : -1;
+    }
+    if (ta->created_at != tb->created_at) {
+        return (ta->created_at < tb->created_at) ? -1 : 1;
+    }
+    return strcmp(ta->id, tb->id);
+}
+
+/* ============================================================================
+ * Minimal Recursive-Descent JSON Input Parser (for `add --from-json`)
+ * ============================================================================ */
+
+typedef struct {
+    const char *p;
+} JsonParser;
+
+static void jp_skip_ws(JsonParser *jp) {
+    while (*jp->p == ' ' || *jp->p == '\t' || *jp->p == '\r' || *jp->p == '\n') {
+        jp->p++;
+    }
+}
+
+static void sb_append_utf8(StrBuf *sb, unsigned int cp) {
+    if (cp <= 0x7F) {
+        sb_append_char(sb, (char)cp);
+    } else if (cp <= 0x7FF) {
+        sb_append_char(sb, (char)(0xC0 | (cp >> 6)));
+        sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        sb_append_char(sb, (char)(0xE0 | (cp >> 12)));
+        sb_append_char(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        sb_append_char(sb, (char)(0xF0 | (cp >> 18)));
+        sb_append_char(sb, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        sb_append_char(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_append_char(sb, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool jp_parse_hex4(JsonParser *jp, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = hex_val(jp->p[i]);
+        if (h < 0) return false;
+        v = (v << 4) | (unsigned int)h;
+    }
+    jp->p += 4;
+    *out = v;
+    return true;
+}
+
+static bool jp_parse_string(JsonParser *jp, StrBuf *out) {
+    jp_skip_ws(jp);
+    if (*jp->p != '"') return false;
+    jp->p++;
+    while (*jp->p) {
+        char c = *jp->p++;
+        if (c == '"') return true;
+        if (c == '\\') {
+            char esc = *jp->p++;
+            switch (esc) {
+                case '"':  sb_append_char(out, '"');  break;
+                case '\\': sb_append_char(out, '\\'); break;
+                case '/':  sb_append_char(out, '/');  break;
+                case 'b':  sb_append_char(out, '\b'); break;
+                case 'f':  sb_append_char(out, '\f'); break;
+                case 'n':  sb_append_char(out, '\n'); break;
+                case 'r':  sb_append_char(out, '\r'); break;
+                case 't':  sb_append_char(out, '\t'); break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    if (!jp_parse_hex4(jp, &cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && jp->p[0] == '\\' && jp->p[1] == 'u') {
+                        jp->p += 2;
+                        unsigned int lo = 0;
+                        if (!jp_parse_hex4(jp, &lo)) return false;
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                    }
+                    sb_append_utf8(out, cp);
+                    break;
+                }
+                default: return false;
+            }
+        } else if ((unsigned char)c < 0x20) {
+            return false;
+        } else {
+            sb_append_char(out, c);
+        }
+    }
+    return false;
+}
+
+static bool jp_skip_value(JsonParser *jp, int depth) {
+    if (depth > 32) return false;
+    jp_skip_ws(jp);
+    char c = *jp->p;
+    if (c == '"') {
+        StrBuf tmp;
+        sb_init(&tmp);
+        bool ok = jp_parse_string(jp, &tmp);
+        sb_free(&tmp);
+        return ok;
+    } else if (c == '{') {
+        jp->p++;
+        jp_skip_ws(jp);
+        if (*jp->p == '}') { jp->p++; return true; }
+        for (;;) {
+            StrBuf k;
+            sb_init(&k);
+            bool ok = jp_parse_string(jp, &k);
+            sb_free(&k);
+            if (!ok) return false;
+            jp_skip_ws(jp);
+            if (*jp->p != ':') return false;
+            jp->p++;
+            if (!jp_skip_value(jp, depth + 1)) return false;
+            jp_skip_ws(jp);
+            if (*jp->p == ',') { jp->p++; continue; }
+            if (*jp->p == '}') { jp->p++; return true; }
+            return false;
+        }
+    } else if (c == '[') {
+        jp->p++;
+        jp_skip_ws(jp);
+        if (*jp->p == ']') { jp->p++; return true; }
+        for (;;) {
+            if (!jp_skip_value(jp, depth + 1)) return false;
+            jp_skip_ws(jp);
+            if (*jp->p == ',') { jp->p++; continue; }
+            if (*jp->p == ']') { jp->p++; return true; }
+            return false;
+        }
+    } else if (strncmp(jp->p, "true", 4) == 0) {
+        jp->p += 4;
+        return true;
+    } else if (strncmp(jp->p, "false", 5) == 0) {
+        jp->p += 5;
+        return true;
+    } else if (strncmp(jp->p, "null", 4) == 0) {
+        jp->p += 4;
+        return true;
+    } else if (c == '-' || isdigit((unsigned char)c)) {
+        if (*jp->p == '-') jp->p++;
+        if (!isdigit((unsigned char)*jp->p)) return false;
+        while (isdigit((unsigned char)*jp->p)) jp->p++;
+        if (*jp->p == '.') {
+            jp->p++;
+            if (!isdigit((unsigned char)*jp->p)) return false;
+            while (isdigit((unsigned char)*jp->p)) jp->p++;
+        }
+        if (*jp->p == 'e' || *jp->p == 'E') {
+            jp->p++;
+            if (*jp->p == '+' || *jp->p == '-') jp->p++;
+            if (!isdigit((unsigned char)*jp->p)) return false;
+            while (isdigit((unsigned char)*jp->p)) jp->p++;
+        }
+        return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char           type[MAX_SMALL_LEN];
+    bool           has_type;
+    TicketPriority priority;
+    bool           has_priority;
+    char           title[MAX_FIELD_LEN];
+    bool           has_title;
+    StrBuf         body;
+    bool           has_body;
+    char           by[MAX_SMALL_LEN];
+    bool           has_by;
+    char           tags[MAX_TAGS][MAX_TAG_LEN];
+    int            tag_count;
+} AddJsonInput;
+
+static bool parse_add_json(const char *src, AddJsonInput *in) {
+    memset(in, 0, sizeof(*in));
+    sb_init(&in->body);
+
+    JsonParser jp = { src };
+    jp_skip_ws(&jp);
+    if (*jp.p != '{') return false;
+    jp.p++;
+    jp_skip_ws(&jp);
+    if (*jp.p == '}') { jp.p++; return true; }
+
+    for (;;) {
+        StrBuf key;
+        sb_init(&key);
+        if (!jp_parse_string(&jp, &key)) {
+            sb_free(&key);
+            return false;
+        }
+        jp_skip_ws(&jp);
+        if (*jp.p != ':') {
+            sb_free(&key);
+            return false;
+        }
+        jp.p++;
+        jp_skip_ws(&jp);
+
+        const char *k = key.data ? key.data : "";
+        if (strcmp(k, "tags") == 0 && *jp.p == '[') {
+            jp.p++;
+            jp_skip_ws(&jp);
+            if (*jp.p == ']') {
+                jp.p++;
+            } else {
+                for (;;) {
+                    StrBuf tv;
+                    sb_init(&tv);
+                    if (!jp_parse_string(&jp, &tv)) {
+                        sb_free(&tv);
+                        sb_free(&key);
+                        return false;
+                    }
+                    if (in->tag_count < MAX_TAGS && tv.data && tv.data[0]) {
+                        sanitize_line(in->tags[in->tag_count++], MAX_TAG_LEN, tv.data);
+                    }
+                    sb_free(&tv);
+                    jp_skip_ws(&jp);
+                    if (*jp.p == ',') { jp.p++; continue; }
+                    if (*jp.p == ']') { jp.p++; break; }
+                    sb_free(&key);
+                    return false;
+                }
+            }
+        } else if ((strcmp(k, "title") == 0 || strcmp(k, "type") == 0 ||
+                    strcmp(k, "priority") == 0 || strcmp(k, "body") == 0 ||
+                    strcmp(k, "description") == 0 || strcmp(k, "by") == 0 ||
+                    strcmp(k, "created_by") == 0) && *jp.p == '"') {
+            StrBuf val;
+            sb_init(&val);
+            if (!jp_parse_string(&jp, &val)) {
+                sb_free(&val);
+                sb_free(&key);
+                return false;
+            }
+            const char *v = val.data ? val.data : "";
+            if (strcmp(k, "title") == 0) {
+                sanitize_line(in->title, sizeof(in->title), v);
+                in->has_title = true;
+            } else if (strcmp(k, "type") == 0) {
+                sanitize_line(in->type, sizeof(in->type), v);
+                in->has_type = true;
+            } else if (strcmp(k, "priority") == 0) {
+                if (!str_to_prio(v, &in->priority)) {
+                    sb_free(&val);
+                    sb_free(&key);
+                    return false;
+                }
+                in->has_priority = true;
+            } else if (strcmp(k, "body") == 0 || strcmp(k, "description") == 0) {
+                sb_free(&in->body);
+                sb_init(&in->body);
+                sb_append(&in->body, v);
+                in->has_body = true;
+            } else if (strcmp(k, "by") == 0 || strcmp(k, "created_by") == 0) {
+                sanitize_line(in->by, sizeof(in->by), v);
+                in->has_by = true;
+            }
+            sb_free(&val);
+        } else {
+            if (!jp_skip_value(&jp, 0)) {
+                sb_free(&key);
+                return false;
+            }
+        }
+
+        sb_free(&key);
+        jp_skip_ws(&jp);
+        if (*jp.p == ',') { jp.p++; continue; }
+        if (*jp.p == '}') { jp.p++; break; }
+        return false;
+    }
+
+    jp_skip_ws(&jp);
+    return *jp.p == '\0';
+}
+
+/* ============================================================================
+ * Output Formatting (JSON and Human-Readable Text)
+ * ============================================================================ */
+
+static void append_ticket_json(StrBuf *sb, const Ticket *t, time_t now, bool full) {
+    char ts[32];
+    char num[64];
+
+    sb_append_char(sb, '{');
+    sb_append(sb, "\"id\":");         sb_append_json_str(sb, t->id);
+    sb_append(sb, ",\"type\":");      sb_append_json_str(sb, t->type);
+    sb_append(sb, ",\"status\":");    sb_append_json_str(sb, status_to_str(ticket_effective_status(t)));
+    sb_append(sb, ",\"stored_status\":"); sb_append_json_str(sb, status_to_str(t->status));
+    sb_append(sb, ",\"available\":"); sb_append(sb, ticket_is_available(t) ? "true" : "false");
+    sb_append(sb, ",\"priority\":");  sb_append_json_str(sb, prio_to_str(t->priority));
+    sb_append(sb, ",\"title\":");     sb_append_json_str(sb, t->title);
+
+    format_iso8601(t->created_at, ts, sizeof(ts));
+    sb_append(sb, ",\"created_at\":"); sb_append_json_str(sb, ts);
+    format_iso8601(t->updated_at, ts, sizeof(ts));
+    sb_append(sb, ",\"updated_at\":"); sb_append_json_str(sb, ts);
+
+    sb_append(sb, ",\"created_by\":");
+    if (t->created_by[0]) sb_append_json_str(sb, t->created_by);
+    else sb_append(sb, "null");
+
+    sb_append(sb, ",\"claimed_by\":");
+    if (t->claimed_by[0]) sb_append_json_str(sb, t->claimed_by);
+    else sb_append(sb, "null");
+
+    if (full || t->claim_token[0]) {
+        sb_append(sb, ",\"claim_token\":");
+        if (t->claim_token[0]) sb_append_json_str(sb, t->claim_token);
+        else sb_append(sb, "null");
+    }
+
+    sb_append(sb, ",\"claimed_host\":");
+    if (t->claimed_host[0]) sb_append_json_str(sb, t->claimed_host);
+    else sb_append(sb, "null");
+
+    sb_append(sb, ",\"claimed_pid\":");
+    if (t->claimed_pid > 0) {
+        snprintf(num, sizeof(num), "%ld", t->claimed_pid);
+        sb_append(sb, num);
+    } else {
+        sb_append(sb, "null");
+    }
+
+    sb_append(sb, ",\"claimed_at\":");
+    if (t->claimed_at > 0) {
+        format_iso8601(t->claimed_at, ts, sizeof(ts));
+        sb_append_json_str(sb, ts);
+    } else {
+        sb_append(sb, "null");
+    }
+
+    sb_append(sb, ",\"lease_until\":");
+    if (t->lease_until > 0) {
+        format_iso8601(t->lease_until, ts, sizeof(ts));
+        sb_append_json_str(sb, ts);
+    } else {
+        sb_append(sb, "null");
+    }
+
+    sb_append(sb, ",\"lease_expired\":");
+    sb_append(sb, t->lease_expired ? "true" : "false");
+
+    sb_append(sb, ",\"expired_reason\":");
+    if (t->expired_reason[0]) sb_append_json_str(sb, t->expired_reason);
+    else sb_append(sb, "null");
+
+    sb_append(sb, ",\"lease_remaining_sec\":");
+    if (t->status == STATUS_IN_PROGRESS && !t->lease_expired && t->lease_until > now) {
+        snprintf(num, sizeof(num), "%lld", (long long)(t->lease_until - now));
+        sb_append(sb, num);
+    } else {
+        sb_append(sb, "0");
+    }
+
+    sb_append(sb, ",\"tags\":[");
+    for (int i = 0; i < t->tag_count; i++) {
+        if (i > 0) sb_append_char(sb, ',');
+        sb_append_json_str(sb, t->tags[i]);
+    }
+    sb_append_char(sb, ']');
+
+    if (full) {
+        sb_append(sb, ",\"body\":");
+        sb_append_json_str(sb, t->body.data ? t->body.data : "");
+        sb_append(sb, ",\"log\":[");
+        const char *p = t->log.data ? t->log.data : "";
+        bool first = true;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (len > 0 && p[len - 1] == '\r') len--;
+            if (len > 0) {
+                const char *line = p;
+                if (len >= 2 && line[0] == '-' && line[1] == ' ') {
+                    line += 2;
+                    len -= 2;
+                }
+                StrBuf entry;
+                sb_init(&entry);
+                sb_append_mem(&entry, line, len);
+                if (!first) sb_append_char(sb, ',');
+                sb_append_json_str(sb, entry.data ? entry.data : "");
+                sb_free(&entry);
+                first = false;
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        sb_append_char(sb, ']');
+    }
+
+    sb_append_char(sb, '}');
+}
+
+static void print_json_error(const char *msg) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":false,\"error\":");
+    sb_append_json_str(&sb, msg);
+    sb_append(&sb, "}\n");
+    fputs(sb.data, stderr);
+    sb_free(&sb);
+}
+
+static void print_error(bool as_json, const char *msg) {
+    if (as_json) {
+        print_json_error(msg);
+    } else {
+        fprintf(stderr, "agenticket: %s\n", msg);
+    }
+}
+
+static void print_ticket_row(const Ticket *t, time_t now) {
+    const char *eff = status_to_str(ticket_effective_status(t));
+    char extra[256];
+    extra[0] = '\0';
+
+    if (t->status == STATUS_IN_PROGRESS) {
+        if (t->lease_expired) {
+            snprintf(extra, sizeof(extra), " [EXPIRED:%s was:%s]",
+                     t->expired_reason, t->claimed_by);
+        } else {
+            char rem[32];
+            format_duration_short((int64_t)(t->lease_until - now), rem, sizeof(rem));
+            snprintf(extra, sizeof(extra), " [@%s ttl:%s]", t->claimed_by, rem);
+        }
+    }
+
+    printf("%-10s %-11s %-8s %-11s %s%s\n",
+           t->id, eff, prio_to_str(t->priority), t->type, t->title, extra);
+}
+
+static void print_ticket_full(const Ticket *t, time_t now) {
+    char ts[32];
+    printf("ID:       %s\n", t->id);
+    printf("Title:    %s\n", t->title);
+    printf("Type:     %s\n", t->type);
+    printf("Priority: %s\n", prio_to_str(t->priority));
+    if (t->lease_expired) {
+        printf("Status:   open (stored: in_progress, EXPIRED: %s)\n", t->expired_reason);
+    } else {
+        printf("Status:   %s\n", status_to_str(t->status));
+    }
+    format_iso8601(t->created_at, ts, sizeof(ts));
+    printf("Created:  %s", ts);
+    if (t->created_by[0]) printf(" by %s", t->created_by);
+    printf("\n");
+    format_iso8601(t->updated_at, ts, sizeof(ts));
+    printf("Updated:  %s\n", ts);
+
+    if (t->claimed_by[0]) {
+        format_iso8601(t->lease_until, ts, sizeof(ts));
+        printf("Claimed:  %s", t->claimed_by);
+        if (t->claimed_pid > 0) printf(" (pid=%ld@%s)", t->claimed_pid, t->claimed_host);
+        if (t->lease_expired) {
+            printf(" [EXPIRED at %s]\n", ts);
+        } else {
+            char rem[32];
+            format_duration_short((int64_t)(t->lease_until - now), rem, sizeof(rem));
+            printf(" until %s (%s left)\n", ts, rem);
+        }
+        if (t->claim_token[0]) {
+            printf("Token:    %s\n", t->claim_token);
+        }
+    }
+
+    if (t->tag_count > 0) {
+        printf("Tags:     ");
+        for (int i = 0; i < t->tag_count; i++) {
+            if (i > 0) printf(", ");
+            printf("%s", t->tags[i]);
+        }
+        printf("\n");
+    }
+
+    if (t->body.len > 0) {
+        printf("\n%s\n", t->body.data);
+    }
+    if (t->log.len > 0) {
+        printf("\nLog:\n%s", t->log.data);
+    }
+}
+
+/* ============================================================================
+ * Commands
+ * ============================================================================ */
+
+static void print_usage(void) {
+    printf(
+        "agenticket %s - local, git-friendly ticket CLI for AI agents\n\n"
+        "Usage:\n"
+        "  agenticket [--dir DIR] <command> [options]\n\n"
+        "Commands:\n"
+        "  init                           Initialize the project's .tickets/ directory\n"
+        "  add        [options]           Create a new ticket\n"
+        "  list       [options]           List tickets (default: open & in_progress)\n"
+        "  show       <id> [--json]       Show full ticket details\n"
+        "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
+        "  heartbeat  <id> [options]      Extend lease TTL on a claimed ticket (alias: renew)\n"
+        "  release    <id> [options]      Return a claimed ticket back to open\n"
+        "  done       <id> [options]      Mark a ticket done (alias: close)\n"
+        "  cancel     <id> [options]      Mark a ticket cancelled\n"
+        "  reopen     <id> [options]      Reopen a done/cancelled ticket\n"
+        "  update     <id> [options]      Update title, type, priority, body, or tags\n"
+        "  comment    <id> <msg>          Append a note to the ticket log\n"
+        "  reap       [--dry-run]         Reset expired/dead-PID leases to open on disk\n"
+        "  stats      [--json]            Show counts by status and type\n"
+        "  version                        Show version\n\n"
+        "Common options:\n"
+        "  --dir DIR                      Override .tickets directory (or AGENTICKET_DIR)\n"
+        "  --json                         Machine-readable JSON output\n"
+        "  --by ACTOR                     Actor/agent name (or AGENTICKET_AGENT env)\n"
+        "  --ttl DURATION                 Lease TTL: e.g. 15m, 1h, 90s, 2h30m (default: 30m)\n"
+        "  --pid PID                      Optional local PID for instant crash detection\n"
+        "  --token TOKEN                  Required to change or renew a claim unless forced\n",
+        AGENTICKET_VERSION);
+}
+
+static int cmd_init(const char *opt_dir, int argc, char **argv) {
+    bool as_json = false;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) as_json = true;
+        else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) opt_dir = argv[++i];
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket init [--dir DIR] [--json]\n");
+            return 0;
+        }
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed;
+    if (!resolve_tickets_dir(opt_dir, true, dir, sizeof(dir), &existed)) {
+        print_error(as_json, "could not resolve tickets directory");
+        return 1;
+    }
+
+    if (!init_tickets_dir(dir)) {
+        print_error(as_json, "failed to initialize tickets directory");
+        return 1;
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        sb_append(&sb, "{\"ok\":true,\"dir\":");
+        sb_append_json_str(&sb, dir);
+        sb_append(&sb, "}\n");
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("Initialized %s\n", dir);
+    }
+    return 0;
+}
+
+static int cmd_add(const char *opt_dir, int argc, char **argv) {
+    const char *type_arg  = NULL;
+    const char *prio_arg  = NULL;
+    const char *title_arg = NULL;
+    const char *body_arg  = NULL;
+    const char *by_arg    = NULL;
+    const char *json_arg  = NULL;
+    bool from_json        = false;
+    bool as_json          = false;
+    const char *tags_arg[MAX_TAGS];
+    int tag_arg_count = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket add --title TITLE [--type bug|improvement|idea|task]\n"
+                   "                      [--priority low|medium|high|critical] [--body TEXT|-]\n"
+                   "                      [--tag TAG]... [--by ACTOR] [--from-json] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if ((strcmp(argv[i], "--type") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+            type_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--priority") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            prio_arg = argv[++i];
+        } else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+            title_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--body") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc) {
+            body_arg = argv[++i];
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
+            if (tag_arg_count < MAX_TAGS) tags_arg[tag_arg_count++] = argv[++i];
+            else i++;
+        } else if (strcmp(argv[i], "--tags") == 0 && i + 1 < argc) {
+            if (tag_arg_count < MAX_TAGS) tags_arg[tag_arg_count++] = argv[++i];
+            else i++;
+        } else if (strcmp(argv[i], "--from-json") == 0) {
+            from_json = true;
+            if (i + 1 < argc && argv[i + 1][0] == '{') {
+                json_arg = argv[++i];
+            }
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+            if (i + 1 < argc && argv[i + 1][0] == '{') {
+                from_json = true;
+                json_arg = argv[++i];
+            }
+        } else if (argv[i][0] != '-' && !title_arg) {
+            title_arg = argv[i];
+        } else {
+            char err[256];
+            snprintf(err, sizeof(err), "unknown option: %s", argv[i]);
+            print_error(as_json, err);
+            return 1;
+        }
+    }
+
+    /* Ergonomics: if --json passed without --title and stdin is piped, read JSON from stdin. */
+    if (!from_json && as_json && !title_arg && !isatty(STDIN_FILENO)) {
+        from_json = true;
+    }
+
+    Ticket t;
+    ticket_init(&t);
+
+    if (from_json) {
+        StrBuf raw;
+        sb_init(&raw);
+        if (json_arg) {
+            sb_append(&raw, json_arg);
+        } else if (!read_stdin_all(&raw)) {
+            sb_free(&raw);
+            ticket_free(&t);
+            print_error(as_json, "failed to read JSON from stdin");
+            return 1;
+        }
+        AddJsonInput jin;
+        if (!parse_add_json(raw.data ? raw.data : "", &jin)) {
+            sb_free(&jin.body);
+            sb_free(&raw);
+            ticket_free(&t);
+            print_error(as_json, "invalid JSON input");
+            return 1;
+        }
+        sb_free(&raw);
+
+        if (jin.has_type && jin.type[0]) copy_str(t.type, sizeof(t.type), jin.type);
+        if (jin.has_priority) t.priority = jin.priority;
+        if (jin.has_title) copy_str(t.title, sizeof(t.title), jin.title);
+        if (jin.has_body && jin.body.data) sb_append(&t.body, jin.body.data);
+        if (jin.has_by) copy_str(t.created_by, sizeof(t.created_by), jin.by);
+        for (int i = 0; i < jin.tag_count; i++) ticket_add_tag(&t, jin.tags[i]);
+        sb_free(&jin.body);
+    }
+
+    if (type_arg) sanitize_line(t.type, sizeof(t.type), type_arg);
+    for (char *p = t.type; *p; p++) *p = (char)tolower((unsigned char)*p);
+    if (!is_valid_slug(t.type)) {
+        ticket_free(&t);
+        print_error(as_json, "invalid --type (use lowercase letters, digits, '-' or '_')");
+        return 1;
+    }
+
+    if (prio_arg) {
+        if (!str_to_prio(prio_arg, &t.priority)) {
+            ticket_free(&t);
+            print_error(as_json, "invalid --priority (use low, medium, high, critical)");
+            return 1;
+        }
+    }
+
+    if (title_arg) sanitize_line(t.title, sizeof(t.title), title_arg);
+    if (!t.title[0]) {
+        ticket_free(&t);
+        print_error(as_json, "missing required --title");
+        return 1;
+    }
+
+    if (body_arg) {
+        sb_free(&t.body);
+        sb_init(&t.body);
+        if (strcmp(body_arg, "-") == 0) {
+            if (!read_stdin_all(&t.body)) {
+                ticket_free(&t);
+                print_error(as_json, "failed to read body from stdin");
+                return 1;
+            }
+        } else {
+            sb_append(&t.body, body_arg);
+        }
+    }
+
+    for (int i = 0; i < tag_arg_count; i++) {
+        ticket_add_tags_csv(&t, tags_arg[i]);
+    }
+
+    if (by_arg) {
+        sanitize_line(t.created_by, sizeof(t.created_by), by_arg);
+    } else if (!t.created_by[0]) {
+        get_default_actor(t.created_by, sizeof(t.created_by));
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed)) {
+        ticket_free(&t);
+        print_error(as_json, "could not resolve tickets directory");
+        return 1;
+    }
+    if (!existed && !init_tickets_dir(dir)) {
+        ticket_free(&t);
+        print_error(as_json, "failed to create tickets directory");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        ticket_free(&t);
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    /* Generate unique collision-free ID */
+    bool got_id = false;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        char hex[9];
+        random_hex(hex, 6);
+        snprintf(t.id, sizeof(t.id), "tk-%s", hex);
+        char path[MAX_PATH_BUF];
+        if (!ticket_file_path(dir, t.id, path, sizeof(path))) break;
+        if (!path_exists(path)) {
+            got_id = true;
+            break;
+        }
+    }
+    if (!got_id) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "failed to generate unique ticket id");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    t.created_at = now;
+    t.updated_at = now;
+    t.status     = STATUS_OPEN;
+    ticket_append_log(&t, now, t.created_by, "created");
+
+    bool saved = save_ticket_file(dir, &t);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket file");
+        return 1;
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("%s\n", t.id);
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+static int cmd_list(const char *opt_dir, int argc, char **argv) {
+    const char *filter_type       = NULL;
+    const char *filter_tag        = NULL;
+    const char *filter_claimed_by = NULL;
+    bool has_status_filter        = false;
+    TicketStatus filter_status    = STATUS_OPEN;
+    bool has_prio_filter          = false;
+    TicketPriority filter_prio    = PRIO_MEDIUM;
+    bool only_available           = false;
+    bool only_expired             = false;
+    bool show_all                 = false;
+    bool as_json                  = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket list [--type TYPE] [--status open|in_progress|done|cancelled]\n"
+                   "                       [--available] [--expired] [--priority PRIO]\n"
+                   "                       [--tag TAG] [--claimed-by ACTOR] [--all] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if ((strcmp(argv[i], "--type") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+            filter_type = argv[++i];
+        } else if ((strcmp(argv[i], "--status") == 0 || strcmp(argv[i], "-s") == 0) && i + 1 < argc) {
+            if (!str_to_status(argv[++i], &filter_status)) {
+                print_error(as_json, "invalid --status");
+                return 1;
+            }
+            has_status_filter = true;
+        } else if ((strcmp(argv[i], "--priority") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            if (!str_to_prio(argv[++i], &filter_prio)) {
+                print_error(as_json, "invalid --priority");
+                return 1;
+            }
+            has_prio_filter = true;
+        } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
+            filter_tag = argv[++i];
+        } else if (strcmp(argv[i], "--claimed-by") == 0 && i + 1 < argc) {
+            filter_claimed_by = argv[++i];
+        } else if (strcmp(argv[i], "--available") == 0) {
+            only_available = true;
+        } else if (strcmp(argv[i], "--expired") == 0) {
+            only_expired = true;
+        } else if (strcmp(argv[i], "--all") == 0 || strcmp(argv[i], "-a") == 0) {
+            show_all = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else {
+            char err[256];
+            snprintf(err, sizeof(err), "unknown option: %s", argv[i]);
+            print_error(as_json, err);
+            return 1;
+        }
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed)) {
+        print_error(as_json, "could not resolve tickets directory");
+        return 1;
+    }
+    if (!existed) {
+        if (as_json) printf("[]\n");
+        return 0;
+    }
+
+    Ticket *list = NULL;
+    size_t count = 0;
+    if (!load_all_tickets(dir, &list, &count)) {
+        print_error(as_json, "failed to read tickets directory");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+
+    for (size_t i = 0; i < count; i++) {
+        ticket_eval_lease(&list[i], now, local_host);
+    }
+    qsort(list, count, sizeof(Ticket), compare_tickets_priority);
+
+    StrBuf out;
+    sb_init(&out);
+    if (as_json) sb_append_char(&out, '[');
+    bool first = true;
+
+    for (size_t i = 0; i < count; i++) {
+        Ticket *t = &list[i];
+        TicketStatus eff = ticket_effective_status(t);
+
+        if (only_available && !ticket_is_available(t)) continue;
+        if (only_expired && !t->lease_expired) continue;
+        if (has_status_filter && eff != filter_status) continue;
+        if (!has_status_filter && !only_available && !only_expired && !show_all) {
+            if (eff == STATUS_DONE || eff == STATUS_CANCELLED) continue;
+        }
+        if (filter_type && strcmp(t->type, filter_type) != 0) continue;
+        if (has_prio_filter && t->priority != filter_prio) continue;
+        if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
+        if (filter_claimed_by && strcmp(t->claimed_by, filter_claimed_by) != 0) continue;
+
+        if (as_json) {
+            if (!first) sb_append_char(&out, ',');
+            append_ticket_json(&out, t, now, false);
+            first = false;
+        } else {
+            print_ticket_row(t, now);
+        }
+    }
+
+    if (as_json) {
+        sb_append(&out, "]\n");
+        fputs(out.data, stdout);
+    }
+    sb_free(&out);
+
+    for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+    free(list);
+    return 0;
+}
+
+static int cmd_show(const char *opt_dir, int argc, char **argv) {
+    const char *id = NULL;
+    bool as_json = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket show <id> [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        }
+    }
+
+    if (!id || !is_valid_id(id)) {
+        print_error(as_json, "missing or invalid ticket id");
+        return 1;
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    Ticket t;
+    if (!load_ticket_file(dir, id, &t)) {
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+    ticket_eval_lease(&t, now, local_host);
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        print_ticket_full(&t, now);
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+static int cmd_claim(const char *opt_dir, int argc, char **argv) {
+    const char *id          = NULL;
+    bool pick_next          = false;
+    const char *by_arg      = NULL;
+    const char *ttl_arg     = NULL;
+    const char *filter_type = NULL;
+    const char *filter_tag  = NULL;
+    bool has_prio_filter    = false;
+    TicketPriority filter_prio = PRIO_MEDIUM;
+    long pid_arg            = 0;
+    bool force              = false;
+    bool as_json            = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket claim [<id> | --next] [--by ACTOR] [--ttl 30m] [--pid PID]\n"
+                   "                        [--type TYPE] [--priority PRIO] [--tag TAG]\n"
+                   "                        [--force] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--next") == 0) {
+            pick_next = true;
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--ttl") == 0 && i + 1 < argc) {
+            ttl_arg = argv[++i];
+        } else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
+            pid_arg = strtol(argv[++i], NULL, 10);
+        } else if ((strcmp(argv[i], "--type") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+            filter_type = argv[++i];
+        } else if ((strcmp(argv[i], "--priority") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            if (!str_to_prio(argv[++i], &filter_prio)) {
+                print_error(as_json, "invalid --priority");
+                return 1;
+            }
+            has_prio_filter = true;
+        } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
+            filter_tag = argv[++i];
+        } else if (strcmp(argv[i], "--force") == 0) {
+            force = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        } else {
+            char err[256];
+            snprintf(err, sizeof(err), "unknown option: %s", argv[i]);
+            print_error(as_json, err);
+            return 1;
+        }
+    }
+
+    if (!id && !pick_next) {
+        print_error(as_json, "specify a ticket <id> or --next");
+        return 1;
+    }
+    if (id && !is_valid_id(id)) {
+        print_error(as_json, "invalid ticket id");
+        return 1;
+    }
+
+    int64_t ttl_sec = DEFAULT_TTL_SEC;
+    if (ttl_arg) {
+        if (!parse_duration(ttl_arg, &ttl_sec)) {
+            print_error(as_json, "invalid --ttl duration (e.g. 30m, 1h, 90s)");
+            return 1;
+        }
+    }
+
+    char actor[MAX_SMALL_LEN];
+    if (by_arg) sanitize_line(actor, sizeof(actor), by_arg);
+    else get_default_actor(actor, sizeof(actor));
+
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    Ticket chosen;
+    ticket_init(&chosen);
+    bool found = false;
+
+    if (pick_next) {
+        Ticket *list = NULL;
+        size_t count = 0;
+        if (!load_all_tickets(dir, &list, &count)) {
+            release_lock(lock_fd);
+            ticket_free(&chosen);
+            print_error(as_json, "failed to read tickets");
+            return 1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            ticket_eval_lease(&list[i], now, local_host);
+        }
+        qsort(list, count, sizeof(Ticket), compare_tickets_priority);
+
+        for (size_t i = 0; i < count; i++) {
+            Ticket *t = &list[i];
+            if (!ticket_is_available(t)) continue;
+            if (filter_type && strcmp(t->type, filter_type) != 0) continue;
+            if (has_prio_filter && t->priority != filter_prio) continue;
+            if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
+
+            ticket_free(&chosen);
+            chosen = *t;
+            /* Transfer ownership out of list[i] */
+            sb_init(&t->body);
+            sb_init(&t->log);
+            found = true;
+            break;
+        }
+        for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+        free(list);
+
+        if (!found) {
+            release_lock(lock_fd);
+            ticket_free(&chosen);
+            print_error(as_json, "no available tickets");
+            return 2;
+        }
+    } else {
+        if (!load_ticket_file(dir, id, &chosen)) {
+            release_lock(lock_fd);
+            ticket_free(&chosen);
+            print_error(as_json, "ticket not found");
+            return 1;
+        }
+        ticket_eval_lease(&chosen, now, local_host);
+
+        if (!force) {
+            if (chosen.status == STATUS_DONE || chosen.status == STATUS_CANCELLED) {
+                release_lock(lock_fd);
+                ticket_free(&chosen);
+                print_error(as_json, "ticket is already closed (use --force or reopen)");
+                return 1;
+            }
+            if (chosen.status == STATUS_IN_PROGRESS && !chosen.lease_expired) {
+                char msg[256];
+                char ts[32];
+                format_iso8601(chosen.lease_until, ts, sizeof(ts));
+                snprintf(msg, sizeof(msg), "ticket already claimed by %s until %s (use --force to override)",
+                         chosen.claimed_by, ts);
+                release_lock(lock_fd);
+                ticket_free(&chosen);
+                print_error(as_json, msg);
+                return 1;
+            }
+        }
+    }
+
+    /* Record reclaim note if previous claim expired or was overridden */
+    if (chosen.status == STATUS_IN_PROGRESS && chosen.claimed_by[0]) {
+        char note[256];
+        if (chosen.lease_expired) {
+            snprintf(note, sizeof(note), "reclaimed: previous claim by %s expired (%s)",
+                     chosen.claimed_by, chosen.expired_reason);
+        } else {
+            snprintf(note, sizeof(note), "reclaimed: force-overrode active claim by %s",
+                     chosen.claimed_by);
+        }
+        ticket_append_log(&chosen, now, actor, note);
+    }
+
+    chosen.status      = STATUS_IN_PROGRESS;
+    chosen.updated_at  = now;
+    chosen.claimed_at  = now;
+    chosen.lease_until = now + (time_t)ttl_sec;
+    copy_str(chosen.claimed_by, sizeof(chosen.claimed_by), actor);
+    copy_str(chosen.claimed_host, sizeof(chosen.claimed_host), local_host);
+    chosen.claimed_pid = pid_arg > 0 ? pid_arg : 0;
+    random_hex(chosen.claim_token, 8);
+    chosen.lease_expired = false;
+    chosen.expired_reason[0] = '\0';
+
+    char dur[32];
+    format_duration_short(ttl_sec, dur, sizeof(dur));
+    char logmsg[256];
+    if (chosen.claimed_pid > 0) {
+        snprintf(logmsg, sizeof(logmsg), "claimed (ttl=%s, pid=%ld)", dur, chosen.claimed_pid);
+    } else {
+        snprintf(logmsg, sizeof(logmsg), "claimed (ttl=%s)", dur);
+    }
+    ticket_append_log(&chosen, now, actor, logmsg);
+
+    bool saved = save_ticket_file(dir, &chosen);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&chosen);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &chosen, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        print_ticket_full(&chosen, now);
+    }
+
+    ticket_free(&chosen);
+    return 0;
+}
+
+/* An actor name identifies a log entry, not a particular lease. */
+static bool verify_claim_owner(const Ticket *t, const char *token, bool force,
+                               char *err, size_t err_size) {
+    if (force) return true;
+    if (t->status == STATUS_IN_PROGRESS && t->lease_expired) {
+        snprintf(err, err_size, "claim has expired; reclaim the ticket first");
+        return false;
+    }
+    if (t->status == STATUS_IN_PROGRESS && (!token || !*token)) {
+        snprintf(err, err_size, "active claim requires --token (use --force to override)");
+        return false;
+    }
+    if (token && (t->status != STATUS_IN_PROGRESS || strcmp(t->claim_token, token) != 0)) {
+        snprintf(err, err_size, "claim token mismatch");
+        return false;
+    }
+    return true;
+}
+
+static int cmd_heartbeat(const char *opt_dir, int argc, char **argv) {
+    const char *id        = NULL;
+    const char *by_arg    = NULL;
+    const char *token_arg = NULL;
+    const char *ttl_arg   = NULL;
+    bool force            = false;
+    bool as_json          = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket heartbeat <id> [--by ACTOR] [--token TOKEN] [--ttl 30m] [--force] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            token_arg = argv[++i];
+        } else if (strcmp(argv[i], "--ttl") == 0 && i + 1 < argc) {
+            ttl_arg = argv[++i];
+        } else if (strcmp(argv[i], "--force") == 0) {
+            force = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        }
+    }
+
+    if (!id || !is_valid_id(id)) {
+        print_error(as_json, "missing or invalid ticket id");
+        return 1;
+    }
+
+    int64_t ttl_sec = DEFAULT_TTL_SEC;
+    if (ttl_arg && !parse_duration(ttl_arg, &ttl_sec)) {
+        print_error(as_json, "invalid --ttl duration");
+        return 1;
+    }
+
+    const char *actor_arg = by_arg ? by_arg : getenv("AGENTICKET_AGENT");
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    Ticket t;
+    if (!load_ticket_file(dir, id, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+
+    if (t.status != STATUS_IN_PROGRESS) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket is not in_progress");
+        return 1;
+    }
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+    ticket_eval_lease(&t, now, local_host);
+
+    char err[256];
+    if (!verify_claim_owner(&t, token_arg, force, err, sizeof(err))) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, err);
+        return 1;
+    }
+
+    t.updated_at  = now;
+    t.lease_until = now + (time_t)ttl_sec;
+    t.lease_expired = false;
+    t.expired_reason[0] = '\0';
+
+    char actor[MAX_SMALL_LEN];
+    if (actor_arg && *actor_arg) sanitize_line(actor, sizeof(actor), actor_arg);
+    else if (t.claimed_by[0]) copy_str(actor, sizeof(actor), t.claimed_by);
+    else get_default_actor(actor, sizeof(actor));
+
+    char dur[32];
+    format_duration_short(ttl_sec, dur, sizeof(dur));
+    char logmsg[128];
+    snprintf(logmsg, sizeof(logmsg), "heartbeat (ttl=%s)", dur);
+    ticket_append_log(&t, now, actor, logmsg);
+
+    bool saved = save_ticket_file(dir, &t);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        char ts[32];
+        format_iso8601(t.lease_until, ts, sizeof(ts));
+        printf("%s lease extended until %s\n", t.id, ts);
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+typedef enum {
+    TRANS_RELEASE = 0,
+    TRANS_DONE,
+    TRANS_CANCEL,
+    TRANS_REOPEN
+} TransitionKind;
+
+static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, char **argv) {
+    const char *id        = NULL;
+    const char *by_arg    = NULL;
+    const char *token_arg = NULL;
+    const char *note_arg  = NULL;
+    bool force            = false;
+    bool as_json          = false;
+
+    const char *cmd_name = (kind == TRANS_RELEASE) ? "release" :
+                           (kind == TRANS_DONE)    ? "done" :
+                           (kind == TRANS_CANCEL)  ? "cancel" : "reopen";
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket %s <id> [--by ACTOR] [--token TOKEN] [--note TEXT] [--force] [--json]\n",
+                   cmd_name);
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            token_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--note") == 0 || strcmp(argv[i], "-m") == 0 ||
+                    strcmp(argv[i], "--comment") == 0) && i + 1 < argc) {
+            note_arg = argv[++i];
+        } else if (strcmp(argv[i], "--force") == 0) {
+            force = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        }
+    }
+
+    if (!id || !is_valid_id(id)) {
+        print_error(as_json, "missing or invalid ticket id");
+        return 1;
+    }
+
+    const char *actor_arg = by_arg ? by_arg : getenv("AGENTICKET_AGENT");
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    Ticket t;
+    if (!load_ticket_file(dir, id, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+    ticket_eval_lease(&t, now, local_host);
+
+    char err[256];
+    if (!verify_claim_owner(&t, token_arg, force, err, sizeof(err))) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, err);
+        return 1;
+    }
+    if ((kind == TRANS_RELEASE && t.status != STATUS_IN_PROGRESS) ||
+        (kind == TRANS_REOPEN && t.status != STATUS_DONE && t.status != STATUS_CANCELLED)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, kind == TRANS_RELEASE ? "ticket is not in_progress" :
+                                                   "ticket is not done or cancelled");
+        return 1;
+    }
+
+    char actor[MAX_SMALL_LEN];
+    if (actor_arg && *actor_arg) sanitize_line(actor, sizeof(actor), actor_arg);
+    else get_default_actor(actor, sizeof(actor));
+
+    switch (kind) {
+        case TRANS_RELEASE:
+            t.status = STATUS_OPEN;
+            ticket_clear_claim(&t);
+            break;
+        case TRANS_DONE:
+            t.status = STATUS_DONE;
+            ticket_clear_claim(&t);
+            break;
+        case TRANS_CANCEL:
+            t.status = STATUS_CANCELLED;
+            ticket_clear_claim(&t);
+            break;
+        case TRANS_REOPEN:
+            t.status = STATUS_OPEN;
+            ticket_clear_claim(&t);
+            break;
+    }
+    t.updated_at = now;
+    t.lease_expired = false;
+    t.expired_reason[0] = '\0';
+
+    StrBuf logmsg;
+    sb_init(&logmsg);
+    sb_append(&logmsg, cmd_name);
+    if (note_arg && *note_arg) {
+        sb_append(&logmsg, ": ");
+        sb_append(&logmsg, note_arg);
+    }
+    ticket_append_log(&t, now, actor, logmsg.data);
+    sb_free(&logmsg);
+
+    bool saved = save_ticket_file(dir, &t);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("%s -> %s\n", t.id, status_to_str(t.status));
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+static int cmd_update(const char *opt_dir, int argc, char **argv) {
+    const char *id        = NULL;
+    const char *type_arg  = NULL;
+    const char *prio_arg  = NULL;
+    const char *title_arg = NULL;
+    const char *body_arg  = NULL;
+    const char *by_arg    = NULL;
+    const char *add_tags[MAX_TAGS];
+    int add_tag_count = 0;
+    const char *rm_tags[MAX_TAGS];
+    int rm_tag_count = 0;
+    bool as_json = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket update <id> [--title TITLE] [--type TYPE] [--priority PRIO]\n"
+                   "                         [--body TEXT|-] [--add-tag TAG] [--rm-tag TAG]\n"
+                   "                         [--by ACTOR] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if ((strcmp(argv[i], "--type") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+            type_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--priority") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            prio_arg = argv[++i];
+        } else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+            title_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--body") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc) {
+            body_arg = argv[++i];
+        } else if (strcmp(argv[i], "--add-tag") == 0 && i + 1 < argc) {
+            if (add_tag_count < MAX_TAGS) add_tags[add_tag_count++] = argv[++i];
+            else i++;
+        } else if (strcmp(argv[i], "--rm-tag") == 0 && i + 1 < argc) {
+            if (rm_tag_count < MAX_TAGS) rm_tags[rm_tag_count++] = argv[++i];
+            else i++;
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        }
+    }
+
+    if (!id || !is_valid_id(id)) {
+        print_error(as_json, "missing or invalid ticket id");
+        return 1;
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    Ticket t;
+    if (!load_ticket_file(dir, id, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+
+    if (type_arg) {
+        sanitize_line(t.type, sizeof(t.type), type_arg);
+        for (char *p = t.type; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (!is_valid_slug(t.type)) {
+            release_lock(lock_fd);
+            ticket_free(&t);
+            print_error(as_json, "invalid --type");
+            return 1;
+        }
+    }
+    if (prio_arg) {
+        if (!str_to_prio(prio_arg, &t.priority)) {
+            release_lock(lock_fd);
+            ticket_free(&t);
+            print_error(as_json, "invalid --priority");
+            return 1;
+        }
+    }
+    if (title_arg) {
+        sanitize_line(t.title, sizeof(t.title), title_arg);
+    }
+    if (body_arg) {
+        sb_free(&t.body);
+        sb_init(&t.body);
+        if (strcmp(body_arg, "-") == 0) {
+            if (!read_stdin_all(&t.body)) {
+                release_lock(lock_fd);
+                ticket_free(&t);
+                print_error(as_json, "failed to read body from stdin");
+                return 1;
+            }
+        } else {
+            sb_append(&t.body, body_arg);
+        }
+    }
+    for (int i = 0; i < add_tag_count; i++) ticket_add_tags_csv(&t, add_tags[i]);
+    for (int i = 0; i < rm_tag_count; i++) ticket_remove_tag(&t, rm_tags[i]);
+
+    char actor[MAX_SMALL_LEN];
+    if (by_arg) sanitize_line(actor, sizeof(actor), by_arg);
+    else get_default_actor(actor, sizeof(actor));
+
+    time_t now = time(NULL);
+    t.updated_at = now;
+    ticket_append_log(&t, now, actor, "updated");
+
+    bool saved = save_ticket_file(dir, &t);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+    ticket_eval_lease(&t, now, local_host);
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("Updated %s\n", t.id);
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+static int cmd_comment(const char *opt_dir, int argc, char **argv) {
+    const char *id     = NULL;
+    const char *by_arg = NULL;
+    const char *msg    = NULL;
+    bool as_json       = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket comment <id> <message> [--by ACTOR] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
+            by_arg = argv[++i];
+        } else if ((strcmp(argv[i], "--note") == 0 || strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
+            msg = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        } else if (argv[i][0] != '-') {
+            if (!id) id = argv[i];
+            else if (!msg) msg = argv[i];
+        }
+    }
+
+    if (!id || !is_valid_id(id) || !msg || !*msg) {
+        print_error(as_json, "usage: agenticket comment <id> <message>");
+        return 1;
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed) || !existed) {
+        print_error(as_json, "no .tickets directory found");
+        return 1;
+    }
+
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    Ticket t;
+    if (!load_ticket_file(dir, id, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+
+    char actor[MAX_SMALL_LEN];
+    if (by_arg) sanitize_line(actor, sizeof(actor), by_arg);
+    else get_default_actor(actor, sizeof(actor));
+
+    time_t now = time(NULL);
+    t.updated_at = now;
+    StrBuf note;
+    sb_init(&note);
+    sb_append(&note, "note: ");
+    sb_append(&note, msg);
+    ticket_append_log(&t, now, actor, note.data);
+    sb_free(&note);
+
+    bool saved = save_ticket_file(dir, &t);
+    release_lock(lock_fd);
+
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+    ticket_eval_lease(&t, now, local_host);
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("Comment added to %s\n", t.id);
+    }
+
+    ticket_free(&t);
+    return 0;
+}
+
+static int cmd_reap(const char *opt_dir, int argc, char **argv) {
+    bool dry_run = false;
+    bool as_json = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket reap [--dry-run] [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            dry_run = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        }
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed)) {
+        print_error(as_json, "could not resolve tickets directory");
+        return 1;
+    }
+    if (!existed) {
+        if (as_json) printf("{\"reaped\":0,\"tickets\":[]}\n");
+        else printf("Reaped 0 expired tickets\n");
+        return 0;
+    }
+
+    int lock_fd = dry_run ? -1 : acquire_lock(dir);
+    if (!dry_run && lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+
+    Ticket *list = NULL;
+    size_t count = 0;
+    if (!load_all_tickets(dir, &list, &count)) {
+        if (lock_fd >= 0) release_lock(lock_fd);
+        print_error(as_json, "failed to read tickets");
+        return 1;
+    }
+
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+
+    StrBuf ids_json;
+    sb_init(&ids_json);
+    sb_append_char(&ids_json, '[');
+    int reaped = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        Ticket *t = &list[i];
+        ticket_eval_lease(t, now, local_host);
+        if (!t->lease_expired) continue;
+
+        if (!dry_run) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "reaped: claim by %s expired (%s)",
+                     t->claimed_by[0] ? t->claimed_by : "unknown", t->expired_reason);
+            t->status     = STATUS_OPEN;
+            t->updated_at = now;
+            ticket_clear_claim(t);
+            ticket_append_log(t, now, "system", msg);
+            if (!save_ticket_file(dir, t)) {
+                continue;
+            }
+        }
+
+        if (reaped > 0) sb_append_char(&ids_json, ',');
+        sb_append_json_str(&ids_json, t->id);
+        reaped++;
+        if (!as_json) {
+            printf("%s %s (%s)\n", dry_run ? "would reap" : "reaped", t->id, t->expired_reason);
+        }
+    }
+    sb_append_char(&ids_json, ']');
+
+    if (lock_fd >= 0) release_lock(lock_fd);
+
+    if (as_json) {
+        printf("{\"reaped\":%d,\"dry_run\":%s,\"tickets\":%s}\n",
+               reaped, dry_run ? "true" : "false", ids_json.data);
+    } else if (reaped == 0) {
+        printf("Reaped 0 expired tickets\n");
+    }
+
+    sb_free(&ids_json);
+    for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+    free(list);
+    return 0;
+}
+
+typedef struct {
+    char name[MAX_SMALL_LEN];
+    int  open_count;
+    int  total_count;
+} TypeBucket;
+
+static int cmd_stats(const char *opt_dir, int argc, char **argv) {
+    bool as_json = false;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket stats [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
+        }
+    }
+
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    Ticket *list = NULL;
+    size_t count = 0;
+
+    if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed)) {
+        print_error(as_json, "could not resolve tickets directory");
+        return 1;
+    }
+    if (existed) {
+        if (!load_all_tickets(dir, &list, &count)) {
+            print_error(as_json, "failed to read tickets");
+            return 1;
+        }
+    }
+
+    time_t now = time(NULL);
+    char local_host[MAX_SMALL_LEN];
+    get_local_hostname(local_host, sizeof(local_host));
+
+    int c_open = 0, c_in_prog = 0, c_expired = 0, c_done = 0, c_cancel = 0;
+    TypeBucket types[64];
+    int type_count = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        Ticket *t = &list[i];
+        ticket_eval_lease(t, now, local_host);
+        TicketStatus eff = ticket_effective_status(t);
+        if (t->lease_expired) c_expired++;
+        switch (eff) {
+            case STATUS_OPEN:        c_open++;    break;
+            case STATUS_IN_PROGRESS: c_in_prog++; break;
+            case STATUS_DONE:        c_done++;    break;
+            case STATUS_CANCELLED:   c_cancel++;  break;
+        }
+
+        int idx = -1;
+        for (int j = 0; j < type_count; j++) {
+            if (strcmp(types[j].name, t->type) == 0) { idx = j; break; }
+        }
+        if (idx < 0 && type_count < 64) {
+            idx = type_count++;
+            copy_str(types[idx].name, sizeof(types[idx].name), t->type);
+            types[idx].open_count  = 0;
+            types[idx].total_count = 0;
+        }
+        if (idx >= 0) {
+            types[idx].total_count++;
+            if (eff == STATUS_OPEN) types[idx].open_count++;
+        }
+    }
+
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        char hdr[256];
+        snprintf(hdr, sizeof(hdr),
+                 "{\"total\":%zu,\"open\":%d,\"in_progress\":%d,\"expired\":%d,"
+                 "\"done\":%d,\"cancelled\":%d,\"by_type\":{",
+                 count, c_open, c_in_prog, c_expired, c_done, c_cancel);
+        sb_append(&sb, hdr);
+        for (int j = 0; j < type_count; j++) {
+            if (j > 0) sb_append_char(&sb, ',');
+            sb_append_json_str(&sb, types[j].name);
+            char counts[64];
+            snprintf(counts, sizeof(counts), ":{\"open\":%d,\"total\":%d}",
+                     types[j].open_count, types[j].total_count);
+            sb_append(&sb, counts);
+        }
+        sb_append(&sb, "}}\n");
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("Total:       %zu\n", count);
+        printf("Open:        %d (expired leases: %d)\n", c_open, c_expired);
+        printf("In progress: %d\n", c_in_prog);
+        printf("Done:        %d\n", c_done);
+        printf("Cancelled:   %d\n", c_cancel);
+        if (type_count > 0) {
+            printf("\nBy type:\n");
+            for (int j = 0; j < type_count; j++) {
+                printf("  %-14s open=%d total=%d\n",
+                       types[j].name, types[j].open_count, types[j].total_count);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+    free(list);
+    return 0;
+}
+
+/* ============================================================================
+ * Main Entry Point
+ * ============================================================================ */
+
+int main(int argc, char **argv) {
+    const char *opt_dir = NULL;
+    int i = 1;
+
+    while (i < argc && argv[i][0] == '-') {
+        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[i + 1];
+            i += 2;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage();
+            return 0;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("agenticket %s\n", AGENTICKET_VERSION);
+            return 0;
+        } else {
+            break;
+        }
+    }
+
+    if (i >= argc) {
+        print_usage();
+        return 1;
+    }
+
+    const char *cmd = argv[i];
+    int sub_argc    = argc - i - 1;
+    char **sub_argv = argv + i + 1;
+
+    if (strcmp(cmd, "init") == 0)      return cmd_init(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "add") == 0)       return cmd_add(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "list") == 0 || strcmp(cmd, "ls") == 0)
+                                       return cmd_list(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "show") == 0)      return cmd_show(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "claim") == 0)     return cmd_claim(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "heartbeat") == 0 || strcmp(cmd, "renew") == 0)
+                                       return cmd_heartbeat(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "release") == 0)   return cmd_transition(opt_dir, TRANS_RELEASE, sub_argc, sub_argv);
+    if (strcmp(cmd, "done") == 0 || strcmp(cmd, "close") == 0)
+                                       return cmd_transition(opt_dir, TRANS_DONE, sub_argc, sub_argv);
+    if (strcmp(cmd, "cancel") == 0)    return cmd_transition(opt_dir, TRANS_CANCEL, sub_argc, sub_argv);
+    if (strcmp(cmd, "reopen") == 0)    return cmd_transition(opt_dir, TRANS_REOPEN, sub_argc, sub_argv);
+    if (strcmp(cmd, "update") == 0)    return cmd_update(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "comment") == 0)   return cmd_comment(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "reap") == 0)      return cmd_reap(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "stats") == 0)     return cmd_stats(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "version") == 0)   { printf("agenticket %s\n", AGENTICKET_VERSION); return 0; }
+    if (strcmp(cmd, "help") == 0)      { print_usage(); return 0; }
+
+    fprintf(stderr, "agenticket: unknown command '%s' (run 'agenticket --help')\n", cmd);
+    return 1;
+}
