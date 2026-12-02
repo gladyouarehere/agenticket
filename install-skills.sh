@@ -13,6 +13,7 @@ set -euo pipefail
 #   - OpenCode           (~/.config/opencode/skills)
 #   - Cursor             (~/.cursor/skills)
 #   - Windsurf           (~/.codeium/windsurf/skills)
+#   - DeepSeek Harness   ($DSH_HOME/skills or ~/.dsh/skills)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_NAME="agenticket"
@@ -173,6 +174,19 @@ fi
 detected=false
 if has_cmd windsurf || [[ -d "$HOME/.codeium/windsurf" ]]; then detected=true; fi
 if check_and_run "Windsurf" "$HOME/.codeium/windsurf/skills" "$detected"; then
+  INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+fi
+
+# 10. DeepSeek Harness (dsh)
+dsh_home=${DSH_HOME-}
+if [[ "$dsh_home" != *[![:space:]]* ]]; then dsh_home="$HOME/.dsh"; fi
+case "$dsh_home" in
+  '~') dsh_home="$HOME" ;;
+  '~/'*|'~\'*) dsh_home="$HOME/${dsh_home:2}" ;;
+esac
+detected=false
+if has_cmd dsh || [[ -d "$dsh_home" ]]; then detected=true; fi
+if check_and_run "DeepSeek Harness" "$dsh_home/skills" "$detected"; then
   INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
 fi
 

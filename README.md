@@ -77,5 +77,6 @@ agenticket reap --json
 - Pi (`~/.pi/agent/skills`)
 - OpenCode (`~/.config/opencode/skills`)
 - Cursor & Windsurf (if present)
+- DeepSeek Harness (`$DSH_HOME/skills` or `~/.dsh/skills` by default)
 
 Options: `--symlink` (default), `--copy`, `--all`, `--dry-run`, `--uninstall`.
