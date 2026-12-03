@@ -2243,6 +2243,7 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
     }
     if (!existed) {
         if (as_json) printf("[]\n");
+        else if (isatty(STDOUT_FILENO)) puts("0 tickets");
         return 0;
     }
 
@@ -2265,7 +2266,7 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
     StrBuf out;
     sb_init(&out);
     if (as_json) sb_append_char(&out, '[');
-    bool first = true;
+    size_t shown = 0;
 
     for (size_t i = 0; i < count; i++) {
         Ticket *t = &list[i];
@@ -2282,17 +2283,19 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
         if (filter_claimed_by && strcmp(t->claimed_by, filter_claimed_by) != 0) continue;
 
         if (as_json) {
-            if (!first) sb_append_char(&out, ',');
+            if (shown) sb_append_char(&out, ',');
             append_ticket_json(&out, t, now, false);
-            first = false;
         } else {
             print_ticket_row(t, now);
         }
+        shown++;
     }
 
     if (as_json) {
         sb_append(&out, "]\n");
         fputs(out.data, stdout);
+    } else if (isatty(STDOUT_FILENO)) {
+        printf("%zu ticket%s\n", shown, shown == 1 ? "" : "s");
     }
     sb_free(&out);
 

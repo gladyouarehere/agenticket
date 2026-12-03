@@ -10,7 +10,10 @@ tk-aee4eb  open        high     bug         Login accepts expired tokens
 tk-c9eb62  open        high     bug         Upload handler never closes the file
 tk-ec8d54  open        medium   bug         CSV export drops the last row
 tk-19ce01  open        low      bug         Search ignores accented characters
+4 tickets
 ```
+
+The count reflects the current filters. It appears only in the terminal, never in piped output or `--json`.
 
 Then tell one agent, or several at once, "Fix the next ticket." Each one claims a different ticket, fixes it and closes it:
 

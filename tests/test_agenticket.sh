@@ -120,6 +120,8 @@ LIST_ALL="$(cd "$TMP/repo" && "$BIN" list --json)"
 LIST_BUGS="$(cd "$TMP/repo" && "$BIN" list --type bug --json)"
 BUG_COUNT="$(printf '%s' "$LIST_BUGS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 [[ "$BUG_COUNT" == "1" ]] || fail "expected 1 bug, got $BUG_COUNT"
+ROWS="$(cd "$TMP/repo" && "$BIN" list --type bug)"
+[[ "$ROWS" == "$ID1 "* && "$ROWS" != *$'\n'* ]] || fail "piped list must contain only ticket rows"
 pass "list sorts by priority and filters by type"
 overview_matches "$TMP/repo"
 
