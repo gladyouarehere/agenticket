@@ -86,7 +86,7 @@ agenticket reap --json
 ## Guidelines for Agents
 
 1. **Always check if `agenticket` is installed** (`command -v agenticket`). If `.tickets/` does not exist yet and the user asks to create a ticket, `agenticket add` creates `.tickets/` automatically at the git root (or current directory).
-2. **Never edit `.tickets/*.md` manually** while other agents may be running; use the CLI so file locking and atomic renames prevent corruption.
+2. **Never edit `.tickets/*.md` manually.** Use the `agenticket` CLI for every ticket change.
 3. **Never silently abandon a claimed ticket.** If you cannot finish, call `agenticket release` with a brief note explaining what you tried or why you stopped.
 4. **Keep ticket bodies self-contained** (file paths, reproduction commands, acceptance criteria) so a brand-new agent with zero prior context can solve the ticket immediately.
 5. **Write paths relative to the project root** (`src/foo.c`, `tests/run.sh`), never `/home/<user>/project/src/foo.c`. Tickets are committed: a teammate's agent must be able to open the path on another machine, and an absolute path leaks your username and directory layout. On save, the CLI makes absolute paths under the project root relative and turns `$HOME/...` into `~/...`. It cannot catch every form (symlinked paths, other users' homes), so write paths relative yourself.
