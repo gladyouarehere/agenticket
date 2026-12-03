@@ -2,55 +2,50 @@
 
 A ticket CLI for coding agents. Tickets are Markdown files in your repo, and the included skill teaches your agent the commands.
 
-You tell your agent "That flaky test isn't part of this task, leave a ticket for it." It runs:
-
-```console
-$ agenticket add --by claude --type bug --priority high \
-    --title "test_upload fails about 1 in 10 runs" \
-    --body "Seen in CI on main. Likely the fixed sleep in tests/test_upload.py:41."
-tk-f7cce5
-```
-
-Later, in a fresh session, you say "Work on the next ticket."
+Tell your agent "Analyze this codebase and leave a ticket for every bug you find." A few minutes later:
 
 ```console
 $ agenticket list
-tk-f7cce5  open        high     bug         test_upload fails about 1 in 10 runs
-tk-415d61  open        medium   idea        Cache parsed config between runs
-
-$ agenticket claim --next --by codex
-ID:       tk-f7cce5
-Title:    test_upload fails about 1 in 10 runs
-...
-Claimed:  codex until 2026-12-04T09:44:10Z (30m left)
-Token:    b289c120
-...
-
-$ agenticket done tk-f7cce5 --by codex --token b289c120 --note "Replaced the sleep with polling, fixed in 4e1d2c0"
-tk-f7cce5 -> done
+tk-aee4eb  open        high     bug         Login accepts expired tokens
+tk-c9eb62  open        high     bug         Upload handler never closes the file
+tk-ec8d54  open        medium   bug         CSV export drops the last row
+tk-19ce01  open        low      bug         Search ignores accented characters
 ```
 
-The ticket is a plain file that gets committed with the fix:
+Then tell one agent, or several at once, "Fix the next ticket." Each one claims a different ticket, fixes it and closes it:
 
 ```console
-$ cat .tickets/tk-f7cce5.md
+$ agenticket claim --next --by claude
+ID:       tk-aee4eb
+Title:    Login accepts expired tokens
+...
+Token:    8caf5bca
+...
+
+$ agenticket done tk-aee4eb --by claude --token 8caf5bca --note "Fixed in 4e1d2c0"
+tk-aee4eb -> done
+```
+
+Each ticket is a plain Markdown file that gets committed with your code, here `.tickets/tk-aee4eb.md`:
+
+```markdown
 ---
-id: tk-f7cce5
+id: tk-aee4eb
 type: bug
 status: done
 priority: high
-title: test_upload fails about 1 in 10 runs
-created_at: 2026-12-03T16:02:51Z
-updated_at: 2026-12-04T09:31:47Z
+title: Login accepts expired tokens
+created_at: 2026-12-03T14:02:51Z
+updated_at: 2026-12-03T14:38:47Z
 created_by: claude
 ---
 
-Seen in CI on main. Likely the fixed sleep in tests/test_upload.py:41.
+src/auth/session.ts:88 never checks the exp claim, so old tokens still work.
 
 ## Log
-- 2026-12-03T16:02:51Z [claude] created
-- 2026-12-04T09:14:10Z [codex] claimed (ttl=30m)
-- 2026-12-04T09:31:47Z [codex] done: Replaced the sleep with polling, fixed in 4e1d2c0
+- 2026-12-03T14:02:51Z [claude] created
+- 2026-12-03T14:20:10Z [claude] claimed (ttl=30m)
+- 2026-12-03T14:38:47Z [claude] done: Fixed in 4e1d2c0
 ```
 
 ## Install
