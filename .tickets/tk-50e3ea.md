@@ -1,11 +1,11 @@
 ---
 id: tk-50e3ea
 type: improvement
-status: open
+status: done
 priority: medium
 title: Document repo-relative path and no-PII rules in SKILL.md and README.md
 created_at: 2026-12-03T00:15:42Z
-updated_at: 2026-12-03T00:15:42Z
+updated_at: 2026-12-03T01:12:33Z
 created_by: agent
 tags: docs, skill, portability
 ---
@@ -26,3 +26,5 @@ Even with CLI-level guardrails, AI agents reading `skill/agenticket/SKILL.md` sh
 
 ## Log
 - 2026-12-03T00:15:42Z [agent] created
+- 2026-12-03T01:05:51Z [claude-code] claimed (ttl=2h)
+- 2026-12-03T01:12:33Z [claude-code] done: SKILL.md now asks for repo-relative paths and no machine-local details, and no longer recommends --pid $$ (shipped in 141e118). README rewritten around a short agent session; it documents the path rewriting, anonymous default actor, hashed host and re-running install-skills.sh after --copy.

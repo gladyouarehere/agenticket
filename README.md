@@ -1,82 +1,81 @@
 # agenticket
 
-A tiny, zero-dependency, git-friendly local ticket CLI built in pure C99 for AI agents.
+A ticket CLI for coding agents. Tickets are Markdown files in your repo, and the included skill teaches your agent the commands.
 
-- **Single C99 file, zero external dependencies:** `cc -std=c99 -O2 agenticket.c -o agenticket` (~85 KB binary).
-- **Git-friendly storage:** One human-readable Markdown file per ticket in `.tickets/<id>.md` with collision-free random IDs (`tk-7a3f9c`) and clean diffs.
-- **No daemon required:** Stateless CLI like `grep`.
-- **Safe for parallel & crashing agents:**
-  - POSIX `fcntl(F_SETLKW)` locking + atomic temp-file `rename()` so hundreds of agents can call `claim --next` simultaneously with zero collisions.
-  - **TTL leases (`--ttl 30m`, `1h`, etc.):** If an agent crashes or stops, its lease expires automatically. `list`/`show` detect expiration without writing, and `claim` atomically reclaims expired tickets.
-  - **Optional same-host PID check (`--pid $$`):** Immediately detects exited local processes without waiting for TTL expiration.
-  - **Fencing tokens (`--token`):** `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. An expired token cannot renew or complete a claim. Use `--force` only to deliberately override a lease.
-- **JSON in & out:** `--json` supported on every command, plus piped JSON input on `add`.
+You tell your agent "That flaky test isn't part of this task, leave a ticket for it." It runs:
 
-## Build & Install
-
-Build on a POSIX system with `make` and a C99 compiler. The test script also uses Bash, Python 3 and Git.
-
-```bash
-make install          # installs binary to ~/.local/bin/agenticket
-./install-skills.sh   # installs skill for all detected harnesses
-# or both at once:
-make install-all
+```console
+$ agenticket add --by claude --type bug --priority high \
+    --title "test_upload fails about 1 in 10 runs" \
+    --body "Seen in CI on main. Likely the fixed sleep in tests/test_upload.py:41."
+tk-f7cce5
 ```
 
-For an existing project, run `agenticket init` from anywhere inside its Git checkout, then commit `.tickets/` with your project. You can also skip `init`: the first `add` creates the store. Lookup stops at the nearest Git root, so a nested checkout cannot accidentally use its parent's tickets. To share a different store explicitly, use `--dir DIR` or `AGENTICKET_DIR`.
+Later, in a fresh session, you say "Work on the next ticket."
 
-Run tests (including AddressSanitizer + UndefinedBehaviorSanitizer & 40-worker concurrency stress test):
+```console
+$ agenticket list
+tk-f7cce5  open        high     bug         test_upload fails about 1 in 10 runs
+tk-415d61  open        medium   idea        Cache parsed config between runs
 
-```bash
-make test
-make test-san
+$ agenticket claim --next --by codex
+ID:       tk-f7cce5
+Title:    test_upload fails about 1 in 10 runs
+...
+Claimed:  codex until 2026-12-04T09:44:10Z (30m left)
+Token:    b289c120
+...
+
+$ agenticket done tk-f7cce5 --by codex --token b289c120 --note "Replaced the sleep with polling, fixed in 4e1d2c0"
+tk-f7cce5 -> done
 ```
 
-## Quick Reference
+The ticket is a plain file that gets committed with the fix:
 
-```bash
-# Initialize .tickets/ (optional; `add` auto-creates it)
-agenticket init
+```console
+$ cat .tickets/tk-f7cce5.md
+---
+id: tk-f7cce5
+type: bug
+status: done
+priority: high
+title: test_upload fails about 1 in 10 runs
+created_at: 2026-12-03T16:02:51Z
+updated_at: 2026-12-04T09:31:47Z
+created_by: claude
+---
 
-# Create tickets
-agenticket add --type bug --priority high --title "Fix parser crash" --body "Repro..." --tag parser --json
-printf '{"type":"idea","priority":"medium","title":"Add caching","tags":["perf"]}' | agenticket add --json
+Seen in CI on main. Likely the fixed sleep in tests/test_upload.py:41.
 
-# Inspect tickets
-agenticket stats --json
-agenticket list --available --json
-agenticket list --available --type bug --json
-agenticket show tk-7a3f9c --json
-
-# Claim next highest-priority open (or expired) ticket
-agenticket claim --next --type bug --by agent-1 --ttl 30m --pid $$ --json
-
-# Extend lease if work takes longer
-agenticket heartbeat tk-7a3f9c --by agent-1 --token <token> --ttl 1h --json
-
-# Release cleanly if blocked or hitting a limit
-agenticket release tk-7a3f9c --by agent-1 --token <token> --note "Blocked on API change" --json
-
-# Complete ticket
-agenticket done tk-7a3f9c --by agent-1 --token <token> --note "Fixed in commit abc1234" --json
-
-# Flush expired leases back to status: open on disk (optional)
-agenticket reap --dry-run --json
-agenticket reap --json
+## Log
+- 2026-12-03T16:02:51Z [claude] created
+- 2026-12-04T09:14:10Z [codex] claimed (ttl=30m)
+- 2026-12-04T09:31:47Z [codex] done: Replaced the sleep with polling, fixed in 4e1d2c0
 ```
 
-## Installing the Skill Across Harnesses
+## Install
 
-`./install-skills.sh` detects installed harnesses and links `skill/agenticket/` into each one:
+```sh
+make install          # builds agenticket and installs it to ~/.local/bin
+./install-skills.sh   # adds the skill to Claude Code, Codex, OpenCode, Pi and others
+```
 
-- Shared standard (`~/.agents/skills`)
-- Claude Code (`~/.claude/skills`)
-- Codex (`~/.codex/skills`)
-- Antigravity (`~/.gemini/config/skills`)
-- Oh My Pi (`~/.omp/agent/skills`)
-- Pi (`~/.pi/agent/skills`)
-- OpenCode (`~/.config/opencode/skills`)
-- Cursor & Windsurf (if present)
-- DeepSeek Harness (`$DSH_HOME/skills` or `~/.dsh/skills` by default)
+You need a POSIX system, `make` and a C compiler. Projects need no setup: the first `add` creates `.tickets/` at the Git root. Commit it like any other directory.
 
-Options: `--symlink` (default), `--copy`, `--all`, `--dry-run`, `--uninstall`.
+## Details
+
+Commands: `add`, `list`, `show`, `claim`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.
+
+Types are free-form (`bug`, `improvement`, `idea`, `task`). Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
+
+`claim` hands out a lease and a token. The lease lasts `--ttl` (default 30m), and `heartbeat` extends it. On a claimed ticket, `heartbeat`, `release`, `done` and `cancel` need the current token. If an agent dies, its lease runs out and the next `claim` can take the ticket. `reap` writes expired leases back to disk.
+
+Many agents can work at once. Every write holds a lock on `.tickets/.lock` and replaces the file atomically, so two `claim --next` calls never return the same ticket.
+
+Tickets stay portable. On save, absolute paths inside the project become relative (`/home/you/app/src/main.c` becomes `src/main.c`), and other paths under your home directory become `~/...`. Without `--by` or `AGENTICKET_AGENT` the author is `agent`, not your login name, and a claim stores a hash instead of the hostname.
+
+`agenticket` looks for `.tickets/` from the current directory up to the Git root, never beyond it. `--dir DIR` or `AGENTICKET_DIR` points it somewhere else.
+
+`install-skills.sh` links `skill/agenticket` into each harness it finds: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf, DeepSeek Harness and the shared `~/.agents/skills`. Pulling this repo then updates the skill. If you installed with `--copy`, run the script again after pulling. It also takes `--all`, `--dry-run` and `--uninstall`.
+
+`make test` runs the test suite, including 40 agents claiming tickets in parallel; it needs Bash, Python 3 and Git. `make test-san` runs the same tests under AddressSanitizer and UBSan.
