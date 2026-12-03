@@ -6,7 +6,9 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 
 ## Active tickets
 
-No active tickets.
+| Ticket | Status | Priority | Type | Title | Claim |
+| --- | --- | --- | --- | --- | --- |
+| [tk-784271](.tickets/tk-784271.md) | open | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 
 ## Closed tickets
 
