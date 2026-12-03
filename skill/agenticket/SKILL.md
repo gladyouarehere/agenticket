@@ -7,6 +7,18 @@ description: Manage local, git-friendly project tickets using the `agenticket` C
 
 `agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
 
+## Use one Git worktree per working agent, not per ticket
+
+Before editing, building or testing a fix in a Git repository, switch to a linked worktree dedicated to your agent session. Reuse one already assigned to you; otherwise create one from the intended base commit. For example, from the repository root, with `worker-a` replaced by a unique session name:
+
+```sh
+git worktree add -b agent/worker-a ../work-worker-a HEAD && cd ../work-worker-a
+```
+
+Run subsequent edits, builds, tests and code commits in that directory. Stay there for the next ticket; do not share the worktree with another active agent. Listing, filing or triaging tickets alone does not require a worktree.
+
+You may claim several tickets you intend to work on together. Each needs its own claim token and lease: keep each lease current and finish or release each ticket separately. Leave unrelated future work available for other agents.
+
 In linked Git worktrees, run the usual commands: they share the main checkout's `.tickets/`, including its claim lock. No environment variable or merge is needed to see another agent's updates. Commit ticket changes and `TICKETS.md` from the main checkout, not from a linked worktree's snapshot.
 
 Always prefer `--json` when reading or mutating tickets programmatically so output is structured and unambiguous.
