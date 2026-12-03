@@ -290,6 +290,32 @@ git init -q --template= "$TMP/repo"
 expect_error --dir "$(printf '%04096d' 0)" list
 pass "discovery isolates nested Git projects and init respects the configured store"
 
+(
+  main="$TMP/worktree project"
+  git init -q --template= "$main"
+  cd "$main"
+  id="$("$BIN" add --title 'Shared work')"
+  git add .tickets TICKETS.md
+  git -c user.name=test -c user.email=test@example.invalid commit -qm seed
+  git worktree add -q --detach "$TMP/worker A"
+  git worktree add -q --detach "$TMP/worker B"
+  cd "$TMP/worker A"
+  token="$("$BIN" claim --next --by worker-a --json | json_field claim_token)"
+  mkdir "$TMP/worker B/src"
+  cd "$TMP/worker B/src"
+  [[ "$("$BIN" list --available --json)" == '[]' ]] || fail "worktree offered a claimed ticket"
+  expect_error claim "$id" --by worker-b
+  cd "$TMP/worker A"
+  "$BIN" done "$id" --by worker-a --token "$token" >/dev/null
+  cd "$TMP/worker B/src"
+  [[ "$("$BIN" show "$id" --json | json_field status)" == done ]] || fail "worktree missed completion"
+  [[ "$("$BIN" init --json | json_field dir)" == "$main/.tickets" ]] || fail "worktree initialized its own store"
+  next="$("$BIN" add --title 'From worktree' --body "$TMP/worker B/src/file.c")"
+  cd "$main"
+  [[ "$("$BIN" show "$next" --json | json_field body)" == src/file.c ]] || fail "worktree add missed shared store or leaked its path"
+)
+pass "linked worktrees share live claims and completion despite stale tracked copies"
+
 # A missing or misnamed file must not crash or redirect a write to another ticket.
 (
   cd "$TMP/repo"

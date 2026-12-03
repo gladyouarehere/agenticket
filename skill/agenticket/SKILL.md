@@ -7,6 +7,8 @@ description: Manage local, git-friendly project tickets using the `agenticket` C
 
 `agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
 
+In linked Git worktrees, run the usual commands: they share the main checkout's `.tickets/`, including its claim lock. No environment variable or merge is needed to see another agent's updates. Commit ticket changes and `TICKETS.md` from the main checkout, not from a linked worktree's snapshot.
+
 Always prefer `--json` when reading or mutating tickets programmatically so output is structured and unambiguous.
 
 ## Standard Categories & Priorities

@@ -80,6 +80,8 @@ Tickets stay portable. On save, absolute paths inside the project become relativ
 
 `agenticket` looks for `.tickets/` from the current directory up to the Git root, never beyond it. `--dir DIR` or `AGENTICKET_DIR` points it somewhere else.
 
+Linked Git worktrees automatically use the main checkout's `.tickets/`. Claim or finish a ticket in one worktree and `agenticket` sees it immediately in the others, without a merge or an environment variable. Commit ticket files and the updated `TICKETS.md` from the main checkout; tracked copies in linked worktrees are just snapshots. For a bare repository, linked worktrees share `.tickets/` in the bare repository directory. If you keep Git metadata outside the main checkout with `--separate-git-dir`, use `--dir` to select the same store explicitly.
+
 `install-skills.sh` links `skill/agenticket` into each harness it finds: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf, DeepSeek Harness and the shared `~/.agents/skills`. Pulling this repo then updates the skill. If you installed with `--copy`, run the script again after pulling. It also takes `--all`, `--dry-run` and `--uninstall`.
 
 `make test` runs the test suite, including 40 agents claiming tickets in parallel; it needs Bash, Python 3 and Git. `make test-san` runs the same tests under AddressSanitizer and UBSan.

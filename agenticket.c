@@ -701,6 +701,29 @@ static bool init_tickets_dir(const char *dir) {
     return true;
 }
 
+static char linked_worktree_root[MAX_PATH_BUF];
+
+/* A .git file can also belong to a submodule or separate-git-dir checkout.
+ * Only a linked worktree has a private gitdir containing commondir. */
+static bool resolve_gitfile_store(const char *root, char *out, size_t size) {
+    FILE *git = popen("d=$(git rev-parse --absolute-git-dir) && "
+                      "{ test ! -f \"$d/commondir\" || "
+                      "git rev-parse --path-format=absolute --git-common-dir; }", "r");
+    if (!git) return false;
+    char common[MAX_PATH_BUF];
+    size_t n = fread(common, 1, sizeof(common), git);
+    bool ok = !ferror(git);
+    if (pclose(git) != 0 || !ok) return false;
+    if (!n) return true;
+    if (n == sizeof(common) || common[0] != '/' || common[n - 1] != '\n') return false;
+    common[--n] = '\0';
+    if (n >= 5 && strcmp(common + n - 5, "/.git") == 0) common[n - 5] = '\0';
+    int len = snprintf(out, size, "%s/.tickets", common);
+    if (len < 0 || (size_t)len >= size) return false;
+    copy_str(linked_worktree_root, sizeof(linked_worktree_root), root);
+    return true;
+}
+
 /* Use the nearest store without crossing a Git root; init targets the project root. */
 static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_dir,
                                 size_t out_size, bool *existed) {
@@ -722,20 +745,27 @@ static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_di
         const char *prefix = cur[1] ? cur : "";
         int n = snprintf(out_dir, out_size, "%s/.tickets", prefix);
         if (n < 0 || (size_t)n >= out_size) return false;
-        if (!for_init && is_dir(out_dir)) {
-            *existed = true;
-            return true;
-        }
 
         char git_path[MAX_PATH_BUF];
         n = snprintf(git_path, sizeof(git_path), "%s/.git", prefix);
         struct stat st;
         if (n > 0 && (size_t)n < sizeof(git_path) && stat(git_path, &st) == 0) {
-            if (S_ISREG(st.st_mode)) return true; /* Linked worktree or submodule. */
+            if (S_ISREG(st.st_mode)) {
+                if (!resolve_gitfile_store(cur, out_dir, out_size)) return false;
+                *existed = is_dir(out_dir);
+                return true;
+            }
             if (S_ISDIR(st.st_mode) && (size_t)n + sizeof("/HEAD") <= sizeof(git_path)) {
                 memcpy(git_path + n, "/HEAD", sizeof("/HEAD"));
-                if (path_exists(git_path)) return true;
+                if (path_exists(git_path)) {
+                    *existed = is_dir(out_dir);
+                    return true;
+                }
             }
+        }
+        if (!for_init && is_dir(out_dir)) {
+            *existed = true;
+            return true;
         }
 
         if (!cur[1]) break;
@@ -751,7 +781,7 @@ static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_di
  * Local Path Rewriting (keeps machine-local absolute paths out of tickets)
  * ============================================================================ */
 
-#define MAX_PATH_PREFIXES 3
+#define MAX_PATH_PREFIXES 4
 
 typedef struct {
     char   path[MAX_PATH_BUF];
@@ -792,6 +822,7 @@ static void path_rewriter_add(PathRewriter *rw, const char *path, bool is_root) 
 /* ROOT is the realpath of the directory containing the store; HOME is $HOME. */
 static void path_rewriter_init(PathRewriter *rw, const char *tickets_dir) {
     rw->count = 0;
+    path_rewriter_add(rw, linked_worktree_root, true);
 
     char parent[MAX_PATH_BUF];
     copy_str(parent, sizeof(parent), tickets_dir);
