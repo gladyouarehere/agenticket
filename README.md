@@ -58,6 +58,8 @@ make install          # builds agenticket and installs it to ~/.local/bin
 ./install-skills.sh   # adds the skill to Claude Code, Codex, OpenCode, Pi and others
 ```
 
+When contributing to agenticket itself, refresh the binary and skill after each successful push if `agenticket` is already on your `PATH`. Follow the [post-push install command in AGENTS.md](AGENTS.md#refresh-an-existing-installation-after-pushing). No first-time install is required.
+
 You need a POSIX system, `make` and a C compiler. Projects need no setup: the first `add` creates `.tickets/` at the Git root. Commit it like any other directory.
 
 Open [TICKETS.md](TICKETS.md) on GitHub to browse this project's tickets without installing anything. In your own project, commit `TICKETS.md` alongside `.tickets/`. Agenticket generates it on `init` and refreshes it when tickets change. The active table has the same tickets and order as `agenticket list`; done and cancelled tickets are listed separately. Every ID links to the original ticket.
