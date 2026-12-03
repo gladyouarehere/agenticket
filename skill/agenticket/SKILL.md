@@ -1,6 +1,6 @@
 ---
 name: agenticket
-description: Manage local, git-friendly project tickets using the `agenticket` CLI binary (`.tickets/*.md`). Use whenever asked to create, file, check, pick up, claim, list, triage, or close local tickets for bugs, improvements, ideas, or tasks—or whenever you discover an out-of-scope bug or follow-up idea during work and want to leave a ticket for a fresh agent session.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. In Git repositories a dedicated linked worktree is mandatory for each agent doing implementation work. Also use it to record out-of-scope bugs and follow-up ideas.
 ---
 
 # agenticket
@@ -9,7 +9,7 @@ description: Manage local, git-friendly project tickets using the `agenticket` C
 
 ## Use one Git worktree per working agent, not per ticket
 
-Before editing, building or testing a fix in a Git repository, switch to a linked worktree dedicated to your agent session. Reuse one already assigned to you; otherwise create one from the intended base commit. For example, from the repository root, with `worker-a` replaced by a unique session name:
+**You MUST work in a dedicated linked Git worktree before editing project files, building, or running tests (including baseline tests).** Reuse the worktree assigned to your session or create one from the intended base commit. If you cannot create or enter it, stop and report the blocker; do not fall back to the main checkout. Example from the repository root, with `worker-a` replaced by a unique session name:
 
 ```sh
 git worktree add --no-checkout -b agent/worker-a ../work-worker-a HEAD &&
@@ -20,7 +20,9 @@ git worktree add --no-checkout -b agent/worker-a ../work-worker-a HEAD &&
 
 This checks out the project without local copies of the ticket store or overview. For an existing clean, full **linked** worktree, run only the `git sparse-checkout set` command inside it. Do not replace custom sparse rules, discard local ticket changes or apply these exclusions to the main checkout.
 
-Run subsequent edits, builds, tests and code commits in that directory. Stay there for the next ticket; do not share the worktree with another active agent. Listing, filing or triaging tickets alone does not require a worktree.
+Run `git rev-parse --show-toplevel` in the shell that will do the work and verify it reports your assigned worktree. Run edits, builds, tests and code commits there. Reuse it for subsequent tickets. Ticket administration alone (listing, claiming, filing or triaging) does not require a worktree.
+
+**Delegation is not an exception.** Before dispatching an implementation subagent, the coordinator MUST assign it its own linked worktree and start it there (or use the agent runner's worktree isolation). Have each worker verify its working directory before starting. Never send parallel workers into the main checkout or the same worktree, even if they own different files.
 
 You may claim several tickets you intend to work on together. Each needs its own claim token and lease: keep each lease current and finish or release each ticket separately. Leave unrelated future work available for other agents.
 
