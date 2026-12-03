@@ -57,6 +57,10 @@ make install          # builds agenticket and installs it to ~/.local/bin
 
 You need a POSIX system, `make` and a C compiler. Projects need no setup: the first `add` creates `.tickets/` at the Git root. Commit it like any other directory.
 
+Open [TICKETS.md](TICKETS.md) on GitHub to browse this project's tickets without installing anything. In your own project, commit `TICKETS.md` alongside `.tickets/`. Agenticket generates it on `init` and refreshes it when tickets change. The active table has the same tickets and order as `agenticket list`; done and cancelled tickets are listed separately. Every ID links to the original ticket.
+
+Run `agenticket init` to build or refresh the overview in an existing project, including after deleting ticket files by hand. The overview is a snapshot: a lease that expires without a write is reflected on the next refresh (for example, `agenticket reap`). If `--dir` or `AGENTICKET_DIR` selects a directory not named `.tickets`, the overview lives inside that store instead.
+
 ## Details
 
 Commands: `add`, `list`, `show`, `claim`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.

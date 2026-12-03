@@ -49,11 +49,45 @@ expect_error() {
     fail "$*: expected a JSON error, got $output"
 }
 
+overview_matches() (
+  cd "$1"
+  python3 - <("$BIN" list --all --json) <("$BIN" list --json) <<'PY'
+import html
+import json
+import re
+import sys
+from pathlib import Path
+
+def read_list(path):
+    with open(path) as stream:
+        return json.load(stream)
+
+active = read_list(sys.argv[2])
+closed = [t for t in read_list(sys.argv[1]) if t["status"] in ("done", "cancelled")]
+sections = Path("TICKETS.md").read_text().split("## Closed tickets\n")
+assert len(sections) == 2, "missing closed ticket section"
+for section, tickets in zip(sections, (active, closed)):
+    actual = []
+    for line in section.splitlines():
+        if not line.startswith("| ["):
+            continue
+        link, status, priority, kind, title, _ = [
+            html.unescape(cell.strip()) for cell in line[1:-1].split("|")
+        ]
+        ticket_id = re.fullmatch(r"\[([-\w]+)\]\(\.tickets/\1\.md\)", link)[1]
+        assert Path(f".tickets/{ticket_id}.md").is_file(), link
+        actual.append((ticket_id, status, priority, kind, title))
+    expected = [tuple(t[k] for k in ("id", "status", "priority", "type", "title")) for t in tickets]
+    assert actual == expected, (actual, expected)
+PY
+)
+
 # 1. Init & .gitignore
 mkdir -p "$TMP/repo/sub/deep"
 (cd "$TMP/repo" && "$BIN" init --json) | python3 -m json.tool >/dev/null
 [[ -d "$TMP/repo/.tickets" ]] || fail "init did not create .tickets"
 [[ -f "$TMP/repo/.tickets/.gitignore" ]] || fail "init did not create .gitignore"
+grep -qx 'No active tickets\.' "$TMP/repo/TICKETS.md" || fail "init omitted the empty overview"
 pass "init creates .tickets and .gitignore"
 
 # 2. Add via flags and via piped JSON
@@ -87,6 +121,7 @@ LIST_BUGS="$(cd "$TMP/repo" && "$BIN" list --type bug --json)"
 BUG_COUNT="$(printf '%s' "$LIST_BUGS" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
 [[ "$BUG_COUNT" == "1" ]] || fail "expected 1 bug, got $BUG_COUNT"
 pass "list sorts by priority and filters by type"
+overview_matches "$TMP/repo"
 
 # 5. Claim --next, heartbeat, double-claim rejection
 CLAIMED="$(cd "$TMP/repo" && "$BIN" claim --next --by worker-a --ttl 30m --json)"
@@ -94,6 +129,9 @@ CID="$(printf '%s' "$CLAIMED" | json_field id)"
 CTOK="$(printf '%s' "$CLAIMED" | json_field claim_token)"
 [[ "$CID" == "$ID3" ]] || fail "claim --next did not pick highest priority ($CID vs $ID3)"
 [[ -n "$CTOK" && "$CTOK" != "null" ]] || fail "missing claim_token"
+grep -F "| [$CID](.tickets/$CID.md) | in_progress |" "$TMP/repo/TICKETS.md" |
+  grep -qF "worker-a until " || fail "claim missing from overview"
+CLAIM_ROW="$(grep -F "| [$CID]" "$TMP/repo/TICKETS.md")"
 
 if (cd "$TMP/repo" && "$BIN" claim "$ID3" --by worker-b --json >/dev/null 2>&1); then
   fail "second claim on active ticket should have failed"
@@ -102,12 +140,14 @@ fi
 HB="$(cd "$TMP/repo" && "$BIN" heartbeat "$ID3" --by worker-a --token "$CTOK" --ttl 1h --json)"
 REM="$(printf '%s' "$HB" | json_field lease_remaining_sec)"
 (( REM > 3500 )) || fail "heartbeat did not extend TTL (remaining=$REM)"
+[[ "$(grep -F "| [$CID]" "$TMP/repo/TICKETS.md")" != "$CLAIM_ROW" ]] || fail "overview lease was not renewed"
 pass "claim --next, double-claim rejection, heartbeat"
 
 # 6. TTL expiration (lazy read-only detection + auto-reclaim + zombie protection)
 CLAIMED_SHORT="$(cd "$TMP/repo" && "$BIN" claim "$ID1" --by slow-agent --ttl 1s --json)"
 OLD_TOK="$(printf '%s' "$CLAIMED_SHORT" | json_field claim_token)"
 cp "$TMP/repo/.tickets/$ID1.md" "$TMP/before-expiry.md"
+cp "$TMP/repo/TICKETS.md" "$TMP/before-expiry-overview.md"
 
 sleep 2
 
@@ -123,6 +163,7 @@ cmp -s "$TMP/before-expiry.md" "$TMP/repo/.tickets/$ID1.md" || fail "show mutate
   expect_error heartbeat "$ID1" --by slow-agent --token "$OLD_TOK"
   expect_error done "$ID1" --by slow-agent --token "$OLD_TOK"
 )
+cmp -s "$TMP/before-expiry-overview.md" "$TMP/repo/TICKETS.md" || fail "read-only command changed overview"
 cmp -s "$TMP/before-expiry.md" "$TMP/repo/.tickets/$ID1.md" || fail "expired token mutated ticket"
 
 # Reusing an actor name must not let an old process work without the new token.
@@ -143,6 +184,7 @@ NEW_TOK="$(printf '%s' "$RECLAIMED" | json_field claim_token)"
 
 DONE1="$(cd "$TMP/repo" && "$BIN" done "$ID1" --by slow-agent --token "$NEW_TOK" --json)"
 [[ "$(printf '%s' "$DONE1" | json_field status)" == "done" ]] || fail "done failed for valid owner"
+overview_matches "$TMP/repo"
 pass "TTL expiration (lazy read-only), auto-reclaim, zombie rejection, done"
 
 # 7. Dead local PID instant detection + reap
@@ -155,33 +197,65 @@ SHOW_PID="$(cd "$TMP/repo" && "$BIN" show "$ID2" --json)"
 [[ "$(printf '%s' "$SHOW_PID" | json_field lease_expired)" == "true" ]] || fail "dead PID not detected"
 [[ "$(printf '%s' "$SHOW_PID" | json_field expired_reason)" == "pid_dead" ]] || fail "expected pid_dead reason"
 
+cp "$TMP/repo/TICKETS.md" "$TMP/before-reap.md"
 REAP_DRY="$(cd "$TMP/repo" && "$BIN" reap --dry-run --json)"
 [[ "$(printf '%s' "$REAP_DRY" | json_field reaped)" == "1" ]] || fail "reap --dry-run count wrong"
+cmp -s "$TMP/before-reap.md" "$TMP/repo/TICKETS.md" || fail "dry-run reap changed overview"
 REAP_REAL="$(cd "$TMP/repo" && "$BIN" reap --json)"
 [[ "$(printf '%s' "$REAP_REAL" | json_field reaped)" == "1" ]] || fail "reap count wrong"
 SHOW_REAPED="$(cd "$TMP/repo" && "$BIN" show "$ID2" --json)"
 [[ "$(printf '%s' "$SHOW_REAPED" | json_field stored_status)" == "open" ]] || fail "reap did not reset stored_status to open"
+grep -F "| [$ID2](.tickets/$ID2.md) | open |" "$TMP/repo/TICKETS.md" |
+  grep -q ' |  |$' || fail "reaped claim remains in overview"
 pass "dead local PID instant detection + reap"
 
 # Release, cancel, reopen, update, comment, stats
 (cd "$TMP/repo" && "$BIN" release "$ID3" --by worker-a --token "$CTOK" --note "need more info" --json >/dev/null)
 [[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "open" ]] || fail "release failed"
+overview_matches "$TMP/repo"
 (cd "$TMP/repo"
   expect_error release "$ID1"
   expect_error reopen "$ID3"
 )
-(cd "$TMP/repo" && "$BIN" update "$ID3" --priority medium --add-tag perf --json >/dev/null)
+(cd "$TMP/repo" && "$BIN" update "$ID3" --priority medium --add-tag perf \
+  --title 'Fix [link](https://example.test) \| <b>&copy;</b> `code` **bold**' --json >/dev/null)
+overview_matches "$TMP/repo"
 (cd "$TMP/repo" && "$BIN" comment "$ID3" "Profiled hot loop" --by worker-a --json >/dev/null)
 (cd "$TMP/repo" && "$BIN" cancel "$ID3" --note "duplicate" --json >/dev/null)
 [[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "cancelled" ]] || fail "cancel failed"
+overview_matches "$TMP/repo"
 (cd "$TMP/repo" && "$BIN" reopen "$ID3" --note "actually needed" --json >/dev/null)
 [[ "$(cd "$TMP/repo" && "$BIN" show "$ID3" --json | json_field status)" == "open" ]] || fail "reopen failed"
+overview_matches "$TMP/repo"
 
 STATS="$(cd "$TMP/repo" && "$BIN" stats --json)"
 [[ "$(printf '%s' "$STATS" | json_field total)" == "3" ]] || fail "stats total mismatch"
 [[ "$(printf '%s' "$STATS" | json_field done)" == "1" ]] || fail "stats done mismatch"
 [[ "$(printf '%s' "$STATS" | json_field open)" == "2" ]] || fail "stats open mismatch"
 pass "release, update, comment, cancel, reopen, stats"
+
+# Existing projects can backfill the index, and deletions disappear on refresh.
+(
+  cd "$TMP/repo"
+  mv TICKETS.md "$TMP/previous-overview.md"
+  "$BIN" comment "$ID3" "regenerate missing overview" >/dev/null
+  cmp -s TICKETS.md "$TMP/previous-overview.md" || fail "comment did not restore the overview"
+)
+mkdir "$TMP/overview"
+(
+  cd "$TMP/overview"
+  printf 'Handwritten project file\n' >TICKETS.md
+  REMOVED="$("$BIN" add --title "Will be removed" 2>"$TMP/overview-warning")"
+  grep -qF 'could not refresh TICKETS.md' "$TMP/overview-warning" || fail "missing overview warning"
+  grep -qx 'Handwritten project file' TICKETS.md || fail "overwrote a handwritten file"
+  mv TICKETS.md "$TMP/handwritten.md"
+  "$BIN" init >/dev/null
+  grep -qF "| [$REMOVED](.tickets/$REMOVED.md)" TICKETS.md || fail "init did not backfill the overview"
+  rm ".tickets/$REMOVED.md"
+  "$BIN" reap >/dev/null
+  ! grep -qF "$REMOVED" TICKETS.md || fail "removed ticket remains in overview"
+)
+pass "overview tracks ticket changes and protects handwritten Markdown"
 
 # Outside Git, neither a parent store nor an empty .git directory overrides init.
 mkdir -p "$TMP/repo/standalone/.git" "$TMP/repo/standalone/src"
@@ -196,11 +270,16 @@ git init -q --template= --separate-git-dir "$TMP/nested-git" "$INNER"
   cd "$INNER/src"
   [[ "$("$BIN" list --json)" == '[]' ]] || fail "nested checkout read parent tickets"
   INNER_ID="$("$BIN" add --title "Nested project")"
+  grep -qF "| [$INNER_ID](.tickets/$INNER_ID.md)" "$INNER/TICKETS.md" ||
+    fail "first add did not publish an overview at the Git root"
   [[ -f "$INNER/.tickets/$INNER_ID.md" ]] || fail "first add missed nearest Git root"
   INIT="$(AGENTICKET_DIR="$TMP/custom" "$BIN" init --json)"
   [[ "$(printf '%s' "$INIT" | json_field dir)" == "$TMP/custom" ]] ||
     fail "init ignored AGENTICKET_DIR"
   [[ -f "$TMP/custom/.gitignore" ]] || fail "init did not create the configured store"
+  CUSTOM_ID="$(AGENTICKET_DIR="$TMP/custom" "$BIN" add --title "Custom store ticket")"
+  grep -qF "| [$CUSTOM_ID](./$CUSTOM_ID.md)" "$TMP/custom/TICKETS.md" ||
+    fail "custom store overview link is wrong"
   [[ ! -e "$INNER/src/.tickets" ]] || fail "init created a stray store"
 )
 git init -q --template= "$TMP/repo"
@@ -313,6 +392,8 @@ RID="$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets/ add --title "rel" --body 
 [[ "$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets show "$RID" --json | json_field body)" == "see a.c" ]] ||
   fail "relative --dir did not use its parent as the project root"
 FID="$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets add --title "flat" --body "in $TMP/reldir/flat.")"
+grep -qF "| [$RID](.tickets/$RID.md)" "$TMP/reldir/work/TICKETS.md" ||
+  fail "relative --dir did not publish the overview beside .tickets"
 [[ "$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets show "$FID" --json | json_field body)" == "in ./." ]] ||
   fail "--dir without a slash did not use the current directory as the project root"
 ln -s "$HOMEDIR" "$TMP/homelink"
@@ -370,6 +451,7 @@ EMPTY_COUNT="$(ls "$RESULTS"/*.empty 2>/dev/null | wc -l)"
 [[ "$CLAIMED_COUNT" == "25" ]] || fail "expected 25 claims, got $CLAIMED_COUNT"
 [[ "$UNIQUE_COUNT" == "25" ]] || fail "duplicate ticket claimed! unique=$UNIQUE_COUNT total=$CLAIMED_COUNT"
 [[ "$EMPTY_COUNT" == "15" ]] || fail "expected 15 empty queue exits, got $EMPTY_COUNT"
+overview_matches "$STRESS"
 pass "concurrency stress test (40 parallel agents, 25 tickets, 0 collisions)"
 
 echo "ALL $PASS TESTS PASSED!"
