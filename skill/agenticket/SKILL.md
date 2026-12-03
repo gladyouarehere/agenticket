@@ -96,6 +96,15 @@ agenticket claim <id> --by <agent-id> --ttl 1h --json
     --note "Fixed in commit abc1234; tests pass" --json
   ```
 
+#### Hand off a merge conflict that needs a decision
+
+Commit your tested ticket changes on your own branch before merging the current `main` into it. If both changes can be preserved, resolve the conflict there, test the combined behavior and integrate normally. If the requirements contradict each other or the intended behavior is unclear, stop rather than guessing:
+
+1. Leave `main` untouched by the unresolved merge. Keep the branch and its worktree, including the conflicted index and any uncommitted resolution work. Do not reset, abort, commit conflict markers, or remove or reuse that worktree.
+2. Create one `--type task --priority critical --tag merge-conflict` ticket (reuse the existing one for this conflict). In its title name the blocked ticket ID. In its body record the branch, both commit IDs, conflicted repo-relative paths, what each side requires, why the evidence does not settle it, and the precise decision needed. Give the next agent a starting point: locate the preserved branch with `git worktree list`, inspect `git status` there, and name the tests to run once a decision is made.
+3. Release the original claim with its token and `--note "Blocked by <conflict-ticket-id>; resume on <branch>."` Do not mark the original done or cancelled. It is now **open**, not locked: if you pick it up while the decision is pending, follow the linked ticket instead of starting over. Notify the user of the critical ticket and the question; do not loop on `claim --next` or file another escalation for the same decision.
+4. Once the decision is recorded, coordinate ownership of both tickets, reclaim the original, finish the merge in the preserved worktree and test the combined result. Close both tickets only after integration.
+
 ### 5. Clean up expired leases on disk (optional, e.g. before committing)
 ```bash
 agenticket reap --dry-run --json
