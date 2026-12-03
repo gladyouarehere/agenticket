@@ -237,6 +237,99 @@ pass "missing and misnamed ticket files are rejected safely"
 )
 pass "maximum tag list survives reading and rewriting"
 
+# Nothing machine-local (absolute paths, user name, host name) reaches a ticket file.
+HOMEDIR="$TMP/home"
+PROJ="$HOMEDIR/proj"
+PSTORE="$PROJ/.tickets"
+mkdir -p "$PROJ"
+git init -q --template= "$PROJ"
+priv() {
+  (cd "$PROJ" && HOME="$HOMEDIR" USER=alice-test LOGNAME=alice-test "$BIN" "$@")
+}
+pbody() { priv show "$1" --json | json_field body; }
+ptitle() { priv show "$1" --json | json_field title; }
+
+ANON="$(priv add --title "Anonymous actor")"
+grep -qx "created_by: agent" "$PSTORE/$ANON.md" || fail "default actor is not 'agent'"
+! grep -rqF alice-test "$PSTORE" || fail "user name leaked into the store"
+pass "default actor is anonymous"
+
+check_rewrite() {
+  local id out
+  id="$(priv add --title "rewrite case" --body "$1")"
+  out="$(pbody "$id")"
+  [[ "$out" == "$2" ]] || fail "rewrite: '$1' gave '$out', expected '$2'"
+  rm "$PSTORE/$id.md"
+}
+check_rewrite "$PROJ/src/foo.c:42" "src/foo.c:42"
+check_rewrite "cd $PROJ && make" "cd . && make"
+check_rewrite "($PROJ/README.md)" "(README.md)"
+check_rewrite "$PROJ/ " "./ "
+check_rewrite "in $PROJ." "in ./."
+check_rewrite "PATH=$PROJ/bin:$HOMEDIR/bin" "PATH=bin:~/bin"
+check_rewrite "$HOMEDIR/proj-old/x" "~/proj-old/x"
+check_rewrite "/x$PROJ/y" "/x$PROJ/y"
+check_rewrite "$HOMEDIR/.config/a.toml" "~/.config/a.toml"
+check_rewrite "$HOMEDIR" "~"
+check_rewrite "$PROJ//src" "src"
+check_rewrite "“$PROJ/a.c”" "“a.c”"
+check_rewrite $'line one\n  see '"$PROJ/x.c"$'\nline three' $'line one\n  see x.c\nline three'
+check_rewrite "no paths here: /usr/bin/env a/b ./c ~/d" "no paths here: /usr/bin/env a/b ./c ~/d"
+TID="$(priv add --title "Fix $PROJ/src/foo.c in $PROJ.")"
+[[ "$(ptitle "$TID")" == "Fix src/foo.c in ./." ]] || fail "title not rewritten: $(ptitle "$TID")"
+pass "local absolute paths are rewritten relative to the project and ~"
+
+P="$PROJ/src/main.c"
+H="$HOMEDIR/notes.txt"
+EID="$(priv add --title "Title $P" --body "Body $H" --tag paths)"
+[[ "$(ptitle "$EID")" == "Title src/main.c" ]] || fail "add --title not rewritten"
+[[ "$(pbody "$EID")" == "Body ~/notes.txt" ]] || fail "add --body not rewritten"
+SID="$(printf 'stdin %s\n' "$P" | priv add --title "stdin body" --body -)"
+[[ "$(pbody "$SID")" == "stdin src/main.c" ]] || fail "add --body - not rewritten"
+JID="$(printf '{"title":"json %s","body":"json body %s"}' "$P" "$H" | priv add --json | json_field id)"
+[[ "$(ptitle "$JID")" == "json src/main.c" ]] || fail "JSON title not rewritten"
+[[ "$(pbody "$JID")" == "json body ~/notes.txt" ]] || fail "JSON body not rewritten"
+DID="$(priv add --from-json "{\"title\":\"desc\",\"description\":\"desc $P\"}")"
+[[ "$(pbody "$DID")" == "desc src/main.c" ]] || fail "JSON description not rewritten"
+priv update "$SID" --title "upd $H" --body "upd body $P" >/dev/null
+[[ "$(ptitle "$SID")" == "upd ~/notes.txt" ]] || fail "update --title not rewritten"
+[[ "$(pbody "$SID")" == "upd body src/main.c" ]] || fail "update --body not rewritten"
+priv comment "$EID" "see $P" >/dev/null
+TOK="$(priv claim "$EID" --json | json_field claim_token)"
+priv release "$EID" --token "$TOK" --note "released $P" >/dev/null
+TOK="$(priv claim "$EID" --json | json_field claim_token)"
+priv done "$EID" --token "$TOK" --note "done $H" >/dev/null
+priv reopen "$EID" --note "reopen $P" >/dev/null
+priv cancel "$EID" --note "cancel $H" >/dev/null
+for expected in "note: see src/main.c" "release: released src/main.c" "done: done ~/notes.txt" \
+                "reopen: reopen src/main.c" "cancel: cancel ~/notes.txt"; do
+  grep -qF "] $expected" "$PSTORE/$EID.md" || fail "log entry not rewritten: $expected"
+done
+! grep -rF "$TMP" "$PSTORE" || fail "absolute path leaked into the store"
+pass "paths are rewritten through every free-text entry point"
+
+mkdir -p "$TMP/reldir/work" "$TMP/reldir/flat"
+RID="$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets/ add --title "rel" --body "see $TMP/reldir/work/a.c")"
+[[ "$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets show "$RID" --json | json_field body)" == "see a.c" ]] ||
+  fail "relative --dir did not use its parent as the project root"
+FID="$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets add --title "flat" --body "in $TMP/reldir/flat.")"
+[[ "$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets show "$FID" --json | json_field body)" == "in ./." ]] ||
+  fail "--dir without a slash did not use the current directory as the project root"
+ln -s "$HOMEDIR" "$TMP/homelink"
+LID="$(cd "$PROJ" && HOME="$TMP/homelink/" "$BIN" add --title "link" --body "$TMP/homelink/a and $HOMEDIR/b")"
+[[ "$(pbody "$LID")" == "~/a and ~/b" ]] || fail "symlinked HOME not rewritten: $(pbody "$LID")"
+pass "relative --dir and symlinked HOME are handled"
+
+(exit 0) &
+DEAD_PID2=$!
+wait "$DEAD_PID2"
+priv claim "$ANON" --pid "$DEAD_PID2" --json >/dev/null
+grep -qE '^claimed_host: host-[0-9a-f]{12}$' "$PSTORE/$ANON.md" || fail "claimed_host is not a fingerprint"
+! grep -qxF "claimed_host: $(uname -n)" "$PSTORE/$ANON.md" || fail "raw hostname stored"
+[[ "$(priv show "$ANON" --json | json_field expired_reason)" == "pid_dead" ]] ||
+  fail "dead PID not detected with host fingerprint"
+pass "claimed_host stores a host fingerprint and dead PIDs are still detected"
+
 # Concurrency stress test: 40 parallel agents claiming 25 tickets
 STRESS="$TMP/stress"
 mkdir -p "$STRESS"

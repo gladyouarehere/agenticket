@@ -33,7 +33,7 @@ agenticket add \
   --type bug \
   --priority high \
   --title "Short actionable summary" \
-  --body "Reproduction steps, file paths, expected vs actual behavior" \
+  --body "Reproduction steps, expected vs actual behavior, repo-relative paths (src/parser.c:88)" \
   --tag parser,crash \
   --by <your-agent-name> \
   --json
@@ -47,15 +47,15 @@ printf '{"type":"idea","priority":"medium","title":"...","body":"...","tags":["u
 ### 3. Claim a ticket with a realistic TTL lease
 Pick the highest-priority oldest available ticket atomically (safe under heavy concurrency):
 ```bash
-agenticket claim --next --type bug --by <agent-id> --ttl 30m --pid $$ --json
+agenticket claim --next --type bug --by <agent-id> --ttl 30m --json
 ```
 Or claim a specific ticket:
 ```bash
-agenticket claim <id> --by <agent-id> --ttl 1h --pid $$ --json
+agenticket claim <id> --by <agent-id> --ttl 1h --json
 ```
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
 - **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
-- Passing `--pid $$` lets other local agents detect a hard crash immediately instead of waiting for `--ttl` to expire.
+- **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
 
 ### 4. Extend lease, log progress, release, or finish
 - **Need more time?** Extend the lease before it expires:
@@ -89,3 +89,5 @@ agenticket reap --json
 2. **Never edit `.tickets/*.md` manually** while other agents may be running; use the CLI so file locking and atomic renames prevent corruption.
 3. **Never silently abandon a claimed ticket.** If you cannot finish, call `agenticket release` with a brief note explaining what you tried or why you stopped.
 4. **Keep ticket bodies self-contained** (file paths, reproduction commands, acceptance criteria) so a brand-new agent with zero prior context can solve the ticket immediately.
+5. **Write paths relative to the project root** (`src/foo.c`, `tests/run.sh`), never `/home/<user>/project/src/foo.c`. Tickets are committed: a teammate's agent must be able to open the path on another machine, and an absolute path leaks your username and directory layout. On save, the CLI makes absolute paths under the project root relative and turns `$HOME/...` into `~/...`. It cannot catch every form (symlinked paths, other users' homes), so write paths relative yourself.
+6. **Keep machine-local details out of tickets.** Leave out usernames, hostnames and references to files outside the repository (scratch or temp files, local config). Use a role for `--by` (`claude`, `codex`), not a person's name.

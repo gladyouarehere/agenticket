@@ -12,6 +12,7 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE   700  /* realpath() */
 
 #include <ctype.h>
 #include <dirent.h>
@@ -179,24 +180,39 @@ static bool is_valid_id(const char *id) {
     return is_valid_slug(id);
 }
 
-static void get_local_hostname(char *buf, size_t size) {
-    if (gethostname(buf, size) != 0) {
-        copy_str(buf, size, "unknown");
-        return;
+static uint64_t fnv1a64_update(uint64_t h, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 0x100000001b3ULL;
     }
-    buf[size - 1] = '\0';
-    sanitize_line(buf, size, buf);
-    if (!buf[0]) copy_str(buf, size, "unknown");
+    return h;
+}
+
+/* Opaque, stable per-machine id for claimed_host: never the raw hostname. */
+static void get_local_host_id(char *buf, size_t size) {
+    char host[256];
+    if (gethostname(host, sizeof(host)) != 0) host[0] = '\0';
+    host[sizeof(host) - 1] = '\0';
+
+    char machine_id[256];
+    machine_id[0] = '\0';
+    FILE *f = fopen("/etc/machine-id", "r");
+    if (f) {
+        if (!fgets(machine_id, sizeof(machine_id), f)) machine_id[0] = '\0';
+        fclose(f);
+    }
+    machine_id[strcspn(machine_id, "\r\n")] = '\0';
+
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = fnv1a64_update(h, "agenticket-host-v1\n");
+    h = fnv1a64_update(h, host);
+    h = fnv1a64_update(h, "\n");
+    h = fnv1a64_update(h, machine_id);
+    snprintf(buf, size, "host-%012llx", (unsigned long long)(h >> 16));
 }
 
 static void get_default_actor(char *buf, size_t size) {
     const char *env = getenv("AGENTICKET_AGENT");
-    if (env && *env) {
-        sanitize_line(buf, size, env);
-        if (buf[0]) return;
-    }
-    env = getenv("USER");
-    if (!env || !*env) env = getenv("LOGNAME");
     if (env && *env) {
         sanitize_line(buf, size, env);
         if (buf[0]) return;
@@ -727,6 +743,155 @@ static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_di
     return n >= 0 && (size_t)n < out_size;
 }
 
+/* ============================================================================
+ * Local Path Rewriting (keeps machine-local absolute paths out of tickets)
+ * ============================================================================ */
+
+#define MAX_PATH_PREFIXES 3
+
+typedef struct {
+    char   path[MAX_PATH_BUF];
+    size_t len;
+    bool   is_root;
+} PathPrefix;
+
+typedef struct {
+    PathPrefix prefixes[MAX_PATH_PREFIXES];
+    int        count;
+} PathRewriter;
+
+static bool is_ascii_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool is_path_char(unsigned char c) {
+    return c >= 0x80 || is_ascii_alnum(c) || (c != '\0' && strchr("_-.~+@%", c) != NULL);
+}
+
+/* True if a path match may start right after this byte. */
+static bool is_path_left_boundary(unsigned char c) {
+    return c >= 0x80 || !(is_ascii_alnum(c) || strchr("_-./~\\+@%", c) != NULL);
+}
+
+static void path_rewriter_add(PathRewriter *rw, const char *path, bool is_root) {
+    if (!path || path[0] != '/' || rw->count >= MAX_PATH_PREFIXES) return;
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    if (len <= 1 || len >= MAX_PATH_BUF) return;
+    PathPrefix *p = &rw->prefixes[rw->count++];
+    memcpy(p->path, path, len);
+    p->path[len] = '\0';
+    p->len       = len;
+    p->is_root   = is_root;
+}
+
+/* ROOT is the realpath of the directory containing the store; HOME is $HOME. */
+static void path_rewriter_init(PathRewriter *rw, const char *tickets_dir) {
+    rw->count = 0;
+
+    char parent[MAX_PATH_BUF];
+    copy_str(parent, sizeof(parent), tickets_dir);
+    size_t len = strlen(parent);
+    while (len > 0 && parent[len - 1] == '/') parent[--len] = '\0';
+    if (len > 0) {
+        char *slash = strrchr(parent, '/');
+        if (!slash) copy_str(parent, sizeof(parent), ".");
+        else slash[slash == parent ? 1 : 0] = '\0';
+        char *root = realpath(parent, NULL);
+        if (root) {
+            if (strcmp(root, "/") != 0) path_rewriter_add(rw, root, true);
+            free(root);
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return;
+    char home_clean[MAX_PATH_BUF];
+    copy_str(home_clean, sizeof(home_clean), home);
+    len = strlen(home_clean);
+    while (len > 1 && home_clean[len - 1] == '/') home_clean[--len] = '\0';
+    if (len <= 1) return;
+    path_rewriter_add(rw, home_clean, false);
+    char *real_home = realpath(home_clean, NULL);
+    if (real_home) {
+        if (strcmp(real_home, home_clean) != 0) path_rewriter_add(rw, real_home, false);
+        free(real_home);
+    }
+}
+
+typedef enum { PATH_NO_MATCH = 0, PATH_SUB, PATH_BARE, PATH_PUNCT } PathMatchKind;
+
+static PathMatchKind path_match_at(const char *s, const PathPrefix *p) {
+    if (strncmp(s, p->path, p->len) != 0) return PATH_NO_MATCH;
+    unsigned char c = (unsigned char)s[p->len];
+    if (c == '/') return PATH_SUB;
+    if (c == '\0' || !is_path_char(c)) return PATH_BARE;
+    if (c == '.') {
+        unsigned char next = (unsigned char)s[p->len + 1];
+        if (next == '\0' || (!is_path_char(next) && next != '/')) return PATH_PUNCT;
+    }
+    return PATH_NO_MATCH;
+}
+
+/* Append src to out with ROOT paths made relative and HOME paths shown as ~. */
+static void rewrite_local_paths(const PathRewriter *rw, const char *src, StrBuf *out) {
+    if (!src) return;
+    size_t i = 0;
+    while (src[i]) {
+        const PathPrefix *best = NULL;
+        PathMatchKind best_kind = PATH_NO_MATCH;
+        if (src[i] == '/' && (i == 0 || is_path_left_boundary((unsigned char)src[i - 1]))) {
+            for (int k = 0; k < rw->count; k++) {
+                const PathPrefix *p = &rw->prefixes[k];
+                if (best && (p->len < best->len ||
+                             (p->len == best->len && (best->is_root || !p->is_root)))) {
+                    continue;
+                }
+                PathMatchKind kind = path_match_at(src + i, p);
+                if (kind == PATH_NO_MATCH) continue;
+                best      = p;
+                best_kind = kind;
+            }
+        }
+        if (!best) {
+            sb_append_char(out, src[i++]);
+            continue;
+        }
+
+        size_t j = i + best->len;
+        if (best_kind == PATH_SUB) {
+            while (src[j] == '/') j++;
+            unsigned char next = (unsigned char)src[j];
+            bool ends = next == '\0' || !is_path_char(next);
+            sb_append(out, best->is_root ? (ends ? "./" : "") : "~/");
+        } else if (best_kind == PATH_PUNCT) {
+            sb_append(out, best->is_root ? "./" : "~");
+        } else {
+            sb_append(out, best->is_root ? "." : "~");
+        }
+        i = j;
+    }
+    if (!out->data) sb_append(out, "");
+}
+
+/* Rewrite a StrBuf in place. */
+static void rewrite_local_paths_sb(const PathRewriter *rw, StrBuf *sb) {
+    StrBuf tmp;
+    sb_init(&tmp);
+    rewrite_local_paths(rw, sb->data ? sb->data : "", &tmp);
+    sb_free(sb);
+    *sb = tmp;
+}
+
+/* Rewrite then sanitize a single-line field such as a title. */
+static void rewrite_line(const PathRewriter *rw, char *dst, size_t dst_size, const char *src) {
+    StrBuf tmp;
+    sb_init(&tmp);
+    rewrite_local_paths(rw, src ? src : "", &tmp);
+    sanitize_line(dst, dst_size, tmp.data);
+    sb_free(&tmp);
+}
+
 static int acquire_lock(const char *dir) {
     char lock_path[MAX_PATH_BUF];
     int n = snprintf(lock_path, sizeof(lock_path), "%s/.lock", dir);
@@ -1231,7 +1396,7 @@ typedef struct {
     bool           has_type;
     TicketPriority priority;
     bool           has_priority;
-    char           title[MAX_FIELD_LEN];
+    StrBuf         title;  /* raw: rewritten and sanitized by the caller */
     bool           has_title;
     StrBuf         body;
     bool           has_body;
@@ -1243,6 +1408,7 @@ typedef struct {
 
 static bool parse_add_json(const char *src, AddJsonInput *in) {
     memset(in, 0, sizeof(*in));
+    sb_init(&in->title);
     sb_init(&in->body);
 
     JsonParser jp = { src };
@@ -1306,7 +1472,9 @@ static bool parse_add_json(const char *src, AddJsonInput *in) {
             }
             const char *v = val.data ? val.data : "";
             if (strcmp(k, "title") == 0) {
-                sanitize_line(in->title, sizeof(in->title), v);
+                sb_free(&in->title);
+                sb_init(&in->title);
+                sb_append(&in->title, v);
                 in->has_title = true;
             } else if (strcmp(k, "type") == 0) {
                 sanitize_line(in->type, sizeof(in->type), v);
@@ -1582,7 +1750,7 @@ static void print_usage(void) {
         "Common options:\n"
         "  --dir DIR                      Override .tickets directory (or AGENTICKET_DIR)\n"
         "  --json                         Machine-readable JSON output\n"
-        "  --by ACTOR                     Actor/agent name (or AGENTICKET_AGENT env)\n"
+        "  --by ACTOR                     Actor/agent name (or AGENTICKET_AGENT; default: agent)\n"
         "  --ttl DURATION                 Lease TTL: e.g. 15m, 1h, 90s, 2h30m (default: 30m)\n"
         "  --pid PID                      Optional local PID for instant crash detection\n"
         "  --token TOKEN                  Required to change or renew a claim unless forced\n",
@@ -1690,6 +1858,9 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
 
     Ticket t;
     ticket_init(&t);
+    /* Raw title; paths are rewritten once the store (and so ROOT) is known. */
+    StrBuf title_raw;
+    sb_init(&title_raw);
 
     if (from_json) {
         StrBuf raw;
@@ -1698,14 +1869,17 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             sb_append(&raw, json_arg);
         } else if (!read_stdin_all(&raw)) {
             sb_free(&raw);
+            sb_free(&title_raw);
             ticket_free(&t);
             print_error(as_json, "failed to read JSON from stdin");
             return 1;
         }
         AddJsonInput jin;
         if (!parse_add_json(raw.data ? raw.data : "", &jin)) {
+            sb_free(&jin.title);
             sb_free(&jin.body);
             sb_free(&raw);
+            sb_free(&title_raw);
             ticket_free(&t);
             print_error(as_json, "invalid JSON input");
             return 1;
@@ -1714,16 +1888,18 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
 
         if (jin.has_type && jin.type[0]) copy_str(t.type, sizeof(t.type), jin.type);
         if (jin.has_priority) t.priority = jin.priority;
-        if (jin.has_title) copy_str(t.title, sizeof(t.title), jin.title);
+        if (jin.has_title && jin.title.data) sb_append(&title_raw, jin.title.data);
         if (jin.has_body && jin.body.data) sb_append(&t.body, jin.body.data);
         if (jin.has_by) copy_str(t.created_by, sizeof(t.created_by), jin.by);
         for (int i = 0; i < jin.tag_count; i++) ticket_add_tag(&t, jin.tags[i]);
+        sb_free(&jin.title);
         sb_free(&jin.body);
     }
 
     if (type_arg) sanitize_line(t.type, sizeof(t.type), type_arg);
     for (char *p = t.type; *p; p++) *p = (char)tolower((unsigned char)*p);
     if (!is_valid_slug(t.type)) {
+        sb_free(&title_raw);
         ticket_free(&t);
         print_error(as_json, "invalid --type (use lowercase letters, digits, '-' or '_')");
         return 1;
@@ -1731,14 +1907,21 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
 
     if (prio_arg) {
         if (!str_to_prio(prio_arg, &t.priority)) {
+            sb_free(&title_raw);
             ticket_free(&t);
             print_error(as_json, "invalid --priority (use low, medium, high, critical)");
             return 1;
         }
     }
 
-    if (title_arg) sanitize_line(t.title, sizeof(t.title), title_arg);
+    if (title_arg) {
+        sb_free(&title_raw);
+        sb_init(&title_raw);
+        sb_append(&title_raw, title_arg);
+    }
+    sanitize_line(t.title, sizeof(t.title), title_raw.data);
     if (!t.title[0]) {
+        sb_free(&title_raw);
         ticket_free(&t);
         print_error(as_json, "missing required --title");
         return 1;
@@ -1749,6 +1932,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
         sb_init(&t.body);
         if (strcmp(body_arg, "-") == 0) {
             if (!read_stdin_all(&t.body)) {
+                sb_free(&title_raw);
                 ticket_free(&t);
                 print_error(as_json, "failed to read body from stdin");
                 return 1;
@@ -1771,15 +1955,23 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     char dir[MAX_PATH_BUF];
     bool existed = false;
     if (!resolve_tickets_dir(opt_dir, false, dir, sizeof(dir), &existed)) {
+        sb_free(&title_raw);
         ticket_free(&t);
         print_error(as_json, "could not resolve tickets directory");
         return 1;
     }
     if (!existed && !init_tickets_dir(dir)) {
+        sb_free(&title_raw);
         ticket_free(&t);
         print_error(as_json, "failed to create tickets directory");
         return 1;
     }
+
+    PathRewriter rw;
+    path_rewriter_init(&rw, dir);
+    rewrite_line(&rw, t.title, sizeof(t.title), title_raw.data);
+    sb_free(&title_raw);
+    rewrite_local_paths_sb(&rw, &t.body);
 
     int lock_fd = acquire_lock(dir);
     if (lock_fd < 0) {
@@ -1913,7 +2105,7 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
 
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
 
     for (size_t i = 0; i < count; i++) {
         ticket_eval_lease(&list[i], now, local_host);
@@ -1998,7 +2190,7 @@ static int cmd_show(const char *opt_dir, int argc, char **argv) {
 
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
     if (as_json) {
@@ -2091,7 +2283,7 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
     else get_default_actor(actor, sizeof(actor));
 
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
 
     char dir[MAX_PATH_BUF];
     bool existed = false;
@@ -2327,7 +2519,7 @@ static int cmd_heartbeat(const char *opt_dir, int argc, char **argv) {
     }
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
     char err[256];
@@ -2452,7 +2644,7 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
 
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
     char err[256];
@@ -2501,8 +2693,10 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
     sb_init(&logmsg);
     sb_append(&logmsg, cmd_name);
     if (note_arg && *note_arg) {
+        PathRewriter rw;
+        path_rewriter_init(&rw, dir);
         sb_append(&logmsg, ": ");
-        sb_append(&logmsg, note_arg);
+        rewrite_local_paths(&rw, note_arg, &logmsg);
     }
     ticket_append_log(&t, now, actor, logmsg.data);
     sb_free(&logmsg);
@@ -2619,8 +2813,10 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
             return 1;
         }
     }
+    PathRewriter rw;
+    path_rewriter_init(&rw, dir);
     if (title_arg) {
-        sanitize_line(t.title, sizeof(t.title), title_arg);
+        rewrite_line(&rw, t.title, sizeof(t.title), title_arg);
     }
     if (body_arg) {
         sb_free(&t.body);
@@ -2635,6 +2831,7 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
         } else {
             sb_append(&t.body, body_arg);
         }
+        rewrite_local_paths_sb(&rw, &t.body);
     }
     for (int i = 0; i < add_tag_count; i++) ticket_add_tags_csv(&t, add_tags[i]);
     for (int i = 0; i < rm_tag_count; i++) ticket_remove_tag(&t, rm_tags[i]);
@@ -2657,7 +2854,7 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
     }
 
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
     if (as_json) {
@@ -2733,8 +2930,10 @@ static int cmd_comment(const char *opt_dir, int argc, char **argv) {
     t.updated_at = now;
     StrBuf note;
     sb_init(&note);
+    PathRewriter rw;
+    path_rewriter_init(&rw, dir);
     sb_append(&note, "note: ");
-    sb_append(&note, msg);
+    rewrite_local_paths(&rw, msg, &note);
     ticket_append_log(&t, now, actor, note.data);
     sb_free(&note);
 
@@ -2748,7 +2947,7 @@ static int cmd_comment(const char *opt_dir, int argc, char **argv) {
     }
 
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
     if (as_json) {
@@ -2811,7 +3010,7 @@ static int cmd_reap(const char *opt_dir, int argc, char **argv) {
 
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
 
     StrBuf ids_json;
     sb_init(&ids_json);
@@ -2897,7 +3096,7 @@ static int cmd_stats(const char *opt_dir, int argc, char **argv) {
 
     time_t now = time(NULL);
     char local_host[MAX_SMALL_LEN];
-    get_local_hostname(local_host, sizeof(local_host));
+    get_local_host_id(local_host, sizeof(local_host));
 
     int c_open = 0, c_in_prog = 0, c_expired = 0, c_done = 0, c_cancel = 0;
     TypeBucket types[64];
