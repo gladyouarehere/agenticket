@@ -60,6 +60,8 @@ agenticket add --title "Run compatibility checks" --depends-on "$schema,$store"
 
 Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced. Record known prerequisites rather than defaulting to an empty list.
 
+When filing a finding, pass the exact ID of the model that found it with `--model` (JSON: `model`). Keep `--by` for the agent or harness. If the finder model is unknown, omit it rather than guessing. Tag the kind of issue (e.g. `concurrency` or `durability`). After verification, use `update <id> --add-tag confirmed` or `--add-tag false-positive`; if correcting a prior verdict, remove its tag with `--rm-tag` in the same update.
+
 ```bash
 agenticket add \
   --depends-on '' \

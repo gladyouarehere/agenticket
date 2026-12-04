@@ -104,6 +104,27 @@ ID2="$(printf '%s' "$JSON2" | json_field id)"
 ID3="$(cd "$TMP/repo" && "$BIN" add --depends-on '' --type improvement --priority critical --title 'Speed up index' --by agent-1)"
 pass "add (flags, stdin JSON, upward discovery, special chars)"
 
+(
+  cd "$TMP/repo"
+  [[ "$("$BIN" show "$ID3" --json | json_field model)" == null ]] || fail "inferred model from actor"
+  mkdir "$TMP/models"
+  cd "$TMP/models"
+  input='{"depends_on":[],"title":"Lost write","by":"codex","model":"astra-6.2"}'
+  id="$(printf '%s' "$input" | "$BIN" add --json | json_field id)"
+  "$BIN" update "$id" --add-tag durability,confirmed --by reviewer >/dev/null
+  "$BIN" list --all --tag confirmed --json | python3 -c '
+import json, sys
+t, = json.load(sys.stdin)
+assert (t["created_by"], t["model"]) == ("codex", "astra-6.2")
+assert "durability" in t["tags"]'
+  override="$(printf '%s' "$input" | "$BIN" add --model neon --json | json_field id)"
+  grep -qx 'model: neon' ".tickets/$override.md" || fail "--model did not override JSON"
+  printf -v long '%0128d' 0
+  expect_error add --title overlong --depends-on '' --model "$long"
+  expect_error add --from-json "{\"title\":\"overlong\",\"depends_on\":[],\"model\":\"$long\"}"
+)
+pass "reporting model is optional and survives independent review"
+
 # 3. Show & body preservation with fake '## Log' inside body
 SHOW1="$(cd "$TMP/repo" && "$BIN" show "$ID1" --json)"
 [[ "$(printf '%s' "$SHOW1" | json_field title)" == 'Crash on "empty" input' ]] || fail "title mismatch"

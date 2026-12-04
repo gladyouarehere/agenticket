@@ -418,6 +418,7 @@ typedef struct {
     time_t         created_at;
     time_t         updated_at;
     char           created_by[MAX_SMALL_LEN];
+    char           model[MAX_SMALL_LEN];
 
     /* Lease / claim state */
     char           claimed_by[MAX_SMALL_LEN];
@@ -1048,6 +1049,9 @@ static void serialize_ticket(const Ticket *t, StrBuf *out) {
     if (t->created_by[0]) {
         sb_append(out, "created_by: "); sb_append(out, t->created_by); sb_append_char(out, '\n');
     }
+    if (t->model[0]) {
+        sb_append(out, "model: "); sb_append(out, t->model); sb_append_char(out, '\n');
+    }
     if (t->claimed_by[0]) {
         sb_append(out, "claimed_by: "); sb_append(out, t->claimed_by); sb_append_char(out, '\n');
     }
@@ -1183,6 +1187,8 @@ static bool parse_ticket_content(const char *content, const char *id, bool full,
                     t->updated_at = parse_iso8601(val);
                 } else if (strcmp(key, "created_by") == 0) {
                     copy_str(t->created_by, sizeof(t->created_by), val);
+                } else if (strcmp(key, "model") == 0) {
+                    copy_str(t->model, sizeof(t->model), val);
                 } else if (strcmp(key, "claimed_by") == 0) {
                     copy_str(t->claimed_by, sizeof(t->claimed_by), val);
                 } else if (strcmp(key, "claimed_host") == 0) {
@@ -1699,6 +1705,7 @@ typedef struct {
     bool           has_body;
     char           by[MAX_SMALL_LEN];
     bool           has_by;
+    char           model[MAX_SMALL_LEN];
     bool           has_dependencies;
     char           tags[MAX_TAGS][MAX_TAG_LEN];
     int            tag_count;
@@ -1769,7 +1776,7 @@ static bool parse_add_json(const char *src, AddJsonInput *in, Dependencies *deps
         } else if ((strcmp(k, "title") == 0 || strcmp(k, "type") == 0 ||
                     strcmp(k, "priority") == 0 || strcmp(k, "body") == 0 ||
                     strcmp(k, "description") == 0 || strcmp(k, "by") == 0 ||
-                    strcmp(k, "created_by") == 0) && *jp.p == '"') {
+                    strcmp(k, "created_by") == 0 || strcmp(k, "model") == 0) && *jp.p == '"') {
             StrBuf val;
             sb_init(&val);
             if (!jp_parse_string(&jp, &val)) {
@@ -1801,6 +1808,13 @@ static bool parse_add_json(const char *src, AddJsonInput *in, Dependencies *deps
             } else if (strcmp(k, "by") == 0 || strcmp(k, "created_by") == 0) {
                 sanitize_line(in->by, sizeof(in->by), v);
                 in->has_by = true;
+            } else if (strcmp(k, "model") == 0) {
+                if (val.len >= sizeof(in->model)) {
+                    sb_free(&val);
+                    sb_free(&key);
+                    return false;
+                }
+                sanitize_line(in->model, sizeof(in->model), v);
             }
             sb_free(&val);
         } else {
@@ -1852,6 +1866,9 @@ static void append_ticket_json(StrBuf *sb, Ticket *t, time_t now, bool full, con
 
     sb_append(sb, ",\"created_by\":");
     if (t->created_by[0]) sb_append_json_str(sb, t->created_by);
+    else sb_append(sb, "null");
+    sb_append(sb, ",\"model\":");
+    if (t->model[0]) sb_append_json_str(sb, t->model);
     else sb_append(sb, "null");
 
     sb_append(sb, ",\"claimed_by\":");
@@ -2031,6 +2048,7 @@ static void print_ticket_full(const Ticket *t, time_t now) {
     printf("Created:  %s", ts);
     if (t->created_by[0]) printf(" by %s", t->created_by);
     printf("\n");
+    if (t->model[0]) printf("Model:    %s\n", t->model);
     format_iso8601(t->updated_at, ts, sizeof(ts));
     printf("Updated:  %s\n", ts);
 
@@ -2158,6 +2176,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     const char *title_arg = NULL;
     const char *body_arg  = NULL;
     const char *by_arg    = NULL;
+    const char *model_arg = NULL;
     const char *json_arg  = NULL;
     bool from_json        = false;
     const char *deps_arg = NULL;
@@ -2170,7 +2189,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             printf("Usage: agenticket add --title TITLE [--type bug|improvement|idea|task]\n"
                    "                      [--priority low|medium|high|critical] [--body TEXT|-]\n"
                    "                      --depends-on ID[,ID...] (use --depends-on '' for none)\n"
-                   "                      [--tag TAG]... [--by ACTOR] [--from-json] [--json]\n");
+                   "                      [--tag TAG]... [--by ACTOR] [--model MODEL] [--from-json] [--json]\n");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opt_dir = argv[++i];
@@ -2186,6 +2205,8 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             deps_arg = argv[++i];
         } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
             by_arg = argv[++i];
+        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            model_arg = argv[++i];
         } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
             if (tag_arg_count < MAX_TAGS) tags_arg[tag_arg_count++] = argv[++i];
             else i++;
@@ -2219,6 +2240,10 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     }
 
     Ticket t;
+    if (model_arg && strlen(model_arg) >= sizeof(t.model)) {
+        print_error(as_json, "model ID too long");
+        return 1;
+    }
     ticket_init(&t);
     /* Raw title; paths are rewritten once the store (and so ROOT) is known. */
     StrBuf title_raw;
@@ -2255,6 +2280,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
         if (jin.has_title && jin.title.data) sb_append(&title_raw, jin.title.data);
         if (jin.has_body && jin.body.data) sb_append(&t.body, jin.body.data);
         if (jin.has_by) copy_str(t.created_by, sizeof(t.created_by), jin.by);
+        copy_str(t.model, sizeof(t.model), jin.model);
         for (int i = 0; i < jin.tag_count; i++) ticket_add_tag(&t, jin.tags[i]);
         sb_free(&jin.title);
         sb_free(&jin.body);
@@ -2328,6 +2354,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     } else if (!t.created_by[0]) {
         get_default_actor(t.created_by, sizeof(t.created_by));
     }
+    if (model_arg) sanitize_line(t.model, sizeof(t.model), model_arg);
 
     char dir[MAX_PATH_BUF];
     bool existed = false;
