@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <libgen.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -671,6 +672,15 @@ static bool ensure_dir(const char *path) {
     return true;
 }
 
+/* A published write still returns its ticket ID or token, even if the directory sync failed. */
+static bool durability_unconfirmed;
+
+static int sync_fd(int fd) {
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 static bool write_file_atomic(const char *path, const char *data, size_t len) {
     char tmp_path[MAX_PATH_BUF];
     char rand_sfx[9];
@@ -693,13 +703,10 @@ static bool write_file_atomic(const char *path, const char *data, size_t len) {
         }
         off += (size_t)w;
     }
-    if (fsync(fd) != 0) {
-        /* fsync may fail with EINVAL on some virtual filesystems; tolerate only EINVAL */
-        if (errno != EINVAL) {
-            close(fd);
-            unlink(tmp_path);
-            return false;
-        }
+    if (sync_fd(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        return false;
     }
     if (close(fd) != 0) {
         unlink(tmp_path);
@@ -709,6 +716,14 @@ static bool write_file_atomic(const char *path, const char *data, size_t len) {
         unlink(tmp_path);
         return false;
     }
+    /* tmp_path is no longer needed; dirname may modify it. */
+    int dir_fd = open(dirname(tmp_path), O_RDONLY | O_DIRECTORY);
+    if (dir_fd < 0 || sync_fd(dir_fd) != 0) {
+        fprintf(stderr, "agenticket: %s is visible, but crash durability is unconfirmed: %s\n",
+                path, strerror(errno));
+        durability_unconfirmed = true;
+    }
+    if (dir_fd >= 0) close(dir_fd);
     return true;
 }
 
@@ -3434,6 +3449,7 @@ static int cmd_reap(const char *opt_dir, int argc, char **argv) {
     sb_init(&ids_json);
     sb_append_char(&ids_json, '[');
     int reaped = 0;
+    bool save_failed = false;
 
     for (size_t i = 0; i < count; i++) {
         Ticket *t = &list[i];
@@ -3449,6 +3465,8 @@ static int cmd_reap(const char *opt_dir, int argc, char **argv) {
             ticket_clear_claim(t);
             ticket_append_log(t, now, "system", msg);
             if (!save_ticket_file(dir, t)) {
+                fprintf(stderr, "agenticket: could not save %s while reaping\n", t->id);
+                save_failed = true;
                 continue;
             }
         }
@@ -3477,7 +3495,7 @@ static int cmd_reap(const char *opt_dir, int argc, char **argv) {
     sb_free(&ids_json);
     for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
     free(list);
-    return 0;
+    return save_failed ? 1 : 0;
 }
 
 typedef struct {
@@ -3595,7 +3613,7 @@ static int cmd_stats(const char *opt_dir, int argc, char **argv) {
  * Main Entry Point
  * ============================================================================ */
 
-int main(int argc, char **argv) {
+static int run_cli(int argc, char **argv) {
     const char *opt_dir = NULL;
     int i = 1;
 
@@ -3646,4 +3664,9 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "agenticket: unknown command '%s' (run 'agenticket --help')\n", cmd);
     return 1;
+}
+
+int main(int argc, char **argv) {
+    int rc = run_cli(argc, argv);
+    return rc == 0 && durability_unconfirmed ? 3 : rc;
 }

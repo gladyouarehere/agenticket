@@ -492,6 +492,26 @@ mkdir "$TMP/deps"
 )
 pass "explicit prerequisites govern creation, inspection and atomic claims"
 
+(
+  src=$(cd "$(dirname "$0")/.." && pwd)
+  read -ra cc <<<"${CC:-cc}"
+  "${cc[@]}" -std=c99 -Dfsync=test_fsync "$src/agenticket.c" "$src/tests/fault_fsync.c" -o "$TMP/fault"
+  mkdir "$TMP/durability"
+  cd "$TMP/durability"
+  id=$("$BIN" add --depends-on '' --title Original)
+  cp ".tickets/$id.md" "$TMP/before-sync"
+  if TEST_FSYNC=file "$TMP/fault" update "$id" --title Replaced; then fail "ignored file fsync EINVAL"; fi
+  cmp "$TMP/before-sync" ".tickets/$id.md" || fail "published despite failed file sync"
+  if compgen -G '.tickets/*.tmp.*' >/dev/null; then fail "left a temporary file"; fi
+  rc=0
+  claim=$(TEST_FSYNC=store "$TMP/fault" claim "$id" --json 2>warning) || rc=$?
+  [[ $rc == 3 ]] || fail "directory sync failure returned $rc"
+  grep -F "$id.md is visible, but crash durability is unconfirmed" warning >/dev/null || fail "missing durability warning"
+  token=$(json_field claim_token <<<"$claim")
+  "$BIN" done "$id" --token "$token" >/dev/null || fail "published claim token unusable"
+)
+pass "file sync failure preserves the ticket; directory sync failure preserves the claim and warns"
+
 # Concurrency stress test: 40 parallel agents claiming 25 tickets
 STRESS="$TMP/stress"
 mkdir -p "$STRESS"
