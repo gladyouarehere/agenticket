@@ -91,17 +91,17 @@ grep -qx 'No active tickets\.' "$TMP/repo/TICKETS.md" || fail "init omitted the 
 pass "init creates .tickets and .gitignore"
 
 # 2. Add via flags and via piped JSON
-ID1="$(cd "$TMP/repo" && "$BIN" add --type bug --priority high --title 'Crash on "empty" input' --body $'Line 1\nLine 2\n\n## Log\nNot a real log' --tag parser,crash --by agent-1)"
+ID1="$(cd "$TMP/repo" && "$BIN" add --depends-on '' --type bug --priority high --title 'Crash on "empty" input' --body $'Line 1\nLine 2\n\n## Log\nNot a real log' --tag parser,crash --by agent-1)"
 [[ "$ID1" == tk-* ]] || fail "unexpected id: $ID1"
 
-JSON2="$(cd "$TMP/repo/sub/deep" && printf '{"type":"idea","priority":"low","title":"Add dark mode \\u2713","body":"Nice to have\\nmultiline","tags":["ui","ux"],"by":"agent-2"}' | "$BIN" add --json)"
+JSON2="$(cd "$TMP/repo/sub/deep" && printf '{"depends_on":[],"type":"idea","priority":"low","title":"Add dark mode \\u2713","body":"Nice to have\\nmultiline","tags":["ui","ux"],"by":"agent-2"}' | "$BIN" add --json)"
 ID2="$(printf '%s' "$JSON2" | json_field id)"
 [[ "$(printf '%s' "$JSON2" | json_field type)" == "idea" ]] || fail "json input type mismatch"
 [[ "$(printf '%s' "$JSON2" | json_field priority)" == "low" ]] || fail "json input priority mismatch"
 [[ "$(printf '%s' "$JSON2" | json_field tags 0)" == "ui" ]] || fail "json input tag mismatch"
 [[ -f "$TMP/repo/.tickets/$ID2.md" ]] || fail "upward discovery failed from sub/deep"
 
-ID3="$(cd "$TMP/repo" && "$BIN" add --type improvement --priority critical --title 'Speed up index' --by agent-1)"
+ID3="$(cd "$TMP/repo" && "$BIN" add --depends-on '' --type improvement --priority critical --title 'Speed up index' --by agent-1)"
 pass "add (flags, stdin JSON, upward discovery, special chars)"
 
 # 3. Show & body preservation with fake '## Log' inside body
@@ -247,7 +247,7 @@ mkdir "$TMP/overview"
 (
   cd "$TMP/overview"
   printf 'Handwritten project file\n' >TICKETS.md
-  REMOVED="$("$BIN" add --title "Will be removed" 2>"$TMP/overview-warning")"
+  REMOVED="$("$BIN" add --depends-on '' --title "Will be removed" 2>"$TMP/overview-warning")"
   grep -qF 'could not refresh TICKETS.md' "$TMP/overview-warning" || fail "missing overview warning"
   grep -qx 'Handwritten project file' TICKETS.md || fail "overwrote a handwritten file"
   mv TICKETS.md "$TMP/handwritten.md"
@@ -271,7 +271,7 @@ git init -q --template= --separate-git-dir "$TMP/nested-git" "$INNER"
 (
   cd "$INNER/src"
   [[ "$("$BIN" list --json)" == '[]' ]] || fail "nested checkout read parent tickets"
-  INNER_ID="$("$BIN" add --title "Nested project")"
+  INNER_ID="$("$BIN" add --depends-on '' --title "Nested project")"
   grep -qF "| [$INNER_ID](.tickets/$INNER_ID.md)" "$INNER/TICKETS.md" ||
     fail "first add did not publish an overview at the Git root"
   [[ -f "$INNER/.tickets/$INNER_ID.md" ]] || fail "first add missed nearest Git root"
@@ -279,7 +279,7 @@ git init -q --template= --separate-git-dir "$TMP/nested-git" "$INNER"
   [[ "$(printf '%s' "$INIT" | json_field dir)" == "$TMP/custom" ]] ||
     fail "init ignored AGENTICKET_DIR"
   [[ -f "$TMP/custom/.gitignore" ]] || fail "init did not create the configured store"
-  CUSTOM_ID="$(AGENTICKET_DIR="$TMP/custom" "$BIN" add --title "Custom store ticket")"
+  CUSTOM_ID="$(AGENTICKET_DIR="$TMP/custom" "$BIN" add --depends-on '' --title "Custom store ticket")"
   grep -qF "| [$CUSTOM_ID](./$CUSTOM_ID.md)" "$TMP/custom/TICKETS.md" ||
     fail "custom store overview link is wrong"
   [[ ! -e "$INNER/src/.tickets" ]] || fail "init created a stray store"
@@ -294,7 +294,7 @@ pass "discovery isolates nested Git projects and init respects the configured st
   main="$TMP/worktree project"
   git init -q --template= "$main"
   cd "$main"
-  id="$("$BIN" add --title 'Shared work')"
+  id="$("$BIN" add --depends-on '' --title 'Shared work')"
   git add .tickets TICKETS.md
   git -c user.name=test -c user.email=test@example.invalid commit -qm seed
   git worktree add -q --detach "$TMP/worker A"
@@ -310,7 +310,7 @@ pass "discovery isolates nested Git projects and init respects the configured st
   cd "$TMP/worker B/src"
   [[ "$("$BIN" show "$id" --json | json_field status)" == done ]] || fail "worktree missed completion"
   [[ "$("$BIN" init --json | json_field dir)" == "$main/.tickets" ]] || fail "worktree initialized its own store"
-  next="$("$BIN" add --title 'From worktree' --body "$TMP/worker B/src/file.c")"
+  next="$("$BIN" add --depends-on '' --title 'From worktree' --body "$TMP/worker B/src/file.c")"
   cd "$main"
   [[ "$("$BIN" show "$next" --json | json_field body)" == src/file.c ]] || fail "worktree add missed shared store or leaked its path"
 )
@@ -337,7 +337,7 @@ pass "missing and misnamed ticket files are rejected safely"
     printf -v TAG '%02d%061d' "$i" 0
     TAGS+="${TAGS:+,}$TAG"
   done
-  TAGGED="$("$BIN" add --title "Many tags" --tag "$TAGS")"
+  TAGGED="$("$BIN" add --depends-on '' --title "Many tags" --tag "$TAGS")"
   "$BIN" comment "$TAGGED" "Rewrite the ticket" >/dev/null
   "$BIN" show "$TAGGED" --json |
     python3 -c 'import json, sys; assert json.load(sys.stdin)["tags"] == sys.argv[1].split(",")' "$TAGS"
@@ -356,14 +356,14 @@ priv() {
 pbody() { priv show "$1" --json | json_field body; }
 ptitle() { priv show "$1" --json | json_field title; }
 
-ANON="$(priv add --title "Anonymous actor")"
+ANON="$(priv add --depends-on '' --title "Anonymous actor")"
 grep -qx "created_by: agent" "$PSTORE/$ANON.md" || fail "default actor is not 'agent'"
 ! grep -rqF alice-test "$PSTORE" || fail "user name leaked into the store"
 pass "default actor is anonymous"
 
 check_rewrite() {
   local id out
-  id="$(priv add --title "rewrite case" --body "$1")"
+  id="$(priv add --depends-on '' --title "rewrite case" --body "$1")"
   out="$(pbody "$id")"
   [[ "$out" == "$2" ]] || fail "rewrite: '$1' gave '$out', expected '$2'"
   rm "$PSTORE/$id.md"
@@ -382,21 +382,21 @@ check_rewrite "$PROJ//src" "src"
 check_rewrite "“$PROJ/a.c”" "“a.c”"
 check_rewrite $'line one\n  see '"$PROJ/x.c"$'\nline three' $'line one\n  see x.c\nline three'
 check_rewrite "no paths here: /usr/bin/env a/b ./c ~/d" "no paths here: /usr/bin/env a/b ./c ~/d"
-TID="$(priv add --title "Fix $PROJ/src/foo.c in $PROJ.")"
+TID="$(priv add --depends-on '' --title "Fix $PROJ/src/foo.c in $PROJ.")"
 [[ "$(ptitle "$TID")" == "Fix src/foo.c in ./." ]] || fail "title not rewritten: $(ptitle "$TID")"
 pass "local absolute paths are rewritten relative to the project and ~"
 
 P="$PROJ/src/main.c"
 H="$HOMEDIR/notes.txt"
-EID="$(priv add --title "Title $P" --body "Body $H" --tag paths)"
+EID="$(priv add --depends-on '' --title "Title $P" --body "Body $H" --tag paths)"
 [[ "$(ptitle "$EID")" == "Title src/main.c" ]] || fail "add --title not rewritten"
 [[ "$(pbody "$EID")" == "Body ~/notes.txt" ]] || fail "add --body not rewritten"
-SID="$(printf 'stdin %s\n' "$P" | priv add --title "stdin body" --body -)"
+SID="$(printf 'stdin %s\n' "$P" | priv add --depends-on '' --title "stdin body" --body -)"
 [[ "$(pbody "$SID")" == "stdin src/main.c" ]] || fail "add --body - not rewritten"
-JID="$(printf '{"title":"json %s","body":"json body %s"}' "$P" "$H" | priv add --json | json_field id)"
+JID="$(printf '{"depends_on":[],"title":"json %s","body":"json body %s"}' "$P" "$H" | priv add --json | json_field id)"
 [[ "$(ptitle "$JID")" == "json src/main.c" ]] || fail "JSON title not rewritten"
 [[ "$(pbody "$JID")" == "json body ~/notes.txt" ]] || fail "JSON body not rewritten"
-DID="$(priv add --from-json "{\"title\":\"desc\",\"description\":\"desc $P\"}")"
+DID="$(priv add --from-json "{\"depends_on\":[],\"title\":\"desc\",\"description\":\"desc $P\"}")"
 [[ "$(pbody "$DID")" == "desc src/main.c" ]] || fail "JSON description not rewritten"
 priv update "$SID" --title "upd $H" --body "upd body $P" >/dev/null
 [[ "$(ptitle "$SID")" == "upd ~/notes.txt" ]] || fail "update --title not rewritten"
@@ -416,16 +416,16 @@ done
 pass "paths are rewritten through every free-text entry point"
 
 mkdir -p "$TMP/reldir/work" "$TMP/reldir/flat"
-RID="$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets/ add --title "rel" --body "see $TMP/reldir/work/a.c")"
+RID="$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets/ add --depends-on '' --title "rel" --body "see $TMP/reldir/work/a.c")"
 [[ "$(cd "$TMP/reldir" && "$BIN" --dir work/.tickets show "$RID" --json | json_field body)" == "see a.c" ]] ||
   fail "relative --dir did not use its parent as the project root"
-FID="$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets add --title "flat" --body "in $TMP/reldir/flat.")"
+FID="$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets add --depends-on '' --title "flat" --body "in $TMP/reldir/flat.")"
 grep -qF "| [$RID](.tickets/$RID.md)" "$TMP/reldir/work/TICKETS.md" ||
   fail "relative --dir did not publish the overview beside .tickets"
 [[ "$(cd "$TMP/reldir/flat" && "$BIN" --dir .tickets show "$FID" --json | json_field body)" == "in ./." ]] ||
   fail "--dir without a slash did not use the current directory as the project root"
 ln -s "$HOMEDIR" "$TMP/homelink"
-LID="$(cd "$PROJ" && HOME="$TMP/homelink/" "$BIN" add --title "link" --body "$TMP/homelink/a and $HOMEDIR/b")"
+LID="$(cd "$PROJ" && HOME="$TMP/homelink/" "$BIN" add --depends-on '' --title "link" --body "$TMP/homelink/a and $HOMEDIR/b")"
 [[ "$(pbody "$LID")" == "~/a and ~/b" ]] || fail "symlinked HOME not rewritten: $(pbody "$LID")"
 pass "relative --dir and symlinked HOME are handled"
 
@@ -439,12 +439,65 @@ grep -qE '^claimed_host: host-[0-9a-f]{12}$' "$PSTORE/$ANON.md" || fail "claimed
   fail "dead PID not detected with host fingerprint"
 pass "claimed_host stores a host fingerprint and dead PIDs are still detected"
 
+mkdir "$TMP/deps"
+(
+  cd "$TMP/deps"
+  for args in flags json; do
+    if [[ $args == flags ]]; then create=(--title omitted); else create=(--from-json '{"title":"omitted"}'); fi
+    if err=$("$BIN" add "${create[@]}" --json 2>&1); then fail "accepted omitted dependencies"; fi
+    [[ $(json_field error <<<"$err") == *"Missing dependencies"*"--depends-on"* ]] || fail "$err"
+  done
+  [[ ! -e .tickets ]] || fail "invalid creation initialized the store"
+  expect_error add --from-json '{"title":"invalid","depends_on":null}'
+  cli=$("$BIN" add --title CLI --depends-on '' --priority high)
+  store=$("$BIN" add --title Store --depends-on '')
+  child=$(printf '{"title":"Publish","priority":"critical","depends_on":["%s","%s"]}' "$cli" "$store" |
+    "$BIN" add --json | json_field id)
+  # A pre-feature ticket must remain claimable.
+  grep -v '^depends_on:' ".tickets/$cli.md" >"$TMP/legacy.md"
+  mv "$TMP/legacy.md" ".tickets/$cli.md"
+  claim=$("$BIN" claim --next --json)
+  [[ $(json_field id <<<"$claim") == "$cli" ]] || fail "next offered a blocked critical ticket"
+  token=$(json_field claim_token <<<"$claim")
+  [[ $("$BIN" deps "$child") == "$cli  in_progress"$'\n'"$store  open" ]] || fail "wrong dependency states"
+  [[ $("$BIN" list --available --json | json_field 0 id) == "$store" ]] || fail "list offered blocked work"
+  cp ".tickets/$child.md" "$TMP/before-claim"
+  for args in direct forced next; do
+    case $args in direct) pick=("$child");; forced) pick=("$child" --force);; next) pick=(--next --priority critical);; esac
+    if err=$("$BIN" claim "${pick[@]}" --json 2>&1); then fail "claimed blocked work"; fi
+    [[ $(json_field error <<<"$err") == *"$cli (in_progress)"*"$store (open)"* ]] || fail "$err"
+  done
+  cmp ".tickets/$child.md" "$TMP/before-claim" || fail "blocked claim changed the ticket"
+  leaf=$("$BIN" add --title Leaf --depends-on "$child")
+  expect_error update "$store" --depends-on "$leaf"
+  expect_error update "$store" --depends-on "$store"
+  expect_error add --title Typo --depends-on tk-absent
+  "$BIN" done "$cli" --token "$token" >/dev/null
+  "$BIN" cancel "$store" >/dev/null
+  [[ $("$BIN" deps "$child" --json | json_field 1 status) == cancelled ]] || fail "lost cancelled dependency"
+  expect_error claim "$child"
+  "$BIN" reopen "$store" >/dev/null
+  "$BIN" done "$store" >/dev/null
+  [[ $("$BIN" show "$child" --json | json_field available) == true ]] || fail "all done did not unblock"
+  [[ $("$BIN" claim --next --json | json_field id) == "$child" ]] || fail "next did not take newly ready ticket"
+  "$BIN" reopen "$cli" >/dev/null
+  expect_error claim "$child" --force
+  "$BIN" update "$leaf" --depends-on "$store,$child" >/dev/null
+  expect_error claim "$leaf"
+  mv ".tickets/$cli.md" "$TMP/removed.md"
+  [[ $("$BIN" deps "$child" --json | json_field 0 status) == missing ]] || fail "missing dependency hidden"
+  expect_error claim "$child" --force
+  "$BIN" update "$leaf" --depends-on '' >/dev/null
+  [[ $("$BIN" claim "$leaf" --json | json_field id) == "$leaf" ]] || fail "clearing dependencies did not unblock"
+)
+pass "explicit prerequisites govern creation, inspection and atomic claims"
+
 # Concurrency stress test: 40 parallel agents claiming 25 tickets
 STRESS="$TMP/stress"
 mkdir -p "$STRESS"
 "$BIN" init --dir "$STRESS/.tickets" >/dev/null
 for i in $(seq 1 25); do
-  "$BIN" --dir "$STRESS/.tickets" add --type task --title "Job $i" >/dev/null
+  "$BIN" --dir "$STRESS/.tickets" add --depends-on '' --type task --title "Job $i" >/dev/null
 done
 
 RESULTS="$TMP/stress_results"

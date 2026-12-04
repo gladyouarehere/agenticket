@@ -372,6 +372,43 @@ typedef enum {
 } TicketPriority;
 
 typedef struct {
+    char id[65];
+    const char *status; /* Resolved on demand, never persisted. */
+} Dependency;
+
+typedef struct {
+    Dependency *items;
+    size_t count;
+} Dependencies;
+
+static bool add_dependency(Dependencies *deps, const char *s, size_t len) {
+    Dependency d = {0};
+    if (len >= sizeof(d.id) || memchr(s, '\0', len)) return false;
+    memcpy(d.id, s, len);
+    if (!is_valid_id(d.id)) return false;
+    for (size_t i = 0; i < deps->count; i++)
+        if (strcmp(deps->items[i].id, d.id) == 0) return true;
+    Dependency *items = realloc(deps->items, (deps->count + 1) * sizeof(d));
+    if (!items) return false;
+    deps->items = items;
+    items[deps->count++] = d;
+    return true;
+}
+
+static bool parse_dependencies(Dependencies *deps, const char *s, size_t len) {
+    if (!len) return true;
+    for (;;) {
+        const char *comma = memchr(s, ',', len);
+        size_t n = comma ? (size_t)(comma - s) : len;
+        if (!add_dependency(deps, s, n)) return false;
+        if (!comma) return true;
+        len -= n + 1;
+        s = comma + 1;
+        while (len && *s == ' ') { s++; len--; }
+    }
+}
+
+typedef struct {
     char           id[MAX_SMALL_LEN];
     char           type[MAX_SMALL_LEN];
     TicketStatus   status;
@@ -392,6 +429,7 @@ typedef struct {
     /* Tags */
     char           tags[MAX_TAGS][MAX_TAG_LEN];
     int            tag_count;
+    Dependencies   deps;
 
     /* Content */
     StrBuf         body;
@@ -412,6 +450,7 @@ static void ticket_init(Ticket *t) {
 }
 
 static void ticket_free(Ticket *t) {
+    free(t->deps.items);
     sb_free(&t->body);
     sb_free(&t->log);
 }
@@ -582,8 +621,14 @@ static TicketStatus ticket_effective_status(const Ticket *t) {
     return t->status;
 }
 
+static bool dependencies_done(const Ticket *t) {
+    for (size_t i = 0; i < t->deps.count; i++)
+        if (strcmp(t->deps.items[i].status, "done") != 0) return false;
+    return true;
+}
+
 static bool ticket_is_available(const Ticket *t) {
-    return ticket_effective_status(t) == STATUS_OPEN;
+    return ticket_effective_status(t) == STATUS_OPEN && dependencies_done(t);
 }
 
 static bool status_is_active(TicketStatus status) {
@@ -1018,6 +1063,12 @@ static void serialize_ticket(const Ticket *t, StrBuf *out) {
         }
         sb_append_char(out, '\n');
     }
+    sb_append(out, "depends_on:");
+    for (size_t i = 0; i < t->deps.count; i++) {
+        sb_append(out, i ? ", " : " ");
+        sb_append(out, t->deps.items[i].id);
+    }
+    sb_append_char(out, '\n');
     sb_append(out, "---\n");
 
     if (t->body.len > 0) {
@@ -1094,6 +1145,8 @@ static bool parse_ticket_content(const char *content, const char *id, bool full,
                     vstart++;
                     vlen--;
                 }
+                if (strcmp(key, "depends_on") == 0 &&
+                    !parse_dependencies(&t->deps, vstart, vlen)) return false;
                 char val[MAX_TAGS * (MAX_TAG_LEN + 1)];
                 if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
                 memcpy(val, vstart, vlen);
@@ -1250,6 +1303,66 @@ static bool load_all_tickets(const char *dir, bool full, Ticket **out_list, size
     *out_list  = list;
     *out_count = count;
     return true;
+}
+
+/* Queue scans already have the effective statuses; individual commands read only their predecessors. */
+static void resolve_dependencies(const char *dir, Ticket *t, time_t now, const Ticket *list, size_t count) {
+    char host[MAX_SMALL_LEN] = "";
+    for (size_t i = 0; i < t->deps.count; i++) {
+        Dependency *d = &t->deps.items[i];
+        if (d->status) continue;
+        d->status = "missing";
+        if (list) {
+            for (size_t j = 0; j < count; j++) {
+                if (strcmp(list[j].id, d->id) != 0) continue;
+                d->status = status_to_str(ticket_effective_status(&list[j]));
+                break;
+            }
+        } else {
+            Ticket dep;
+            if (load_ticket_file(dir, d->id, false, &dep)) {
+                if (!host[0]) get_local_host_id(host, sizeof(host));
+                ticket_eval_lease(&dep, now, host);
+                d->status = status_to_str(ticket_effective_status(&dep));
+            }
+            ticket_free(&dep);
+        }
+    }
+}
+
+/* Validate the proposed edges under the write lock; visit each reachable ticket once. */
+static bool validate_dependencies(const char *dir, const Ticket *t, char *error, size_t size) {
+    Dependencies queue = {0};
+    const Dependencies *edges = &t->deps;
+    Ticket dep;
+    ticket_init(&dep);
+    size_t next = 0;
+    bool ok = false;
+    for (;;) {
+        for (size_t i = 0; i < edges->count; i++) {
+            const char *id = edges->items[i].id;
+            if (strcmp(id, t->id) == 0) {
+                snprintf(error, size, "dependency cycle back to %s", id);
+                goto finish;
+            }
+            if (!add_dependency(&queue, id, strlen(id))) {
+                snprintf(error, size, "could not validate dependencies");
+                goto finish;
+            }
+        }
+        if (next == queue.count) { ok = true; break; }
+        ticket_free(&dep);
+        const char *id = queue.items[next++].id;
+        if (!load_ticket_file(dir, id, false, &dep)) {
+            snprintf(error, size, "dependency not found: %s", id);
+            break;
+        }
+        edges = &dep.deps;
+    }
+finish:
+    ticket_free(&dep);
+    free(queue.items);
+    return ok;
 }
 
 static int compare_tickets_priority(const void *a, const void *b) {
@@ -1571,11 +1684,12 @@ typedef struct {
     bool           has_body;
     char           by[MAX_SMALL_LEN];
     bool           has_by;
+    bool           has_dependencies;
     char           tags[MAX_TAGS][MAX_TAG_LEN];
     int            tag_count;
 } AddJsonInput;
 
-static bool parse_add_json(const char *src, AddJsonInput *in) {
+static bool parse_add_json(const char *src, AddJsonInput *in, Dependencies *deps) {
     memset(in, 0, sizeof(*in));
     sb_init(&in->title);
     sb_init(&in->body);
@@ -1603,7 +1717,10 @@ static bool parse_add_json(const char *src, AddJsonInput *in) {
         jp_skip_ws(&jp);
 
         const char *k = key.data ? key.data : "";
-        if (strcmp(k, "tags") == 0 && *jp.p == '[') {
+        bool is_deps = strcmp(k, "depends_on") == 0;
+        if (is_deps && *jp.p != '[') { sb_free(&key); return false; }
+        if (is_deps) in->has_dependencies = true;
+        if ((is_deps || strcmp(k, "tags") == 0) && *jp.p == '[') {
             jp.p++;
             jp_skip_ws(&jp);
             if (*jp.p == ']') {
@@ -1617,7 +1734,13 @@ static bool parse_add_json(const char *src, AddJsonInput *in) {
                         sb_free(&key);
                         return false;
                     }
-                    if (in->tag_count < MAX_TAGS && tv.data && tv.data[0]) {
+                    if (is_deps) {
+                        if (!tv.len || !add_dependency(deps, tv.data, tv.len)) {
+                            sb_free(&tv);
+                            sb_free(&key);
+                            return false;
+                        }
+                    } else if (in->tag_count < MAX_TAGS && tv.data && tv.data[0]) {
                         sanitize_line(in->tags[in->tag_count++], MAX_TAG_LEN, tv.data);
                     }
                     sb_free(&tv);
@@ -1687,7 +1810,8 @@ static bool parse_add_json(const char *src, AddJsonInput *in) {
  * Output Formatting (JSON and Human-Readable Text)
  * ============================================================================ */
 
-static void append_ticket_json(StrBuf *sb, const Ticket *t, time_t now, bool full) {
+static void append_ticket_json(StrBuf *sb, Ticket *t, time_t now, bool full, const char *dir) {
+    resolve_dependencies(dir, t, now, NULL, 0);
     char ts[32];
     char num[64];
 
@@ -1697,6 +1821,12 @@ static void append_ticket_json(StrBuf *sb, const Ticket *t, time_t now, bool ful
     sb_append(sb, ",\"status\":");    sb_append_json_str(sb, status_to_str(ticket_effective_status(t)));
     sb_append(sb, ",\"stored_status\":"); sb_append_json_str(sb, status_to_str(t->status));
     sb_append(sb, ",\"available\":"); sb_append(sb, ticket_is_available(t) ? "true" : "false");
+    sb_append(sb, ",\"depends_on\":[");
+    for (size_t i = 0; i < t->deps.count; i++) {
+        if (i) sb_append_char(sb, ',');
+        sb_append_json_str(sb, t->deps.items[i].id);
+    }
+    sb_append_char(sb, ']');
     sb_append(sb, ",\"priority\":");  sb_append_json_str(sb, prio_to_str(t->priority));
     sb_append(sb, ",\"title\":");     sb_append_json_str(sb, t->title);
 
@@ -1840,6 +1970,37 @@ static void print_ticket_row(const Ticket *t, time_t now) {
            t->id, eff, prio_to_str(t->priority), t->type, t->title, extra);
 }
 
+static void print_dependencies(const Ticket *t, bool as_json) {
+    if (as_json) putchar('[');
+    else if (!t->deps.count) puts("No dependencies.");
+    for (size_t i = 0; i < t->deps.count; i++) {
+        const Dependency *d = &t->deps.items[i];
+        if (as_json)
+            printf("%s{\"id\":\"%s\",\"status\":\"%s\"}", i ? "," : "", d->id, d->status);
+        else
+            printf("%s  %s\n", d->id, d->status);
+    }
+    if (as_json) puts("]");
+}
+
+static void print_blocked(const Ticket *t, bool as_json) {
+    StrBuf msg;
+    sb_init(&msg);
+    sb_append(&msg, t->id);
+    sb_append(&msg, " blocked; prerequisites must be done:");
+    for (size_t i = 0; i < t->deps.count; i++) {
+        const Dependency *d = &t->deps.items[i];
+        if (strcmp(d->status, "done") == 0) continue;
+        sb_append_char(&msg, ' ');
+        sb_append(&msg, d->id);
+        sb_append(&msg, " (");
+        sb_append(&msg, d->status);
+        sb_append_char(&msg, ')');
+    }
+    print_error(as_json, msg.data);
+    sb_free(&msg);
+}
+
 static void print_ticket_full(const Ticket *t, time_t now) {
     char ts[32];
     printf("ID:       %s\n", t->id);
@@ -1906,6 +2067,7 @@ static void print_usage(void) {
         "  list       [options]           List tickets (default: open & in_progress)\n"
         "  show       <id> [--json]       Show full ticket details\n"
         "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
+        "  deps       <id> [--json]       List direct prerequisites and their statuses\n"
         "  heartbeat  <id> [options]      Extend lease TTL on a claimed ticket (alias: renew)\n"
         "  release    <id> [options]      Return a claimed ticket back to open\n"
         "  done       <id> [options]      Mark a ticket done (alias: close)\n"
@@ -1983,6 +2145,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     const char *by_arg    = NULL;
     const char *json_arg  = NULL;
     bool from_json        = false;
+    const char *deps_arg = NULL;
     bool as_json          = false;
     const char *tags_arg[MAX_TAGS];
     int tag_arg_count = 0;
@@ -1991,6 +2154,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: agenticket add --title TITLE [--type bug|improvement|idea|task]\n"
                    "                      [--priority low|medium|high|critical] [--body TEXT|-]\n"
+                   "                      --depends-on ID[,ID...] (use --depends-on '' for none)\n"
                    "                      [--tag TAG]... [--by ACTOR] [--from-json] [--json]\n");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
@@ -2003,6 +2167,8 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             title_arg = argv[++i];
         } else if ((strcmp(argv[i], "--body") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc) {
             body_arg = argv[++i];
+        } else if (strcmp(argv[i], "--depends-on") == 0 && !deps_arg && i + 1 < argc) {
+            deps_arg = argv[++i];
         } else if (strcmp(argv[i], "--by") == 0 && i + 1 < argc) {
             by_arg = argv[++i];
         } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
@@ -2043,6 +2209,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     StrBuf title_raw;
     sb_init(&title_raw);
 
+    bool declared_deps = deps_arg != NULL;
     if (from_json) {
         StrBuf raw;
         sb_init(&raw);
@@ -2056,7 +2223,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             return 1;
         }
         AddJsonInput jin;
-        if (!parse_add_json(raw.data ? raw.data : "", &jin)) {
+        if (!parse_add_json(raw.data ? raw.data : "", &jin, &t.deps)) {
             sb_free(&jin.title);
             sb_free(&jin.body);
             sb_free(&raw);
@@ -2066,6 +2233,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
             return 1;
         }
         sb_free(&raw);
+        declared_deps = declared_deps || jin.has_dependencies;
 
         if (jin.has_type && jin.type[0]) copy_str(t.type, sizeof(t.type), jin.type);
         if (jin.has_priority) t.priority = jin.priority;
@@ -2075,6 +2243,19 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
         for (int i = 0; i < jin.tag_count; i++) ticket_add_tag(&t, jin.tags[i]);
         sb_free(&jin.title);
         sb_free(&jin.body);
+    }
+
+    if (!declared_deps) {
+        sb_free(&title_raw);
+        ticket_free(&t);
+        print_error(as_json, "Missing dependencies. Use --depends-on ID[,ID...] or --depends-on '' for none (JSON: depends_on array, [] for none).");
+        return 1;
+    }
+    if (deps_arg && !parse_dependencies(&t.deps, deps_arg, strlen(deps_arg))) {
+        sb_free(&title_raw);
+        ticket_free(&t);
+        print_error(as_json, "invalid --depends-on (expected comma-separated ticket IDs)");
+        return 1;
     }
 
     if (type_arg) sanitize_line(t.type, sizeof(t.type), type_arg);
@@ -2181,6 +2362,13 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
         return 1;
     }
 
+    char error[256];
+    if (t.deps.count && !validate_dependencies(dir, &t, error, sizeof(error))) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, error);
+        return 1;
+    }
     time_t now = time(NULL);
     t.created_at = now;
     t.updated_at = now;
@@ -2199,7 +2387,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -2303,7 +2491,6 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
         Ticket *t = &list[i];
         TicketStatus eff = ticket_effective_status(t);
 
-        if (only_available && !ticket_is_available(t)) continue;
         if (only_expired && !t->lease_expired) continue;
         if (has_status_filter && eff != filter_status) continue;
         if (!has_status_filter && !only_available && !only_expired && !show_all &&
@@ -2312,10 +2499,12 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
         if (has_prio_filter && t->priority != filter_prio) continue;
         if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
         if (filter_claimed_by && strcmp(t->claimed_by, filter_claimed_by) != 0) continue;
+        if (only_available || as_json) resolve_dependencies(dir, t, now, list, count);
+        if (only_available && !ticket_is_available(t)) continue;
 
         if (as_json) {
             if (shown) sb_append_char(&out, ',');
-            append_ticket_json(&out, t, now, false);
+            append_ticket_json(&out, t, now, false, dir);
         } else {
             print_ticket_row(t, now);
         }
@@ -2335,13 +2524,13 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
     return 0;
 }
 
-static int cmd_show(const char *opt_dir, int argc, char **argv) {
+static int cmd_show(const char *opt_dir, int argc, char **argv, bool deps_only) {
     const char *id = NULL;
     bool as_json = false;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: agenticket show <id> [--json]\n");
+            printf("Usage: agenticket %s <id> [--json]\n", deps_only ? "deps" : "show");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opt_dir = argv[++i];
@@ -2349,6 +2538,9 @@ static int cmd_show(const char *opt_dir, int argc, char **argv) {
             as_json = true;
         } else if (argv[i][0] != '-' && !id) {
             id = argv[i];
+        } else {
+            print_error(as_json, "unexpected argument");
+            return 1;
         }
     }
 
@@ -2365,7 +2557,7 @@ static int cmd_show(const char *opt_dir, int argc, char **argv) {
     }
 
     Ticket t;
-    if (!load_ticket_file(dir, id, true, &t)) {
+    if (!load_ticket_file(dir, id, !deps_only, &t)) {
         ticket_free(&t);
         print_error(as_json, "ticket not found");
         return 1;
@@ -2376,15 +2568,22 @@ static int cmd_show(const char *opt_dir, int argc, char **argv) {
     get_local_host_id(local_host, sizeof(local_host));
     ticket_eval_lease(&t, now, local_host);
 
-    if (as_json) {
+    resolve_dependencies(dir, &t, now, NULL, 0);
+    if (deps_only) {
+        print_dependencies(&t, as_json);
+    } else if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
     } else {
         print_ticket_full(&t, now);
+        if (t.deps.count) {
+            puts("Dependencies:");
+            print_dependencies(&t, false);
+        }
     }
 
     ticket_free(&t);
@@ -2500,20 +2699,31 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
         }
         qsort(list, count, sizeof(Ticket), compare_tickets_priority);
 
+        const Ticket *first_blocked = NULL;
         for (size_t i = 0; i < count; i++) {
             Ticket *t = &list[i];
-            if (!ticket_is_available(t)) continue;
+            if (ticket_effective_status(t) != STATUS_OPEN) continue;
             if (filter_type && strcmp(t->type, filter_type) != 0) continue;
             if (has_prio_filter && t->priority != filter_prio) continue;
             if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
+            resolve_dependencies(dir, t, now, list, count);
+            if (!ticket_is_available(t)) {
+                if (!first_blocked) first_blocked = t;
+                continue;
+            }
 
             ticket_free(&chosen);
             chosen = *t;
             /* Transfer ownership out of list[i] */
             sb_init(&t->body);
             sb_init(&t->log);
+            t->deps = (Dependencies){0};
             found = true;
             break;
+        }
+        if (!found) {
+            if (first_blocked) print_blocked(first_blocked, as_json);
+            else print_error(as_json, "no available tickets");
         }
         for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
         free(list);
@@ -2521,7 +2731,6 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
         if (!found) {
             release_lock(lock_fd);
             ticket_free(&chosen);
-            print_error(as_json, "no available tickets");
             return 2;
         }
     } else {
@@ -2532,6 +2741,13 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
             return 1;
         }
         ticket_eval_lease(&chosen, now, local_host);
+        resolve_dependencies(dir, &chosen, now, NULL, 0);
+        if (!dependencies_done(&chosen)) {
+            print_blocked(&chosen, as_json);
+            release_lock(lock_fd);
+            ticket_free(&chosen);
+            return 1;
+        }
 
         if (!force) {
             if (chosen.status == STATUS_DONE || chosen.status == STATUS_CANCELLED) {
@@ -2600,7 +2816,7 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &chosen, now, true);
+        append_ticket_json(&sb, &chosen, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -2741,7 +2957,7 @@ static int cmd_heartbeat(const char *opt_dir, int argc, char **argv) {
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -2896,7 +3112,7 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -2919,12 +3135,14 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
     int add_tag_count = 0;
     const char *rm_tags[MAX_TAGS];
     int rm_tag_count = 0;
+    const char *deps_arg = NULL;
     bool as_json = false;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: agenticket update <id> [--title TITLE] [--type TYPE] [--priority PRIO]\n"
                    "                         [--body TEXT|-] [--add-tag TAG] [--rm-tag TAG]\n"
+                   "                         [--depends-on ID[,ID...] | --depends-on '']\n"
                    "                         [--by ACTOR] [--json]\n");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
@@ -2937,6 +3155,8 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
             title_arg = argv[++i];
         } else if ((strcmp(argv[i], "--body") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc) {
             body_arg = argv[++i];
+        } else if (strcmp(argv[i], "--depends-on") == 0 && !deps_arg && i + 1 < argc) {
+            deps_arg = argv[++i];
         } else if (strcmp(argv[i], "--add-tag") == 0 && i + 1 < argc) {
             if (add_tag_count < MAX_TAGS) add_tags[add_tag_count++] = argv[++i];
             else i++;
@@ -2949,6 +3169,9 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
             as_json = true;
         } else if (argv[i][0] != '-' && !id) {
             id = argv[i];
+        } else {
+            print_error(as_json, "unexpected argument");
+            return 1;
         }
     }
 
@@ -2993,6 +3216,18 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
             release_lock(lock_fd);
             ticket_free(&t);
             print_error(as_json, "invalid --priority");
+            return 1;
+        }
+    }
+    if (deps_arg) {
+        free(t.deps.items);
+        t.deps = (Dependencies){0};
+        char error[256] = "invalid --depends-on (expected comma-separated ticket IDs)";
+        if (!parse_dependencies(&t.deps, deps_arg, strlen(deps_arg)) ||
+            !validate_dependencies(dir, &t, error, sizeof(error))) {
+            release_lock(lock_fd);
+            ticket_free(&t);
+            print_error(as_json, error);
             return 1;
         }
     }
@@ -3043,7 +3278,7 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -3136,7 +3371,7 @@ static int cmd_comment(const char *opt_dir, int argc, char **argv) {
     if (as_json) {
         StrBuf sb;
         sb_init(&sb);
-        append_ticket_json(&sb, &t, now, true);
+        append_ticket_json(&sb, &t, now, true, dir);
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
@@ -3392,7 +3627,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "add") == 0)       return cmd_add(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "list") == 0 || strcmp(cmd, "ls") == 0)
                                        return cmd_list(opt_dir, sub_argc, sub_argv);
-    if (strcmp(cmd, "show") == 0)      return cmd_show(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "show") == 0 || strcmp(cmd, "deps") == 0)
+                                       return cmd_show(opt_dir, sub_argc, sub_argv, strcmp(cmd, "deps") == 0);
     if (strcmp(cmd, "claim") == 0)     return cmd_claim(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "heartbeat") == 0 || strcmp(cmd, "renew") == 0)
                                        return cmd_heartbeat(opt_dir, sub_argc, sub_argv);

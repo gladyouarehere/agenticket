@@ -45,12 +45,24 @@ agenticket list --available --json
 agenticket list --available --type bug --json
 agenticket list --available --type idea --json
 agenticket show <id> --json
+agenticket deps <id> --json
 ```
-Note: `list` and `show` are strictly read-only. If a previous agent's lease expired or its local PID died, `list --available` and `show` immediately report `"status": "open"`, `"available": true`, `"lease_expired": true` without dirtying git status.
+`list`, `show` and `deps` are read-only. An expired or dead-PID lease makes the ticket effectively `open`, but it is `available` only when every direct prerequisite is `done`.
 
 ### 2. Create tickets (bugs, improvements, ideas, tasks)
+**Declare dependencies on every `add`.** Record tickets that must be done first, not merely related tickets. Create predecessors first and use their returned IDs. Omitting the flag (or the JSON field) is an error. For example:
+
+```bash
+schema=$(agenticket add --title "Define the schema" --depends-on '')
+store=$(agenticket add --title "Implement storage" --depends-on "$schema")
+agenticket add --title "Run compatibility checks" --depends-on "$schema,$store"
+```
+
+Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced. Record known prerequisites rather than defaulting to an empty list.
+
 ```bash
 agenticket add \
+  --depends-on '' \
   --type bug \
   --priority high \
   --title "Short actionable summary" \
@@ -61,7 +73,7 @@ agenticket add \
 ```
 Or pipe structured JSON on stdin:
 ```bash
-printf '{"type":"idea","priority":"medium","title":"...","body":"...","tags":["ux"]}' \
+printf '{"type":"idea","priority":"medium","title":"...","body":"...","tags":["ux"],"depends_on":[]}' \
   | agenticket add --json
 ```
 
@@ -74,6 +86,7 @@ Or claim a specific ticket:
 ```bash
 agenticket claim <id> --by <agent-id> --ttl 1h --json
 ```
+- If a claim is blocked, the error names the unfinished predecessors and their statuses. Use `deps <id> --json` to inspect them, or `claim --next` to take other ready work. Do not start blocked work, clear its dependencies, or override another agent's claim to get around the block.
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
 - **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
 - **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
@@ -104,8 +117,8 @@ Commit your tested ticket changes on your own branch before merging the current 
 
 1. Leave `main` untouched by the unresolved merge. Keep the branch and its worktree, including the conflicted index and any uncommitted resolution work. Do not reset, abort, commit conflict markers, or remove or reuse that worktree.
 2. Create one `--type task --priority critical --tag merge-conflict` ticket (reuse the existing one for this conflict). In its title name the blocked ticket ID. In its body record the branch, both commit IDs, conflicted repo-relative paths, what each side requires, why the evidence does not settle it, and the precise decision needed. Give the next agent a starting point: locate the preserved branch with `git worktree list`, inspect `git status` there, and name the tests to run once a decision is made.
-3. Release the original claim with its token and `--note "Blocked by <conflict-ticket-id>; resume on <branch>."` Do not mark the original done or cancelled. It is now **open**, not locked: if you pick it up while the decision is pending, follow the linked ticket instead of starting over. Notify the user of the critical ticket and the question; do not loop on `claim --next` or file another escalation for the same decision.
-4. Once the decision is recorded, coordinate ownership of both tickets, reclaim the original, finish the merge in the preserved worktree and test the combined result. Close both tickets only after integration.
+3. Use `deps <original-id> --json` and `update <original-id> --depends-on ...` to add the decision ticket **without dropping existing prerequisites**. Release the original claim with its token and `--note "Blocked by <conflict-ticket-id>; resume on <branch>."` Do not mark the original done or cancelled. Notify the user of the critical ticket and the question; do not loop on `claim --next` or file another escalation for the same decision.
+4. Once the decision is recorded, close the decision ticket. Reclaim the original when ready, finish the merge in the preserved worktree, test the combined result and close the original after integration.
 
 ### 5. Clean up expired leases on disk (optional, e.g. before committing)
 ```bash
