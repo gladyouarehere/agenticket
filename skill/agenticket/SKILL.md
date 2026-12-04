@@ -87,6 +87,7 @@ Or claim a specific ticket:
 agenticket claim <id> --by <agent-id> --ttl 1h --json
 ```
 - If a claim is blocked, the error names the unfinished predecessors and their statuses. Use `deps <id> --json` to inspect them, or `claim --next` to take other ready work. Do not start blocked work, clear its dependencies, or override another agent's claim to get around the block.
+- **Wait without asking.** If no ticket in your assignment can be started because of an active claim or an unfinished prerequisite, wait and recheck periodically (for example, once a minute). Resume with a normal claim when eligible work becomes available. Do not ask whether to wait or suggest starting blocked work early.
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
 - **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
 - **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
