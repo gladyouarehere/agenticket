@@ -1,6 +1,6 @@
 # agenticket
 
-Markdown tickets for parallel coding agents · One C file · No third-party libraries or server
+Dependency-aware Markdown tickets for parallel coding agents · One C file · No third-party libraries or server
 
 ```console
 $ codex "Please turn DESIGN.md into tickets."
@@ -31,26 +31,19 @@ tk-f78ab9  open        low      task        Add a dark theme
 
 Run each agent in its own terminal in the same project. Use another terminal for `agenticket list` while they work.
 
+`claim --next` skips tickets with unfinished dependencies. Commit `.tickets/` and `TICKETS.md` with your code: push them to GitHub or Codeberg and anyone with repository access can read the [ticket list](TICKETS.md).
+
 ## Install
 
-From the source directory on a POSIX system, a C99 compiler is enough:
+From the repository root, install the CLI and the bundled skill for your detected harnesses (C99 compiler and Bash):
 
 ```sh
-mkdir -p ~/.local/bin
-cc -std=c99 -Os -s agenticket.c -o ~/.local/bin/agenticket
+mkdir -p "$HOME/.local/bin" && cc -std=c99 -Os -s agenticket.c -o "$HOME/.local/bin/agenticket" && ./install-skills.sh --copy
 ```
 
-Put `~/.local/bin` on your `PATH`. The build above produced a **67 KiB binary** on x86-64 Linux with GCC 16.2; size varies by toolchain. Git is used for automatic discovery in linked worktrees.
+Keep `~/.local/bin` on your `PATH`. Tested on Linux (**67 KiB** with GCC 16.2 on x86-64); cross-compiled for macOS (Apple Silicon and Intel), not runtime-tested there. Linked worktree discovery uses Git.
 
-### Optional: install the agent skill
-
-```sh
-./install-skills.sh    # Bash; links the skill into detected harnesses
-```
-
-Supports Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory. Keep the checkout when using symlinks, or use `--copy`.
-
-Prefer Make? `make install` installs just the CLI; `make install-all` installs the CLI and the skill together.
+Supported harnesses: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory.
 
 <details>
 <summary>Ticket storage, commands and concurrency details</summary>
