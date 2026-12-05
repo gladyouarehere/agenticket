@@ -6,7 +6,7 @@ Dependency-aware Markdown tickets for parallel coding agents · One C file · No
 $ codex "Please turn DESIGN.md into tickets."
 $ agenticket list
 tk-a12bc3  open        high     task        Add CSV export
-tk-d45ef6  open        medium   task        Add a date filter
+tk-d45ef6  open        medium   bug         Date filter skips the last day
 tk-f78ab9  open        low      task        Add a dark theme
 3 tickets
 ```
@@ -15,7 +15,7 @@ tk-f78ab9  open        low      task        Add a dark theme
 $ claude "Please work on a ticket."
 $ agenticket list
 tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:30m]
-tk-d45ef6  open        medium   task        Add a date filter
+tk-d45ef6  open        medium   bug         Date filter skips the last day
 tk-f78ab9  open        low      task        Add a dark theme
 3 tickets
 ```
@@ -24,7 +24,7 @@ tk-f78ab9  open        low      task        Add a dark theme
 $ omp "Please work on a ticket."
 $ agenticket list
 tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:29m]
-tk-d45ef6  in_progress medium   task        Add a date filter [@omp ttl:30m]
+tk-d45ef6  in_progress medium   bug         Date filter skips the last day [@omp ttl:30m]
 tk-f78ab9  open        low      task        Add a dark theme
 3 tickets
 ```
