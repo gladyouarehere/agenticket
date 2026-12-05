@@ -2,32 +2,34 @@
 
 Markdown tickets for parallel coding agents · One C file · No third-party libraries or server
 
-**Codex:** “Please turn DESIGN.md into tickets.”
-
 ```console
+$ codex "Please turn DESIGN.md into tickets."
 $ agenticket list
 tk-a12bc3  open        high     task        Add CSV export
 tk-d45ef6  open        medium   task        Add a date filter
-2 tickets
+tk-f78ab9  open        low      task        Add a dark theme
+3 tickets
 ```
 
-**Claude Code:** “Please work on a ticket.”
-
 ```console
+$ claude "Please work on a ticket."
 $ agenticket list
 tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:30m]
 tk-d45ef6  open        medium   task        Add a date filter
-2 tickets
+tk-f78ab9  open        low      task        Add a dark theme
+3 tickets
 ```
 
-**Oh My Pi:** “Please work on a ticket.”
-
 ```console
+$ omp "Please work on a ticket."
 $ agenticket list
 tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:29m]
 tk-d45ef6  in_progress medium   task        Add a date filter [@omp ttl:30m]
-2 tickets
+tk-f78ab9  open        low      task        Add a dark theme
+3 tickets
 ```
+
+Run each agent in its own terminal in the same project. Use another terminal for `agenticket list` while they work.
 
 ## Install
 
