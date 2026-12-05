@@ -31,14 +31,16 @@ tk-f78ab9  open        low      task        Add a dark theme
 
 Run each agent in its own terminal in the same project. Use another terminal for `agenticket list` while they work.
 
-`claim --next` skips tickets with unfinished dependencies. Commit `.tickets/` and `TICKETS.md` with your code: push them to GitHub or Codeberg and anyone with repository access can read the [ticket list](TICKETS.md).
+Commit `.tickets/` and `TICKETS.md` with your code and push them to GitHub.
 
 ## Install
 
 From the repository root, install the CLI and the bundled skill for your detected harnesses (C99 compiler and Bash):
 
 ```sh
-mkdir -p "$HOME/.local/bin" && cc -std=c99 -Os -s agenticket.c -o "$HOME/.local/bin/agenticket" && ./install-skills.sh --copy
+mkdir -p "$HOME/.local/bin" &&
+  cc -std=c99 -Os -s agenticket.c -o "$HOME/.local/bin/agenticket" &&
+  ./install-skills.sh --copy
 ```
 
 Keep `~/.local/bin` on your `PATH`. Tested on Linux (**67 KiB** with GCC 16.2 on x86-64); cross-compiled for macOS (Apple Silicon and Intel), not runtime-tested there. Linked worktree discovery uses Git.
