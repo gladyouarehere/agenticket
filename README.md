@@ -1,73 +1,48 @@
 # agenticket
 
-A ticket CLI for coding agents. Tickets are Markdown files in your repo, and the included skill teaches your agent the commands.
+A Markdown ticket queue for parallel coding agents: one C file, no third-party libraries, no server.
 
-Tell your agent "Analyze this codebase and leave a ticket for every bug you find." A few minutes later:
+```sh
+agenticket add --title "Fix the parser" --depends-on ''
+agenticket add --title "Document the CLI" --depends-on ''
 
-```console
-$ agenticket list
-tk-aee4eb  open        high     bug         Login accepts expired tokens
-tk-c9eb62  open        high     bug         Upload handler never closes the file
-tk-ec8d54  open        medium   bug         CSV export drops the last row
-tk-19ce01  open        low      bug         Search ignores accented characters
-4 tickets
+agenticket claim --next --by codex
+agenticket claim --next --by claude
 ```
 
-The count reflects the current filters. It appears only in the terminal, never in piped output or `--json`.
-
-Then tell one agent, or several at once, "Fix the next ticket." Each one claims a different ticket, fixes it and closes it:
-
-```console
-$ agenticket claim --next --by claude
-ID:       tk-aee4eb
-Title:    Login accepts expired tokens
-...
-Token:    8caf5bca
-...
-
-$ agenticket done tk-aee4eb --by claude --token 8caf5bca --note "Fixed in 4e1d2c0"
-tk-aee4eb -> done
-```
-
-Each ticket is a plain Markdown file that gets committed with your code, here `.tickets/tk-aee4eb.md`:
-
-```markdown
----
-id: tk-aee4eb
-type: bug
-status: done
-priority: high
-title: Login accepts expired tokens
-created_at: 2026-12-03T14:02:51Z
-updated_at: 2026-12-03T14:38:47Z
-created_by: claude
-depends_on:
----
-
-src/auth/session.ts:88 never checks the exp claim, so old tokens still work.
-
-## Log
-- 2026-12-03T14:02:51Z [claude] created
-- 2026-12-03T14:20:10Z [claude] claimed (ttl=30m)
-- 2026-12-03T14:38:47Z [claude] done: Fixed in 4e1d2c0
-```
+Two agents, two different tickets, even if they claim at the same time. Each gets a token to close its ticket; if an agent stops, its lease expires and another can take over.
 
 ## Install
 
+From the source directory on a POSIX system, a C99 compiler is enough:
+
 ```sh
-make install          # builds agenticket and installs it to ~/.local/bin
-./install-skills.sh   # adds the skill to Claude Code, Codex, OpenCode, Pi and others
+mkdir -p ~/.local/bin
+cc -std=c99 -Os -s agenticket.c -o ~/.local/bin/agenticket
 ```
 
-When contributing to agenticket itself, refresh the binary and skill after each successful push if `agenticket` is already on your `PATH`. Follow the [post-push install command in AGENTS.md](AGENTS.md#refresh-an-existing-installation-after-pushing). No first-time install is required.
+Put `~/.local/bin` on your `PATH`. The build above produced a **67 KiB binary** on x86-64 Linux with GCC 16.2; size varies by toolchain. Git is used for automatic discovery in linked worktrees.
 
-You need a POSIX system, `make` and a C compiler. Projects need no setup: the first `add` creates `.tickets/` at the Git root. Commit it like any other directory.
+### Optional: install the agent skill
+
+```sh
+./install-skills.sh    # Bash; links the skill into detected harnesses
+```
+
+Supports Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory. Keep the checkout when using symlinks, or use `--copy`.
+
+Prefer Make? `make install` installs just the CLI; `make install-all` installs the CLI and the skill together.
+
+<details>
+<summary>Ticket storage, commands and concurrency details</summary>
+
+The first `add` creates `.tickets/`. Commit the Markdown tickets alongside your code.
 
 Open [TICKETS.md](TICKETS.md) on GitHub to browse this project's tickets without installing anything. In your own project, commit `TICKETS.md` alongside `.tickets/`. Agenticket generates it on `init` and refreshes it when tickets change. The active table has the same tickets and order as `agenticket list`; done and cancelled tickets are listed separately. Every ID links to the original ticket.
 
 Run `agenticket init` to build or refresh the overview in an existing project, including after deleting ticket files by hand. The overview is a snapshot: a lease that expires without a write is reflected on the next refresh (for example, `agenticket reap`). If `--dir` or `AGENTICKET_DIR` selects a directory not named `.tickets`, the overview lives inside that store instead.
 
-## Details
+### Commands
 
 Commands: `add`, `list`, `show`, `deps`, `claim`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
@@ -97,6 +72,12 @@ Linked Git worktrees automatically use the main checkout's `.tickets/`. Claim or
 
 To keep ticket snapshots out of agent worktrees, use the [worktree setup in the skill](skill/agenticket/SKILL.md#use-one-git-worktree-per-working-agent-not-per-ticket). Git leaves `.tickets/` and `TICKETS.md` out of those working directories without untracking either in the repository.
 
-`install-skills.sh` links `skill/agenticket` into each harness it finds: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf, DeepSeek Harness and the shared `~/.agents/skills`. Pulling this repo then updates the skill. If you installed with `--copy`, run the script again after pulling. It also takes `--all`, `--dry-run` and `--uninstall`.
+The [skill installer](install-skills.sh) also accepts `--all`, `--dry-run` and `--uninstall`.
 
 `make test` runs the test suite, including 40 agents claiming tickets in parallel; it needs Bash, Python 3 and Git. `make test-san` runs the same tests under AddressSanitizer and UBSan.
+
+</details>
+
+## License
+
+[MIT](LICENSE)
