@@ -95,3 +95,5 @@ The [skill installer](install-skills.sh) also accepts `--all`, `--dry-run` and `
 ## License
 
 [MIT](LICENSE)
+
+**Note:** Agenticket coordinates agents working in parallel on one project on one machine. Linked worktrees share a local ticket queue. Pushing tickets to Git shares their history, but does not coordinate live claims across machines.
