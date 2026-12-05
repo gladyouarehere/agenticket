@@ -1,16 +1,33 @@
 # agenticket
 
-A Markdown ticket queue for parallel coding agents: one C file, no third-party libraries, no server.
+Markdown tickets for parallel coding agents · One C file · No third-party libraries or server
 
-```sh
-agenticket add --title "Fix the parser" --depends-on ''
-agenticket add --title "Document the CLI" --depends-on ''
+**Codex:** “Please turn DESIGN.md into tickets.”
 
-agenticket claim --next --by codex
-agenticket claim --next --by claude
+```console
+$ agenticket list
+tk-a12bc3  open        high     task        Add CSV export
+tk-d45ef6  open        medium   task        Add a date filter
+2 tickets
 ```
 
-Two agents, two different tickets, even if they claim at the same time. Each gets a token to close its ticket; if an agent stops, its lease expires and another can take over.
+**Claude Code:** “Please work on a ticket.”
+
+```console
+$ agenticket list
+tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:30m]
+tk-d45ef6  open        medium   task        Add a date filter
+2 tickets
+```
+
+**Oh My Pi:** “Please work on a ticket.”
+
+```console
+$ agenticket list
+tk-a12bc3  in_progress high     task        Add CSV export [@claude ttl:29m]
+tk-d45ef6  in_progress medium   task        Add a date filter [@omp ttl:30m]
+2 tickets
+```
 
 ## Install
 
