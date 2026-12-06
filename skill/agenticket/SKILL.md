@@ -1,11 +1,17 @@
 ---
 name: agenticket
-description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then prepare a dedicated linked worktree. Also use it to record out-of-scope bugs and follow-up ideas.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then prepare a dedicated linked worktree. Also use it to record out-of-scope bugs and concrete follow-up tasks.
 ---
 
 # agenticket
 
 `agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
+
+## Every open ticket is actionable work
+
+- **`.tickets/` holds concrete work meant to be implemented (`bug`, `improvement`, `task`), not unworkable wishlists.** Rough or unscheduled ideas belong in the project's design document (`DESIGN.md` or roadmap) — do **not** file open `--type idea` tickets that workers are forbidden to claim. Only create a ticket once it is concrete, self-contained work that an implementing agent can pick up and finish.
+- **Any available open ticket may be claimed and implemented.** Respect `depends_on` (never bypass unfinished prerequisites) and any explicit `--type` or `--tag` filter the user asks for. Never invent extra tag or type filters (such as a retired release tag) that hide ready open tickets and leave workers idle.
+- **Only wait when nothing in scope is truly available** (every remaining open ticket is claimed by another worker or blocked by `depends_on`). Never enter a polling loop on an empty tag filter while open tickets sit unclaimed.
 
 ## Use one Git worktree per working agent, not per ticket
 
@@ -45,7 +51,7 @@ Always prefer `--json` when reading or mutating tickets programmatically so outp
 
 ## Standard Categories & Priorities
 
-- `--type`: `bug`, `improvement`, `idea`, `task` (or any lowercase slug)
+- `--type`: `task`, `bug`, `improvement` (use concrete actionable types; avoid filing unworkable `--type idea` tickets — put rough ideas in the project's design doc instead)
 - `--priority`: `critical`, `high`, `medium` (default), `low`
 - Statuses: `open`, `in_progress`, `done`, `cancelled`
 
@@ -56,13 +62,13 @@ Always prefer `--json` when reading or mutating tickets programmatically so outp
 agenticket stats --json
 agenticket list --available --json
 agenticket list --available --type bug --json
-agenticket list --available --type idea --json
+agenticket list --available --type task --json
 agenticket show <id> --json
 agenticket deps <id> --json
 ```
 `list`, `show` and `deps` are read-only. An expired or dead-PID lease makes the ticket effectively `open`, but it is `available` only when every direct prerequisite is `done`.
 
-### 2. Create tickets (bugs, improvements, ideas, tasks)
+### 2. Create tickets (bugs, improvements, tasks)
 **Declare dependencies on every `add`.** Record tickets that must be done first, not merely related tickets. Create predecessors first and use their returned IDs. Omitting the flag (or the JSON field) is an error. For example:
 
 ```bash
@@ -88,12 +94,16 @@ agenticket add \
 ```
 Or pipe structured JSON on stdin:
 ```bash
-printf '{"type":"idea","priority":"medium","title":"...","body":"...","tags":["ux"],"depends_on":[]}' \
+printf '{"type":"task","priority":"medium","title":"...","body":"...","tags":["ux"],"depends_on":[]}' \
   | agenticket add --json
 ```
 
 ### 3. Claim a ticket with a realistic TTL lease
 Pick the highest-priority oldest available ticket atomically (safe under heavy concurrency):
+```bash
+agenticket claim --next --by <agent-id> --ttl 30m --json
+```
+Optionally filter by `--type` or `--tag` only when focusing on a requested area (e.g. `--type bug`):
 ```bash
 agenticket claim --next --type bug --by <agent-id> --ttl 30m --json
 ```
@@ -102,7 +112,7 @@ Or claim a specific ticket:
 agenticket claim <id> --by <agent-id> --ttl 1h --json
 ```
 - If a claim is blocked, the error names the unfinished predecessors and their statuses. Use `deps <id> --json` to inspect them, or `claim --next` to take other ready work. Do not start blocked work, clear its dependencies, or override another agent's claim to get around the block.
-- **Wait in the current checkout.** If no ticket in your assignment is available, recheck periodically (for example, once a minute) without creating a branch or worktree. Resume with a normal claim when eligible work becomes available. Do not ask whether to wait or suggest starting blocked work early.
+- **Wait in the current checkout only when nothing is available.** If `agenticket list --available --json` returns no eligible tickets (all open tickets are currently claimed or blocked by `depends_on`), recheck periodically (for example, once a minute) without creating a branch or worktree, and resume with a normal claim when work unblocks. Never wait on a stale or retired tag filter while open tickets exist.
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
 - **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
 - **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
