@@ -427,6 +427,9 @@ typedef struct {
     char           claim_token[MAX_SMALL_LEN];
     time_t         claimed_at;
     time_t         lease_until;
+    char           workspace_branch[MAX_FIELD_LEN];
+    char           handoff_reason[32];
+    char           handoff_by[MAX_SMALL_LEN];
 
     /* Tags */
     char           tags[MAX_TAGS][MAX_TAG_LEN];
@@ -591,6 +594,39 @@ static void ticket_append_log(Ticket *t, time_t now, const char *actor, const ch
     sb_append(&t->log, "] ");
     sb_append(&t->log, clean_msg);
     sb_append_char(&t->log, '\n');
+}
+
+static void ticket_record_handoff(Ticket *t, const char *reason) {
+    copy_str(t->handoff_reason, sizeof(t->handoff_reason), reason);
+    copy_str(t->handoff_by, sizeof(t->handoff_by), t->claimed_by);
+}
+
+/* Find real progress entries, stopping at the most recent closed cycle. */
+static void ticket_last_note(const Ticket *t, StrBuf *note) {
+    const char *start = t->log.data;
+    if (!start) return;
+    for (const char *end = start + t->log.len; end > start;) {
+        while (end > start && end[-1] == '\n') end--;
+        const char *line = end;
+        while (line > start && line[-1] != '\n') line--;
+        const char *msg = line;
+        while (end - msg >= 2 && !(msg[0] == ']' && msg[1] == ' ')) msg++;
+        if (end - msg >= 2) {
+            msg += 2;
+            size_t len = (size_t)(end - msg);
+            size_t verb = 0;
+            while (verb < len && msg[verb] != ':') verb++;
+            if ((verb == 4 && !memcmp(msg, "done", 4)) ||
+                (verb == 6 && (!memcmp(msg, "cancel", 6) || !memcmp(msg, "reopen", 6)))) return;
+            if ((len > 6 && !memcmp(msg, "note: ", 6)) ||
+                (len > 9 && !memcmp(msg, "release: ", 9))) {
+                if (end - line >= 2 && !memcmp(line, "- ", 2)) line += 2;
+                sb_append_mem(note, line, (size_t)(end - line));
+                return;
+            }
+        }
+        end = line;
+    }
 }
 
 /* Evaluate lazy expiration against current time and local PID liveness. */
@@ -786,17 +822,8 @@ static bool resolve_gitfile_store(const char *root, char *out, size_t size) {
 }
 
 /* Use the nearest store without crossing a Git root; init targets the project root. */
-static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_dir,
-                                size_t out_size, bool *existed) {
+static bool discover_tickets_dir(bool for_init, char *out_dir, size_t out_size, bool *existed) {
     *existed = false;
-    const char *dir = opt_dir && *opt_dir ? opt_dir : getenv("AGENTICKET_DIR");
-    if (dir && *dir) {
-        int n = snprintf(out_dir, out_size, "%s", dir);
-        if (n < 0 || (size_t)n >= out_size) return false;
-        *existed = is_dir(out_dir);
-        return true;
-    }
-
     char cwd[MAX_PATH_BUF];
     if (!getcwd(cwd, sizeof(cwd))) return false;
 
@@ -836,6 +863,16 @@ static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_di
 
     int n = snprintf(out_dir, out_size, "%s/.tickets", cwd[1] ? cwd : "");
     return n >= 0 && (size_t)n < out_size;
+}
+
+static bool resolve_tickets_dir(const char *opt_dir, bool for_init, char *out_dir,
+                                size_t out_size, bool *existed) {
+    const char *dir = opt_dir && *opt_dir ? opt_dir : getenv("AGENTICKET_DIR");
+    if (!dir || !*dir) return discover_tickets_dir(for_init, out_dir, out_size, existed);
+    int n = snprintf(out_dir, out_size, "%s", dir);
+    if (n < 0 || (size_t)n >= out_size) return false;
+    *existed = is_dir(out_dir);
+    return true;
 }
 
 /* ============================================================================
@@ -1074,6 +1111,13 @@ static void serialize_ticket(const Ticket *t, StrBuf *out) {
         format_iso8601(t->lease_until, ts, sizeof(ts));
         sb_append(out, "lease_until: "); sb_append(out, ts); sb_append_char(out, '\n');
     }
+    if (t->workspace_branch[0]) {
+        sb_append(out, "workspace_branch: "); sb_append(out, t->workspace_branch); sb_append_char(out, '\n');
+    }
+    if (t->handoff_reason[0]) {
+        sb_append(out, "handoff_reason: "); sb_append(out, t->handoff_reason); sb_append_char(out, '\n');
+        sb_append(out, "handoff_by: "); sb_append(out, t->handoff_by); sb_append_char(out, '\n');
+    }
     if (t->tag_count > 0) {
         sb_append(out, "tags: ");
         for (int i = 0; i < t->tag_count; i++) {
@@ -1201,6 +1245,12 @@ static bool parse_ticket_content(const char *content, const char *id, bool full,
                     t->claimed_at = parse_iso8601(val);
                 } else if (strcmp(key, "lease_until") == 0) {
                     t->lease_until = parse_iso8601(val);
+                } else if (strcmp(key, "workspace_branch") == 0) {
+                    copy_str(t->workspace_branch, sizeof(t->workspace_branch), val);
+                } else if (strcmp(key, "handoff_reason") == 0) {
+                    copy_str(t->handoff_reason, sizeof(t->handoff_reason), val);
+                } else if (strcmp(key, "handoff_by") == 0) {
+                    copy_str(t->handoff_by, sizeof(t->handoff_by), val);
                 } else if (strcmp(key, "tags") == 0) {
                     ticket_add_tags_csv(t, val);
                 }
@@ -1871,6 +1921,10 @@ static void append_ticket_json(StrBuf *sb, Ticket *t, time_t now, bool full, con
     if (t->model[0]) sb_append_json_str(sb, t->model);
     else sb_append(sb, "null");
 
+    sb_append(sb, ",\"workspace_branch\":");
+    if (t->workspace_branch[0]) sb_append_json_str(sb, t->workspace_branch);
+    else sb_append(sb, "null");
+
     sb_append(sb, ",\"claimed_by\":");
     if (t->claimed_by[0]) sb_append_json_str(sb, t->claimed_by);
     else sb_append(sb, "null");
@@ -2100,6 +2154,7 @@ static void print_usage(void) {
         "  list       [options]           List tickets (default: open & in_progress)\n"
         "  show       <id> [--json]       Show full ticket details\n"
         "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
+        "  workspace  <id> --token TOKEN  Register the current linked worktree branch\n"
         "  deps       <id> [--json]       List direct prerequisites and their statuses\n"
         "  heartbeat  <id> [options]      Extend lease TTL on a claimed ticket (alias: renew)\n"
         "  release    <id> [options]      Return a claimed ticket back to open\n"
@@ -2813,6 +2868,13 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
     }
 
     /* Record reclaim note if previous claim expired or was overridden */
+    if (chosen.status == STATUS_IN_PROGRESS) {
+        ticket_record_handoff(&chosen, chosen.lease_expired ? chosen.expired_reason : "force");
+    } else if (chosen.status != STATUS_OPEN) {
+        chosen.handoff_reason[0] = '\0';
+        chosen.handoff_by[0] = '\0';
+        chosen.workspace_branch[0] = '\0';
+    }
     if (chosen.status == STATUS_IN_PROGRESS && chosen.claimed_by[0]) {
         char note[256];
         if (chosen.lease_expired) {
@@ -2859,10 +2921,41 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
         StrBuf sb;
         sb_init(&sb);
         append_ticket_json(&sb, &chosen, now, true, dir);
+        sb.data[--sb.len] = '\0';
+        sb_append(&sb, ",\"handoff\":");
+        if (chosen.handoff_reason[0]) {
+            StrBuf note;
+            sb_init(&note);
+            ticket_last_note(&chosen, &note);
+            sb_append(&sb, "{\"reason\":"); sb_append_json_str(&sb, chosen.handoff_reason);
+            sb_append(&sb, ",\"previous_by\":");
+            if (chosen.handoff_by[0]) sb_append_json_str(&sb, chosen.handoff_by);
+            else sb_append(&sb, "null");
+            sb_append(&sb, ",\"branch\":");
+            if (chosen.workspace_branch[0]) sb_append_json_str(&sb, chosen.workspace_branch);
+            else sb_append(&sb, "null");
+            sb_append(&sb, ",\"last_note\":");
+            if (note.len) sb_append_json_str(&sb, note.data);
+            else sb_append(&sb, "null");
+            sb_append_char(&sb, '}');
+            sb_free(&note);
+        } else sb_append(&sb, "null");
+        sb_append_char(&sb, '}');
         sb_append_char(&sb, '\n');
         fputs(sb.data, stdout);
         sb_free(&sb);
     } else {
+        if (chosen.handoff_reason[0]) {
+            StrBuf note;
+            sb_init(&note);
+            ticket_last_note(&chosen, &note);
+            printf("HANDOFF: %s from %s; branch: %s\n%s%s\n\n",
+                   chosen.handoff_reason, chosen.handoff_by[0] ? chosen.handoff_by : "unknown",
+                   chosen.workspace_branch[0] ? chosen.workspace_branch : "none",
+                   note.len ? "Last progress: " : "No progress note",
+                   note.len ? note.data : "");
+            sb_free(&note);
+        }
         print_ticket_full(&chosen, now);
     }
 
@@ -2887,6 +2980,106 @@ static bool verify_claim_owner(const Ticket *t, const char *token, bool force,
         return false;
     }
     return true;
+}
+
+static int cmd_workspace(const char *opt_dir, int argc, char **argv) {
+    const char *id = NULL, *token = NULL;
+    bool as_json = false;
+    for (int i = 0; i < argc; i++)
+        if (strcmp(argv[i], "--json") == 0) as_json = true;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("Usage: agenticket workspace <id> --token TOKEN [--json]\n");
+            return 0;
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            opt_dir = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            token = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            continue;
+        } else if (argv[i][0] != '-' && !id) {
+            id = argv[i];
+        } else {
+            print_error(as_json, "unknown or incomplete workspace option");
+            return 1;
+        }
+    }
+    if (!id || !is_valid_id(id) || !token || !*token) {
+        print_error(as_json, "workspace requires a valid ticket id and --token");
+        return 1;
+    }
+    char dir[MAX_PATH_BUF];
+    bool existed = false;
+    const char *selected = opt_dir && *opt_dir ? opt_dir : getenv("AGENTICKET_DIR");
+    struct stat expected, actual;
+    if (!discover_tickets_dir(false, dir, sizeof(dir), &existed) || !existed ||
+        !linked_worktree_root[0] ||
+        (selected && *selected && (stat(dir, &expected) || stat(selected, &actual) ||
+         expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino))) {
+        print_error(as_json, "workspace requires a linked worktree for this ticket store");
+        return 1;
+    }
+    static const char prefix[] = "refs/heads/";
+    char ref[sizeof(prefix) + MAX_FIELD_LEN];
+    FILE *git = popen("git symbolic-ref --quiet HEAD", "r");
+    if (!git) {
+        print_error(as_json, "could not read current Git branch");
+        return 1;
+    }
+    size_t n = fread(ref, 1, sizeof(ref), git);
+    bool ok = !ferror(git);
+    if (pclose(git) != 0 || !ok || n <= sizeof(prefix) || n >= sizeof(ref) ||
+        ref[n - 1] != '\n' || memcmp(ref, prefix, sizeof(prefix) - 1) != 0) {
+        print_error(as_json, "workspace requires a linked, non-detached worktree for this ticket store");
+        return 1;
+    }
+    ref[n - 1] = '\0';
+    const char *branch = ref + sizeof(prefix) - 1;
+    int lock_fd = acquire_lock(dir);
+    if (lock_fd < 0) {
+        print_error(as_json, "failed to acquire lock");
+        return 1;
+    }
+    Ticket t;
+    if (!load_ticket_file(dir, id, true, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "ticket not found");
+        return 1;
+    }
+    time_t now = time(NULL);
+    char host[MAX_SMALL_LEN], err[256];
+    get_local_host_id(host, sizeof(host));
+    ticket_eval_lease(&t, now, host);
+    if (t.status != STATUS_IN_PROGRESS ||
+        !verify_claim_owner(&t, token, false, err, sizeof(err))) {
+        bool not_claimed = t.status != STATUS_IN_PROGRESS;
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, not_claimed ? "ticket is not in_progress" : err);
+        return 1;
+    }
+    copy_str(t.workspace_branch, sizeof(t.workspace_branch), branch);
+    t.updated_at = now;
+    bool saved = save_ticket_and_refresh(dir, &t);
+    release_lock(lock_fd);
+    if (!saved) {
+        ticket_free(&t);
+        print_error(as_json, "failed to save ticket");
+        return 1;
+    }
+    if (as_json) {
+        StrBuf sb;
+        sb_init(&sb);
+        append_ticket_json(&sb, &t, now, true, dir);
+        sb_append_char(&sb, '\n');
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        printf("%s workspace branch: %s\n", t.id, t.workspace_branch);
+    }
+    ticket_free(&t);
+    return 0;
 }
 
 static int cmd_heartbeat(const char *opt_dir, int argc, char **argv) {
@@ -3110,18 +3303,22 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
 
     switch (kind) {
         case TRANS_RELEASE:
+            ticket_record_handoff(&t, "released");
             t.status = STATUS_OPEN;
             ticket_clear_claim(&t);
             break;
         case TRANS_DONE:
+            t.handoff_reason[0] = t.handoff_by[0] = t.workspace_branch[0] = '\0';
             t.status = STATUS_DONE;
             ticket_clear_claim(&t);
             break;
         case TRANS_CANCEL:
+            t.handoff_reason[0] = t.handoff_by[0] = t.workspace_branch[0] = '\0';
             t.status = STATUS_CANCELLED;
             ticket_clear_claim(&t);
             break;
         case TRANS_REOPEN:
+            t.handoff_reason[0] = t.handoff_by[0] = t.workspace_branch[0] = '\0';
             t.status = STATUS_OPEN;
             ticket_clear_claim(&t);
             break;
@@ -3487,6 +3684,7 @@ static int cmd_reap(const char *opt_dir, int argc, char **argv) {
             char msg[256];
             snprintf(msg, sizeof(msg), "reaped: claim by %s expired (%s)",
                      t->claimed_by[0] ? t->claimed_by : "unknown", t->expired_reason);
+            ticket_record_handoff(t, t->expired_reason);
             t->status     = STATUS_OPEN;
             t->updated_at = now;
             ticket_clear_claim(t);
@@ -3675,6 +3873,7 @@ static int run_cli(int argc, char **argv) {
     if (strcmp(cmd, "show") == 0 || strcmp(cmd, "deps") == 0)
                                        return cmd_show(opt_dir, sub_argc, sub_argv, strcmp(cmd, "deps") == 0);
     if (strcmp(cmd, "claim") == 0)     return cmd_claim(opt_dir, sub_argc, sub_argv);
+    if (strcmp(cmd, "workspace") == 0) return cmd_workspace(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "heartbeat") == 0 || strcmp(cmd, "renew") == 0)
                                        return cmd_heartbeat(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "release") == 0)   return cmd_transition(opt_dir, TRANS_RELEASE, sub_argc, sub_argv);

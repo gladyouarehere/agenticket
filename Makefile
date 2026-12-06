@@ -12,10 +12,12 @@ agenticket: agenticket.c
 
 test: agenticket
 	./tests/test_agenticket.sh ./agenticket
+	python3 ./tests/test_handoff.py ./agenticket
 
 test-san: agenticket.c
 	$(CC) -std=c99 -g -O1 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -o agenticket-san $<
 	./tests/test_agenticket.sh ./agenticket-san
+	python3 ./tests/test_handoff.py ./agenticket-san
 	rm -f agenticket-san
 
 install: agenticket

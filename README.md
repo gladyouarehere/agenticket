@@ -58,7 +58,7 @@ Run `agenticket init` to build or refresh the overview in an existing project, i
 
 ### Commands
 
-Commands: `add`, `list`, `show`, `deps`, `claim`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.
+Commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
 Types are free-form (`bug`, `improvement`, `idea`, `task`). Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
 
@@ -73,6 +73,10 @@ Every `add` must declare its direct prerequisites. Use `--depends-on ''` for non
 Dependencies live in the `depends_on:` header of `.tickets/<id>.md`. Legacy tickets without it have no recorded dependencies; nothing is inferred from prose. Upgrade **all** agents before recording dependencies: older binaries can ignore them on claim and discard the field on write.
 
 `claim` hands out a lease and a token. The lease lasts `--ttl` (default 30m), and `heartbeat` extends it. On a claimed ticket, `heartbeat`, `release`, `done` and `cancel` need the current token. If an agent dies, its lease runs out and the next `claim` can take the ticket. `reap` writes expired leases back to disk.
+
+**Resuming interrupted work:** Claim first, then run `agenticket workspace <id> --token TOKEN` from the linked worktree before editing. This records the branch, not a machine-local path. Use `agenticket comment` when there is a finding, partial fix or test result worth handing over; include the next step. On takeover, `claim` shows the previous owner, reason, branch and last reported note directly (`handoff` in JSON), even after `reap`. No note does not mean no work was done.
+
+Find the branch in `git worktree list --porcelain`, check its actual files, and continue in the same worktree once you know no worker is still writing there. Expiry alone is not proof of that. Registration neither locks the worktree nor backs up uncommitted changes. See the [recovery workflow](skill/agenticket/SKILL.md#use-one-git-worktree-per-working-agent-not-per-ticket).
 
 Many agents can work at once. Every write holds a lock on `.tickets/.lock` and replaces the file atomically, so two `claim --next` calls never return the same ticket.
 

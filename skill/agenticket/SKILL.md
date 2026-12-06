@@ -17,6 +17,12 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 
 **Claim before creating a branch or worktree.** Inspect and claim tickets from the current checkout. An entry in `list --available` can be claimed by another worker before you act. Prepare the implementation worktree only after `agenticket claim` returns the assigned ticket and its claim token. While waiting for eligible work or after losing a claim race, stay in the current checkout.
 
+**Read `handoff` in the successful claim before choosing a worktree.** `null` means there is no handoff. Otherwise read the reason, previous owner and last reported note. A missing note means *no checkpoint recorded*, not *no work done*.
+
+- If `handoff.branch` is set, find the `branch refs/heads/<branch>` entry in `git worktree list --porcelain` in this clone. Use the `worktree` path from that entry, not a path guessed from the branch name. Inspect `git -C "$path" status --short --branch`, staged and unstaged diffs, and untracked files without changing them.
+- Resume **in that existing worktree** only after confirming the old worker and any build/edit subprocesses have stopped and no other worker uses it for another ticket. An expired TTL or forced claim does not establish that. If ownership is uncertain, coordinate first; do not write there, reset, clean, or force a second checkout of the branch.
+- No matching worktree? Look for the recorded branch and inspect its commits. If the old worktree was removed, only committed changes can be recovered from the branch. If no branch was registered, consult the log and available worktrees; do not assume an unrelated dirty tree is yours. If the work cannot be located safely, report what is missing rather than silently starting over.
+
 **You MUST work in a dedicated linked Git worktree before editing project files, building, or running tests (including baseline tests).** Reuse the worktree assigned to your session or create one from the intended base commit. If you cannot create or enter it, stop and report the blocker; do not fall back to the main checkout. Example from the repository root, with `worker-a` replaced by a unique session name:
 
 ```sh
@@ -28,7 +34,7 @@ git worktree add --no-checkout -b agent/worker-a ../work-worker-a HEAD &&
 
 This checks out the project without local copies of the ticket store or overview. For an existing clean, full **linked** worktree, run only the `git sparse-checkout set` command inside it. Do not replace custom sparse rules, discard local ticket changes or apply these exclusions to the main checkout.
 
-Run `git rev-parse --show-toplevel` in the shell that will do the work and verify it reports your assigned worktree. Run edits, builds, tests and code commits there. Reuse it for subsequent tickets. Ticket administration alone (listing, claiming, filing or triaging) does not require a worktree.
+Before the first edit or test, run `git rev-parse --show-toplevel` to verify the checkout, then **register it from inside that worktree**: `agenticket workspace <id> --token <claim_token> --json`. Do this for each claimed ticket, even when reusing an existing worktree. Registration records its branch; it does not save files or lock Git. Ticket administration alone does not require a worktree.
 
 For delegated work, the coordinator must first secure the claim for the worker. Only then assign the worker its own linked worktree and start it there (or use the agent runner's worktree isolation). Have each worker verify its working directory before starting. Never send parallel workers into the main checkout or the same worktree, even if they own different files.
 
@@ -36,7 +42,7 @@ You may claim several tickets you intend to work on together. Each needs its own
 
 Use `agenticket` to read and update tickets even though `.tickets/` is absent here. Linked worktrees share the main checkout's `.tickets/` and claim lock; no environment variable or merge is needed. Commit ticket changes and `TICKETS.md` from the main checkout.
 
-**Remove your worktree once the work is pushed.** Whoever created a worktree removes it again; a leftover worktree only litters the parent directory. As soon as the ticket is `done` and the branch's upstream contains every commit in the worktree, remove the worktree and its branch from the main checkout:
+**Remove a worktree only after all work using it is done and pushed.** The worker finishing the work (including after a handoff) removes it and its branch from the main checkout once no other ticket or worker needs it:
 
 ```sh
 git -C <worktree> status --porcelain     # must be empty: nothing uncommitted or untracked
@@ -114,7 +120,7 @@ agenticket claim <id> --by <agent-id> --ttl 1h --json
 - If a claim is blocked, the error names the unfinished predecessors and their statuses. Use `deps <id> --json` to inspect them, or `claim --next` to take other ready work. Do not start blocked work, clear its dependencies, or override another agent's claim to get around the block.
 - **Wait in the current checkout only when nothing is available.** If `agenticket list --available --json` returns no eligible tickets (all open tickets are currently claimed or blocked by `depends_on`), recheck periodically (for example, once a minute) without creating a branch or worktree, and resume with a normal claim when work unblocks. Never wait on a stale or retired tag filter while open tickets exist.
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
-- **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
+- **Save `claim_token`** from the JSON output. `workspace`, `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If you lose the lease, stop editing immediately; do not assume the worktree is still yours.
 - **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
 
 ### 4. Extend lease, log progress, release, or finish
@@ -122,9 +128,9 @@ agenticket claim <id> --by <agent-id> --ttl 1h --json
   ```bash
   agenticket heartbeat <id> --by <agent-id> --token <claim_token> --ttl 45m --json
   ```
-- **Leave a note / progress update:**
+- **Leave a checkpoint when something becomes worth recovering**, not just before release. Record the finding or change, evidence (file, commit or test result), and the next concrete step. Distinguish tests that passed from tests not yet run. Write it now: a killed session cannot leave a final note. No progress change? Just heartbeat.
   ```bash
-  agenticket comment <id> "Root cause isolated in src/foo.c" --by <agent-id> --json
+  agenticket comment <id> "Empty input reproduced. Uncommitted fix in src/foo.c; regression test not run. Next: run tests/empty.sh." --by <agent-id> --json
   ```
 - **Blocked, aborting, or hitting a usage limit?** Release cleanly so another agent can immediately pick up where you left off:
   ```bash
