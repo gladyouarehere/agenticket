@@ -1,6 +1,6 @@
 ---
 name: agenticket
-description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. In Git repositories a dedicated linked worktree is mandatory for each agent doing implementation work. Also use it to record out-of-scope bugs and follow-up ideas.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then prepare a dedicated linked worktree. Also use it to record out-of-scope bugs and follow-up ideas.
 ---
 
 # agenticket
@@ -8,6 +8,8 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 `agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
 
 ## Use one Git worktree per working agent, not per ticket
+
+**Claim before creating a branch or worktree.** Inspect and claim tickets from the current checkout. An entry in `list --available` can be claimed by another worker before you act. Prepare the implementation worktree only after `agenticket claim` returns the assigned ticket and its claim token. While waiting for eligible work or after losing a claim race, stay in the current checkout.
 
 **You MUST work in a dedicated linked Git worktree before editing project files, building, or running tests (including baseline tests).** Reuse the worktree assigned to your session or create one from the intended base commit. If you cannot create or enter it, stop and report the blocker; do not fall back to the main checkout. Example from the repository root, with `worker-a` replaced by a unique session name:
 
@@ -22,7 +24,7 @@ This checks out the project without local copies of the ticket store or overview
 
 Run `git rev-parse --show-toplevel` in the shell that will do the work and verify it reports your assigned worktree. Run edits, builds, tests and code commits there. Reuse it for subsequent tickets. Ticket administration alone (listing, claiming, filing or triaging) does not require a worktree.
 
-**Delegation is not an exception.** Before dispatching an implementation subagent, the coordinator MUST assign it its own linked worktree and start it there (or use the agent runner's worktree isolation). Have each worker verify its working directory before starting. Never send parallel workers into the main checkout or the same worktree, even if they own different files.
+For delegated work, the coordinator must first secure the claim for the worker. Only then assign the worker its own linked worktree and start it there (or use the agent runner's worktree isolation). Have each worker verify its working directory before starting. Never send parallel workers into the main checkout or the same worktree, even if they own different files.
 
 You may claim several tickets you intend to work on together. Each needs its own claim token and lease: keep each lease current and finish or release each ticket separately. Leave unrelated future work available for other agents.
 
@@ -100,7 +102,7 @@ Or claim a specific ticket:
 agenticket claim <id> --by <agent-id> --ttl 1h --json
 ```
 - If a claim is blocked, the error names the unfinished predecessors and their statuses. Use `deps <id> --json` to inspect them, or `claim --next` to take other ready work. Do not start blocked work, clear its dependencies, or override another agent's claim to get around the block.
-- **Wait without asking.** If no ticket in your assignment can be started because of an active claim or an unfinished prerequisite, wait and recheck periodically (for example, once a minute). Resume with a normal claim when eligible work becomes available. Do not ask whether to wait or suggest starting blocked work early.
+- **Wait in the current checkout.** If no ticket in your assignment is available, recheck periodically (for example, once a minute) without creating a branch or worktree. Resume with a normal claim when eligible work becomes available. Do not ask whether to wait or suggest starting blocked work early.
 - **Choose `--ttl` honestly** based on expected effort (`15m`, `30m`, `1h`, `2h`).
 - **Save `claim_token`** from the JSON output. `heartbeat`, `release`, `done` and `cancel` require the current token on a claimed ticket. If the lease expires, claim the ticket again before acting on it.
 - **Do not pass `--pid $$`** when each command runs in a fresh shell, as in Claude Code and most other agent harnesses: that shell exits right away, the claim counts as dead, and your next `heartbeat` or `done` fails with "claim has expired". Only pass `--pid` with the PID of a process that lives as long as the task, such as a worker script's own PID; otherwise rely on `--ttl`.
