@@ -28,6 +28,17 @@ You may claim several tickets you intend to work on together. Each needs its own
 
 Use `agenticket` to read and update tickets even though `.tickets/` is absent here. Linked worktrees share the main checkout's `.tickets/` and claim lock; no environment variable or merge is needed. Commit ticket changes and `TICKETS.md` from the main checkout.
 
+**Remove your worktree once the work is pushed.** Whoever created a worktree removes it again; a leftover worktree only litters the parent directory. As soon as the ticket is `done` and the branch's upstream contains every commit in the worktree, remove the worktree and its branch from the main checkout:
+
+```sh
+git -C <worktree> status --porcelain     # must be empty: nothing uncommitted or untracked
+git -C <worktree> log @{upstream}..HEAD  # must be empty: nothing unpushed
+git worktree remove <worktree>
+git branch -d <branch>
+```
+
+A branch without an upstream counts as not pushed. If either check fails, keep the worktree: uncommitted or unpushed work would be lost. Never pass `--force`. Leave a branch in place when `git branch -d` refuses it.
+
 Always prefer `--json` when reading or mutating tickets programmatically so output is structured and unambiguous.
 
 ## Standard Categories & Priorities
