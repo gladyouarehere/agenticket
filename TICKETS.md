@@ -17,3 +17,4 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | [tk-f03779](.tickets/tk-f03779.md) | done | high | improvement | Enforce repo-relative paths and prevent OS username/hostname leaks in tickets |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
+| [tk-af3053](.tickets/tk-af3053.md) | done | medium | improvement | Hand off interrupted claims with progress and a recoverable worktree |  |
