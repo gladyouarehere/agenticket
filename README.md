@@ -46,7 +46,7 @@ A bare flag uses that harness's configured model and reasoning level. A model al
 
 The supported flags are `--codex`, `--omp`, `--pi` and `--claude`. Repeat a flag to use several models from the same harness. Each cycle uses every selected entry once in shuffled order. Configure authentication and permissions in each selected harness before starting. For another non-interactive harness, pass `--worker /path/to/launcher[:MODEL]`. The launcher receives optional `--model MODEL` and the ticket prompt as its final argument. Use `--note "Keep existing flags compatible"` to send every worker a shared instruction.
 
-In an interactive terminal the swarm opens Herdr. The first tab, **Supervisor**, shows the branch, ticket assignments, selected models and free slots. Each active ticket has a separate live log tab. Use `--tmux` for the same layout in tmux, or `--plain` to stay in the current terminal. Non-interactive commands use plain output by default.
+In an interactive terminal the swarm opens Herdr. The first tab, **Supervisor**, is a live dashboard. It shows each running ticket with elapsed time since its claim, the worker, and the selected model for local assignments. The queue marks tickets as ready, blocked by prerequisites or awaiting handoff review. Slot counts cover the shared store. Completion and failure counts cover this run. The layout adapts to the terminal size. Each active ticket has a separate live log tab. Use `--tmux` for the same layout in tmux, or `--plain` to stay in the current terminal. Non-interactive commands use plain output by default.
 
 ```sh
 agenticket swarm 2 --claude claude-haiku-5-5

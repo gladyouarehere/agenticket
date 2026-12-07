@@ -1,13 +1,19 @@
 """End-to-end tests with local harness executables. No model calls."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
+import re
+import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
+import unicodedata
 
 BIN = str(Path(sys.argv[1]).resolve())
 
@@ -282,6 +288,55 @@ esac
     assert run(repo, BIN, "swarm", "--follow-log", str(log), str(follower.pid)) == "first\nfinal bytes"
 
 
+def test_live_dashboard(base):
+    repo = repo_at(base, "dashboard")
+    held = ticket(repo, "External assignment")
+    run(repo, BIN, "claim", held, "--by", "external-worker")
+    local = ticket(repo, "hang dashboard")
+    queued = ticket(repo, "Queue " + "界" * 24, local)
+    gate = base / "finish-worker"
+    master, slave = os.openpty()
+    def resize(rows, cols):
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    resize(20, 100)
+    env = dict(os.environ, TERM="xterm-256color")
+    env.pop("TMUX_PANE", None)
+    p = subprocess.Popen([BIN, "swarm", "2", "--supervise", "tmux", "--claude", "haiku"],
+                         cwd=repo, env=env, stdin=subprocess.DEVNULL, stderr=slave)
+    def frame(*markers):
+        data = b""
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            if select.select([master], [], [], .2)[0]:
+                data += os.read(master, 65536)
+                raw = data.rsplit(b"\x1b[H", 1)[-1]
+                if b"\x1b[J" in raw:
+                    view = re.sub(rb"\x1b\[[0-9;]*[mKJ]", b"", raw).decode()
+                    if all(marker in view for marker in markers):
+                        return view
+        raise AssertionError(data[-2000:])
+    try:
+        view = frame("Running (2)", "external-worker", "claude:haiku", "Blocked")
+        assert local in view and queued in view and "0 free" in view
+        resize(9, 32)
+        view = frame("Running (2)", "Blocked", "Ctrl-C")
+        assert local not in view and queued not in view
+        assert re.search(r"[1-9]\d*s +hang dashboard", view), view
+        for line in view.splitlines():
+            assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
+        resize(20, 100)
+        gate.touch()
+        frame("2 done", "Running (1)", "Queue (0)")
+        assert show(repo, queued)["status"] == "done"
+    finally:
+        gate.touch()
+        p.send_signal(signal.SIGINT)
+        p.wait(timeout=10)
+        os.close(slave)
+        os.close(master)
+        gate.unlink()
+
+
 def test_shared_capacity(base):
     repo = repo_at(base, "shared capacity")
     ids = [ticket(repo, f"contender {i}") for i in range(8)]
@@ -371,7 +426,7 @@ if __name__ == "__main__":
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict,
                      test_completion_reports, test_store_and_wait_states, test_terminal_helpers,
-                     test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
+                     test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")

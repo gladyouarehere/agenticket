@@ -20,6 +20,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <libgen.h>
+#include <locale.h>
+#include <sys/ioctl.h>
+#include <wchar.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/file.h>
@@ -4024,6 +4027,7 @@ typedef struct {
 } SwWorker;
 
 typedef struct SwJob {
+    const char *label;
     char id[MAX_SMALL_LEN], token[MAX_SMALL_LEN];
     pid_t pid;
     struct SwJob *next;
@@ -4031,7 +4035,9 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed;
+    bool once, failed, dashboard;
+    size_t completed, failures;
+    char last_event[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
     const char *waiting;
     char run_dir[MAX_PATH_BUF];
@@ -4680,6 +4686,18 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
 static volatile sig_atomic_t sw_stop;
 static void sw_interrupt(int sig) { sw_stop = sig; }
 
+static void sw_event(Swarm *s, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (s->dashboard) vsnprintf(s->last_event, sizeof(s->last_event), fmt, ap);
+    else {
+        fputs("swarm: ", stderr);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+    }
+    va_end(ap);
+}
+
 static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) {
     if (!s->run_dir[0]) {
         char *root = sw_keep(strdup(s->root));
@@ -4689,7 +4707,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
             perror("swarm work directory");
             return false;
         }
-        fprintf(stderr, "swarm: worker logs and worktrees in %s\n", s->run_dir);
+        sw_event(s, "worker logs and worktrees in %s", s->run_dir);
     }
     char nonce[17];
     random_hex(nonce, 16);
@@ -4739,9 +4757,10 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         return false;
     }
     job->pid = pid;
-    fprintf(stderr, "swarm: %s assigned to %s | %s | log %s\n", t->id, w->label, t->title, j.log);
+    job->label = w->label;
+    sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
     if (s->supervise && !sw_view(s, &j, w, pid))
-        fprintf(stderr, "swarm: could not open log window; %s continues\n", t->id);
+        sw_event(s, "could not open log window; %s continues", t->id);
     return true;
 }
 
@@ -4766,7 +4785,8 @@ static bool sw_reap(Swarm *s) {
         s->active--;
         *link = job->next;
         if (pid < 0 || status) {
-            fprintf(stderr, "swarm: %s failed; see %s/%s.log\n", job->id, s->run_dir, job->id);
+            s->failures++;
+            sw_event(s, "%s failed; see %s/%s.log", job->id, s->run_dir, job->id);
             /* A killed lease keeper cannot run its normal release path. */
             Ticket current;
             if (load_ticket_file(s->store, job->id, false, &current) &&
@@ -4777,7 +4797,8 @@ static bool sw_reap(Swarm *s) {
             s->skipped = job;
             s->failed = true;
         } else {
-            fprintf(stderr, "swarm: %s completed | checking for the next eligible ticket\n", job->id);
+            s->completed++;
+            sw_event(s, "%s completed | checking for the next eligible ticket", job->id);
             free(job);
         }
     }
@@ -4787,8 +4808,142 @@ static bool sw_reap(Swarm *s) {
 static void sw_capacity(Swarm *s, int busy) {
     if (s->busy == busy) return;
     s->busy = busy;
+    if (s->dashboard) return;
     fprintf(stderr, "swarm: %d in progress | %d of %d slots free\n", busy,
             busy < s->limit ? s->limit - busy : 0, s->limit);
+}
+
+/* Clip by terminal cells. A title can contain wide characters, combining marks,
+ * or control bytes; only the renderer may emit terminal control sequences. */
+static int sw_clip(StrBuf *out, const char *text, int width) {
+    mbstate_t state = {0};
+    int used = 0, prefix_cells = 0;
+    size_t prefix_end = out->len;
+    while (*text) {
+        wchar_t wc;
+        size_t n = mbrtowc(&wc, text, MB_CUR_MAX, &state);
+        int cells = -1;
+        if (n == (size_t)-1 || n == (size_t)-2) {
+            memset(&state, 0, sizeof(state));
+            n = 1;
+        } else {
+            cells = wcwidth(wc);
+        }
+        bool printable = cells >= 0;
+        if (!printable) cells = 1;
+        if (used + cells > width) {
+            if (!width) return 0;
+            out->len = prefix_end;
+            sb_append(out, MB_CUR_MAX > 1 ? "…" : "~");
+            return prefix_cells + 1;
+        }
+        if (printable) sb_append_mem(out, text, n);
+        else sb_append_char(out, '?');
+        used += cells;
+        if (used < width) {
+            prefix_cells = used;
+            prefix_end = out->len;
+        }
+        text += n;
+    }
+    return used;
+}
+
+typedef struct {
+    StrBuf output;
+    int width, height, rows;
+} SwScreen;
+
+static void sw_line(SwScreen *screen, const char *text, bool heading) {
+    if (screen->rows >= screen->height) return;
+    if (screen->rows++) sb_append(&screen->output, "\r\n");
+    if (heading) sb_append(&screen->output, "\033[1m");
+    sw_clip(&screen->output, text, screen->width);
+    if (heading) sb_append(&screen->output, "\033[0m");
+    sb_append(&screen->output, "\033[K");
+}
+
+static void sw_running_row(SwScreen *screen, const char *elapsed, const char *id,
+                           const char *worker, const char *title) {
+    StrBuf row = {0};
+    sb_append(&row, sw_fmt("%-7s ", elapsed));
+    if (screen->width >= 76) sb_append(&row, sw_fmt("%-10s ", id));
+    if (screen->width >= 38) {
+        int width = screen->width / 3;
+        if (width > 34) width = 34;
+        int used = sw_clip(&row, worker, width);
+        while (used++ <= width) sb_append_char(&row, ' ');
+    }
+    sb_append(&row, title);
+    sw_line(screen, row.data, false);
+    sb_free(&row);
+}
+
+static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
+    struct winsize size = {0};
+    ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
+    SwScreen screen = {.width = size.ws_col ? size.ws_col : 80, .height = size.ws_row ? size.ws_row : 24};
+    /* Leave the last column unused to avoid a terminal's automatic wrap. */
+    if (screen.width > 1) screen.width--;
+    int running = 0, queued = 0;
+    for (size_t i = 0; i < count; i++) {
+        TicketStatus status = ticket_effective_status(&list[i]);
+        if (status == STATUS_IN_PROGRESS) running++;
+        if (status == STATUS_OPEN) queued++;
+    }
+    sb_append(&screen.output, "\033[H");
+    sw_line(&screen, sw_fmt("agenticket swarm   %s", s->branch), true);
+    sw_line(&screen, sw_fmt("%d/%d in progress   %d free   %zu done   %zu failed",
+                            running, s->limit, s->limit > running ? s->limit - running : 0,
+                            s->completed, s->failures), false);
+
+    /* Keep room for both section headings, the last event and the stop hint. */
+    bool roomy = screen.height >= 15;
+    int fixed = roomy ? 10 : 6;
+    int space = screen.height > fixed ? screen.height - fixed : 0;
+    int active_rows = running < space ? running : space;
+    if (queued && space > 1 && active_rows == space) active_rows--;
+    int queue_rows = space - active_rows;
+    if (roomy) sw_line(&screen, "", false);
+    sw_line(&screen, sw_fmt("Running (%d)%s", running, running > active_rows ?
+                            sw_fmt("   +%d more", running - active_rows) : ""), true);
+    if (roomy) sw_running_row(&screen, "Elapsed", "ID", "Harness / model", "Title");
+    for (size_t i = 0; i < count && active_rows; i++) {
+        const Ticket *t = &list[i];
+        if (ticket_effective_status(t) != STATUS_IN_PROGRESS) continue;
+        active_rows--;
+        char elapsed[32] = "?";
+        if (t->claimed_at) format_duration_short((int64_t)difftime(now, t->claimed_at), elapsed, sizeof(elapsed));
+        const char *label = t->claimed_by;
+        for (SwJob *job = s->jobs; job; job = job->next)
+            if (!strcmp(job->id, t->id) && !strcmp(job->token, t->claim_token)) {
+                label = job->label;
+                break;
+            }
+        sw_running_row(&screen, elapsed, t->id, label, t->title);
+    }
+
+    if (roomy) sw_line(&screen, "", false);
+    sw_line(&screen, sw_fmt("Queue (%d)%s", queued, queued > queue_rows ?
+                            sw_fmt("   +%d more", queued - queue_rows) : ""), true);
+    for (size_t i = 0; i < count && queue_rows; i++) {
+        Ticket *t = &list[i];
+        if (ticket_effective_status(t) != STATUS_OPEN) continue;
+        queue_rows--;
+        resolve_dependencies(s->store, t, now, list, count);
+        const char *state = t->workspace_branch[0] || t->lease_expired || sw_seen(s->skipped, t->id)
+                          ? "Review" : dependencies_done(t) ? "Ready" : "Blocked";
+        sw_line(&screen, sw_fmt("%-7s %s%s%s", state, screen.width >= 76 ? t->id : "",
+                                screen.width >= 76 ? "  " : "", t->title), false);
+    }
+    if (roomy) sw_line(&screen, "", false);
+    sw_line(&screen, s->last_event[0] ? s->last_event : !queued && !running ?
+            "No open tickets. Waiting..." : "Waiting for the next assignment.", false);
+    sw_line(&screen, !running && !queued ? "Waiting for tickets   |   Ctrl-C stops dispatch" :
+            "Ctrl-C stops dispatch", false);
+    sb_append(&screen.output, "\033[J");
+    fwrite(screen.output.data, 1, screen.output.len, stderr);
+    sb_free(&screen.output);
 }
 
 static bool sw_scan(Swarm *s) {
@@ -4828,7 +4983,7 @@ static bool sw_scan(Swarm *s) {
         }
         copy_str(job->id, sizeof(job->id), t->id);
         if (t->workspace_branch[0] || t->status == STATUS_IN_PROGRESS) {
-            fprintf(stderr, "swarm: %s needs handoff review before reuse (branch %s)\n", t->id,
+            sw_event(s, "%s needs handoff review before reuse (branch %s)", t->id,
                     t->workspace_branch);
         } else {
             SwWorker *w = sw_next(s);
@@ -4864,9 +5019,19 @@ static bool sw_scan(Swarm *s) {
                 continue;
             }
             bool started = !claimed.workspace_branch[0] && !sw_stop && sw_launch(s, &claimed, w, job);
-            if (started) copy_str(job->token, sizeof(job->token), claimed.claim_token);
-            else sw_release(s, &claimed);
-            ticket_free(&claimed);
+            if (started) {
+                copy_str(job->token, sizeof(job->token), claimed.claim_token);
+                /* Keep this scan's dashboard consistent with the successful claim. */
+                ticket_free(t);
+                *t = claimed;
+            } else {
+                if (!sw_stop) {
+                    s->failures++;
+                    sw_event(s, "%s could not start; check the worker log", t->id);
+                }
+                sw_release(s, &claimed);
+                ticket_free(&claimed);
+            }
             if (started) {
                 s->rotation++;
                 job->next = s->jobs;
@@ -4884,9 +5049,10 @@ static bool sw_scan(Swarm *s) {
     const char *state = busy >= s->limit ? "All slots are in use. Waiting..."
                         : !open          ? "No open tickets. Waiting..."
                                          : "Open tickets are waiting for prerequisites or handoff review.";
-    if (!s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
+    if (!s->dashboard && !s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
         fprintf(stderr, "swarm: %s\n", state);
     s->waiting = state;
+    if (s->dashboard && ok) sw_dashboard(s, list, count, time(NULL));
     for (size_t i = 0; i < count; i++)
         ticket_free(&list[i]);
     free(list);
@@ -4900,12 +5066,18 @@ static int sw_dispatch(Swarm *s) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
-    fprintf(stderr, "swarm: dispatching from %s on %s | limit %d | Ctrl-C stops dispatch\n", s->root,
-            s->branch, s->limit);
+    const char *term = getenv("TERM");
+    s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
+    if (s->dashboard) {
+        setlocale(LC_CTYPE, "");
+    } else {
+        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d | Ctrl-C stops dispatch\n",
+                s->root, s->branch, s->limit);
+    }
     int ticks = 0;
     while (!sw_stop) {
         bool ended = sw_reap(s);
-        if (s->active < s->limit && (!ticks || ended)) {
+        if ((s->dashboard || s->active < s->limit) && (!ticks || ended)) {
             SwAlloc *mark = sw_allocations;
             bool ok = sw_scan(s);
             sw_clear(mark);
@@ -4918,6 +5090,10 @@ static int sw_dispatch(Swarm *s) {
         }
         if (ticks) ticks--;
         if (!sw_stop) sw_pause(200);
+    }
+    if (s->dashboard) {
+        fputc('\n', stderr);
+        if (s->run_dir[0]) fprintf(stderr, "swarm: worker logs in %s\n", s->run_dir);
     }
     if (sw_stop || s->active)
         fprintf(stderr, "swarm: dispatch stopped | %d assigned ticket(s) continue to completion\n",
