@@ -53,6 +53,8 @@ agenticket swarm 2 --claude claude-haiku-5-5
 agenticket swarm 2 --tmux --claude claude-haiku-5-5
 ```
 
+To try the dashboard, run `./tests/test_ui_swarm.sh` from the repository root, or add `--tmux` for tmux. This interactive test uses your configured Claude account to run two real Haiku workers on four sample tickets in a temporary Git repository. Watch the summary ticket move from blocked to running as its prerequisites finish. The dashboard stays open for inspection. After all four tickets finish, the printed demo checkout contains a `summary.txt` reading `3 trails, 19 km`.
+
 The scheduler counts active ticket leases in the shared store. With a limit of five and four tickets already in progress, it can claim one ready ticket. Each assignment runs in its own linked Git worktree, renews its lease, commits the files reported by the harness using your Git identity and integrates them locally into the starting branch before marking the ticket done. Keep the launching checkout on that branch. Swarms require an existing Git commit and the checkout's shared `.tickets/` store.
 
 **Press Ctrl-C in Supervisor to stop dispatching.** The supervisor exits immediately. Already assigned workers finish their tickets independently, including lease renewal and integration. Detaching from the multiplexer leaves dispatch running. An idle supervisor waits for new work. Use `--once` to drain the ready queue and exit.
