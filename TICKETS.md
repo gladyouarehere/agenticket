@@ -10,7 +10,7 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | --- | --- | --- | --- | --- | --- |
 | [tk-784271](.tickets/tk-784271.md) | open | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-88a72d](.tickets/tk-88a72d.md) | open | medium | task | Capture swarm behavior with offline acceptance tests |  |
-| [tk-ba938b](.tickets/tk-ba938b.md) | open | medium | task | Build the native swarm core and reuse the C ticket store |  |
+| [tk-ba938b](.tickets/tk-ba938b.md) | open | medium | task | Set up the built-in swarm command in agenticket.c |  |
 | [tk-db1a8a](.tickets/tk-db1a8a.md) | open | medium | task | Port swarm options and model selection to C |  |
 | [tk-2d4954](.tickets/tk-2d4954.md) | open | medium | task | Port Herdr workspace and ticket tabs to the native binary |  |
 | [tk-4fdef8](.tickets/tk-4fdef8.md) | open | medium | task | Ship one C binary and verify build, upgrade and execution without Python |  |
@@ -18,7 +18,7 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | [tk-8976dd](.tickets/tk-8976dd.md) | open | medium | task | Implement native supervisor re-entry and live log following |  |
 | [tk-b0f480](.tickets/tk-b0f480.md) | open | medium | task | Validate completion reports and integrate worker changes in C |  |
 | [tk-b29adc](.tickets/tk-b29adc.md) | open | medium | task | Run each assigned ticket as an independent native worker |  |
-| [tk-eecfae](.tickets/tk-eecfae.md) | open | medium | task | Port capacity-aware dispatch and supervisor signals to C |  |
+| [tk-eecfae](.tickets/tk-eecfae.md) | open | medium | task | Poll the ticket queue and refill free worker slots in agenticket swarm |  |
 
 ## Closed tickets
 

@@ -2,7 +2,7 @@
 
 ## Publish work on topic branches
 
-Keep `main` for reviewed changes. Before editing code, documentation or tickets, switch to the topic branch for that work. If the work starts on `main`, create a topic branch first. Group related tickets, tests and README updates on the same branch. The integration branch for the `swarm-c` tickets is `feature/swarm-c`.
+Keep `main` for reviewed changes. Before editing code, documentation or tickets, switch to the topic branch for that work. If the work starts on `main`, create a topic branch first. Group related tickets, tests and README updates on the same branch. Use `feature/swarm` for tickets tagged `swarm`. Implement the built-in `agenticket swarm` command in `agenticket.c` alongside the other subcommands.
 
 Start a swarm from the intended integration branch. Each worker uses its own linked worktree, and completed changes land on the branch that launched the swarm. Commit the ticket records and generated `TICKETS.md` on the same topic branch.
 
