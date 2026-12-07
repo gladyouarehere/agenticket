@@ -4036,7 +4036,7 @@ static char *sw_output(const char *cwd, const char *const *args) {
 #define SW_GIT(cwd, ...) sw_output(cwd, SW_ARGS("git", __VA_ARGS__))
 
 typedef struct {
-    const char *name, *binary, *model, *level, *label, *display;
+    const char *name, *binary, *model, *level, *label, *display, *harness_title;
 } SwWorker;
 
 typedef struct SwJob {
@@ -4068,18 +4068,23 @@ typedef struct {
 } SwAssignment;
 
 static const struct {
-    const char *name, *levels;
-} sw_harnesses[] = {{"codex", " none minimal low medium high xhigh max ultra "},
-                    {"omp", " off minimal low medium high xhigh max auto "},
-                    {"pi", " off minimal low medium high xhigh max "},
-                    {"claude", " low medium high xhigh max "},
-                    {"agy", " low medium high xhigh max "}};
+    const char *name, *title, *levels;
+} sw_harnesses[] = {{"codex", "Codex", " none minimal low medium high xhigh max ultra "},
+                    {"omp", "OMP", " off minimal low medium high xhigh max auto "},
+                    {"pi", "Pi", " off minimal low medium high xhigh max "},
+                    {"claude", "Claude", " low medium high xhigh max "},
+                    {"agy", "Antigravity", " low medium high xhigh max "}};
 
 static bool sw_worker(Swarm *s, const char *name, const char *selection, bool legacy) {
     if (!strcmp(name, "antigravity")) name = "agy";
     const char *levels = NULL, *model = selection, *level = "";
-    for (size_t i = 0; i < sizeof(sw_harnesses) / sizeof(sw_harnesses[0]); i++)
-        if (!strcmp(name, sw_harnesses[i].name)) levels = sw_harnesses[i].levels;
+    const char *title = sw_basename(name);
+    for (size_t i = 0; i < sizeof(sw_harnesses) / sizeof(sw_harnesses[0]); i++) {
+        if (strcmp(name, sw_harnesses[i].name)) continue;
+        levels = sw_harnesses[i].levels;
+        title = sw_harnesses[i].title;
+        break;
+    }
     if (!levels && (!legacy || !strchr(name, '/'))) {
         fprintf(stderr, "swarm: unknown harness %s\n", name);
         return false;
@@ -4133,7 +4138,7 @@ static bool sw_worker(Swarm *s, const char *name, const char *selection, bool le
         }
         if (*level) display = sw_fmt("%s / %s", display, level);
     }
-    s->workers[s->nworkers++] = (SwWorker){name, binary, model, level, label, display};
+    s->workers[s->nworkers++] = (SwWorker){name, binary, model, level, label, display, title};
     return true;
 }
 
@@ -5142,6 +5147,23 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
 }
 
 
+static const char *sw_space_name(const Swarm *s, const char *run_id) {
+    StrBuf label = {0};
+    setlocale(LC_CTYPE, "");
+    sb_append(&label, sw_fmt("%d ", s->limit));
+    for (size_t i = 0; i < s->nworkers; i++) {
+        const char *title = s->workers[i].harness_title;
+        size_t j = 0;
+        while (j < i && strcmp(s->workers[j].harness_title, title)) j++;
+        if (j < i) continue;
+        if (i) sb_append_char(&label, '-');
+        sw_clip(&label, title, INT_MAX);
+    }
+    sb_append(&label, sw_fmt(" · %.6s · ", run_id));
+    sw_clip(&label, sw_basename(s->root), INT_MAX);
+    return sw_keep(label.data);
+}
+
 static int sw_terminal(Swarm *s, int argc, char **argv) {
     bool tmux = !strcmp(s->backend, "tmux");
     const char *context = getenv(tmux ? "TMUX" : "HERDR_ENV");
@@ -5205,7 +5227,7 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
 
     if (desktop) {
         if (sw_desktop_ready() &&
-            !SW_RUN(NULL, "herdr-app", "do", "space.new", "--name", sw_fmt("Swarm · %s", sw_basename(s->root)),
+            !SW_RUN(NULL, "herdr-app", "do", "space.new", "--name", sw_space_name(s, name + 6),
                     "--folder", s->root, "--tab", "Supervisor", "--argv", sw_json_argv(SW_ARGS("/bin/sh", script))))
             return 0;
         unlink(script);
@@ -5253,7 +5275,7 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
         }
         const char *workspace =
             ok ? sw_herdr(session, SW_ARGS("workspace", "create", "--cwd", s->root, "--label",
-                                           sw_fmt("Swarm · %s", sw_basename(s->root)), "--focus"))
+                                           sw_space_name(s, name + 6), "--focus"))
                : NULL;
         char *tab = sw_herdr_id(workspace, "tab", "tab_id");
         char *pane = sw_herdr_id(workspace, "root_pane", "pane_id");

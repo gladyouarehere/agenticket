@@ -500,6 +500,8 @@ elif args == ["ls"]:
     sys.exit(0 if window.exists() else 1)
 elif args[:2] == ["do", "space.new"]:
     assert args[args.index("--tab") + 1] == "Supervisor"
+    with window.with_suffix(".names").open("a") as names:
+        print(args[args.index("--name") + 1], file=names)
     os.environ["HC_TERMINAL_ID"] = "t-supervisor"
     if os.environ.get("CLOSE_WINDOW"): window.unlink()
     sys.exit(subprocess.call(json.loads(args[args.index("--argv") + 1])))
@@ -548,6 +550,13 @@ else:
         assert show(repo, tid)["status"] == "done"
         assert (repo / name).read_text() == "Use the revised title"
     assert not (base / "desktop profile" / ".claude.json").exists()
+    p = subprocess.run([BIN, "swarm", "4", "--herdr-desktop", "--once", "--codex", "--claude",
+                        "--omp", "--claude"], cwd=repo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    names = screen.with_suffix(".names").read_text().splitlines()
+    assert len(names) == 3 and names[0] != names[1], names
+    for label, harnesses in zip(names, ["1 Claude", "1 Claude", "4 Codex-Claude-OMP"]):
+        assert re.fullmatch(rf"{harnesses} · [0-9a-f]{{6}} · {re.escape(repo.name)}", label), label
     run(repo, BIN, "swarm", "1", "--herdr-desktop", "--tmux", status=2)
 
 
@@ -559,6 +568,8 @@ def test_terminal_helpers(base):
 set -eu
 case "$1 $2" in
 'workspace create')
+    test "$5" = --label
+    case "$6" in "1 Codex · "*" · ${PWD##*/}") ;; *) exit 2 ;; esac
     if test -f "$MOCK_HERDR_BAD"; then echo '{}'; else
         echo '{"result":{"tab":{"tab_id":"tab"},"root_pane":{"pane_id":"supervisor"}}}'
     fi ;;

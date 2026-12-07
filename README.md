@@ -58,6 +58,8 @@ agenticket swarm 2 --herdr-desktop --claude claude-haiku-5-5
 agenticket swarm 2 --tmux --claude claude-haiku-5-5
 ```
 
+Herdr and Herdr Desktop name each swarm space with the worker limit, the selected harnesses, a short run ID and the project folder. For example, `4 Codex-Claude-OMP · 7fa21b · myproject` has four slots shared across three harnesses. Each harness appears once, even when you select several of its models.
+
 Use `--herdr-desktop` to open a local space in the Herdr desktop app. The first tab is **Supervisor**. Click a ticket tab to type directly into its worker. Closing the desktop window leaves the supervisor and workers running in Herdr Core. To stop new assignments, press Ctrl-C in **Supervisor**.
 
 To try the dashboard, run `./tests/test_ui_swarm.sh` from the repository root, or add `--herdr-desktop` or `--tmux` to test that interface. This interactive test uses your configured Claude account to run two real Haiku workers on four sample tickets in a temporary Git repository. Watch the summary ticket move from blocked to running as its prerequisites finish. The dashboard stays open for inspection. After all four tickets finish, the printed demo checkout contains a `summary.txt` reading `3 trails, 19 km`.
