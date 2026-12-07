@@ -219,7 +219,9 @@ def test_model_preflight(base):
         assert not marker.exists() and not events() and show(repo, tid)["status"] == "open"
         assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
         return p.stderr
-    rejected("did you mean --claude claude-opus-5-5:high?")
+    rejected("Did you mean --claude claude-opus-5-5:high?")
+    args = [BIN, "swarm", "3", "--codex", "6.2-sol:high"]
+    assert rejected("Did you mean") == "swarm: codex model '6.2-sol' not found. Did you mean --codex gpt-6.2-sol:high?\n"
     for query in ("terra-6.1", "t", "te", "ter", "TERRA", "tr", "ta", "6.1", "6"):
         args = [BIN, "swarm", "3", "--herdr-desktop", "--codex", query + ":max"]
         stderr = rejected("--codex gpt-6.1-terra:max")
@@ -228,12 +230,13 @@ def test_model_preflight(base):
         if query == "terra-6.1":
             assert matches == ["gpt-6.1-terra"], matches
         if query == "6.1":
-            assert "gpt-6.1-sol" in matches, matches
+            assert stderr.splitlines() == ["swarm: codex model '6.1' not found. Did you mean one of these?",
+                                           "  --codex gpt-6.1-terra:max", "  --codex gpt-6.1-sol:max"]
         if query == "te":
             assert "gpt-5.6-terra" in matches, matches
     for harness in ("codex", "omp", "pi", "agy"):
         args = [BIN, "swarm", "3", "--herdr-desktop", "--" + harness, "no-such-model"]
-        rejected("'no-such-model' is not listed by " + harness)
+        assert rejected("not found") == f"swarm: {harness} model 'no-such-model' not found.\n"
     args = [BIN, "swarm", "3", "--herdr-desktop", "--claude", "opus"]
     stub = stubs / "claude"
     stub.write_text("#!/bin/sh\necho 'unreadable catalog'\n")

@@ -4600,11 +4600,16 @@ static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
         hits[pos].name = name;
         hits[pos].score = score;
     }
-    fprintf(stderr, "swarm: '%s' is not listed by %s for the current configuration.\n", w->model, w->name);
-    if (count > 1) fprintf(stderr, "swarm: matching models:\n");
-    for (size_t i = 0; i < count; i++)
-        fprintf(stderr, "%s--%s %s%s%s%s\n", count == 1 ? "swarm: did you mean " : "  ",
-                w->name, hits[i].name, *w->level ? ":" : "", w->level, count == 1 ? "?" : "");
+    fprintf(stderr, "swarm: %s model '%s' not found.", w->name, w->model);
+    const char *separator = *w->level ? ":" : "";
+    if (count == 1) {
+        fprintf(stderr, " Did you mean --%s %s%s%s?", w->name, hits[0].name, separator, w->level);
+    } else if (count > 1) {
+        fputs(" Did you mean one of these?", stderr);
+        for (size_t i = 0; i < count; i++)
+            fprintf(stderr, "\n  --%s %s%s%s", w->name, hits[i].name, separator, w->level);
+    }
+    fputc('\n', stderr);
     return false;
 }
 

@@ -43,6 +43,13 @@ agenticket swarm 3 --herdr-desktop --codex gpt-6.1-terra:max --claude sonnet
 agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 ```
 
+If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
+
+```console
+$ agenticket swarm 3 --codex 6.2-sol:high
+swarm: codex model '6.2-sol' not found. Did you mean --codex gpt-6.2-sol:high?
+```
+
 ## Install
 
 Install the CLI and bundled skill from the repository root with Make, a C99 compiler and Bash.
