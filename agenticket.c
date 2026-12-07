@@ -4603,11 +4603,11 @@ static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
     fprintf(stderr, "swarm: %s model '%s' not found.", w->name, w->model);
     const char *separator = *w->level ? ":" : "";
     if (count == 1) {
-        fprintf(stderr, " Did you mean --%s %s%s%s?", w->name, hits[0].name, separator, w->level);
+        fprintf(stderr, "\n       Did you mean --%s %s%s%s?", w->name, hits[0].name, separator, w->level);
     } else if (count > 1) {
-        fputs(" Did you mean one of these?", stderr);
+        fputs("\n       Did you mean one of these?", stderr);
         for (size_t i = 0; i < count; i++)
-            fprintf(stderr, "\n  --%s %s%s%s", w->name, hits[i].name, separator, w->level);
+            fprintf(stderr, "\n         --%s %s%s%s", w->name, hits[i].name, separator, w->level);
     }
     fputc('\n', stderr);
     return false;

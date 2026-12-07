@@ -47,7 +47,8 @@ If you select multiple harnesses or models, the swarm uses each once per round i
 
 ```console
 $ agenticket swarm 3 --codex 6.2-sol:high
-swarm: codex model '6.2-sol' not found. Did you mean --codex gpt-6.2-sol:high?
+swarm: codex model '6.2-sol' not found.
+       Did you mean --codex gpt-6.2-sol:high?
 ```
 
 ## Install
