@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Run ticket workers against a shared Git checkout and ticket store."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+
+
+def message(text):
+    print(f"swarm: {text}", file=sys.stderr, flush=True)
+
+
+class Failure(Exception):
+    pass
+
+
+def git(cwd, *args):
+    result = subprocess.run(["git", *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise Failure(result.stderr.strip() or result.stdout.strip() or f"git {args[0]} failed")
+    return result.stdout.rstrip("\n")
+
+
+def ticket(cli, cwd, *args):
+    result = subprocess.run([cli, *args, "--json"], cwd=cwd, capture_output=True, text=True)
+    # Status 3 means the mutation is visible, including the returned claim token.
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if result.returncode not in (0, 3):
+        raise Failure(result.stdout.strip() or f"agenticket {args[0]} failed")
+    return json.loads(result.stdout)
+
+
+def worker_spec(spec):
+    name, separator, model = spec.partition(":")
+    if not name or (separator and not model):
+        raise argparse.ArgumentTypeError("expected HARNESS or HARNESS:MODEL")
+    commands = {"codex": ["exec", "--sandbox", "workspace-write"],
+                "omp": ["-p"], "pi": ["-p"], "claude": ["-p"]}
+    if name not in commands and "/" not in name:
+        raise argparse.ArgumentTypeError(f"unknown harness {name!r}; use a path for a custom launcher")
+    binary = shutil.which(name)
+    if not binary:
+        raise argparse.ArgumentTypeError(f"worker executable {name!r} is missing or not executable")
+    argv = [os.path.abspath(binary), *commands.get(name, [])]
+    if model:
+        argv.extend(["--model", model])
+    return spec, argv
+
+
+def rotation(workers, shuffle):
+    while True:
+        batch = list(workers)
+        if shuffle:
+            random.shuffle(batch)
+        yield from batch
+
+
+@dataclass
+class Job:
+    id: str
+    token: str
+    branch: str
+    tree: Path
+    base: str
+    result: str
+    process: subprocess.Popen = None
+    renewed: float = 0
+
+
+class Swarm:
+    def __init__(self, args):
+        self.args = args
+        self.cli = shutil.which(os.environ.pop("_AGENTICKET_SWARM_CLI", "agenticket"))
+        if not self.cli:
+            raise Failure("agenticket is missing from PATH")
+        self.cli = os.path.abspath(self.cli)
+        self.root = Path(git(".", "rev-parse", "--show-toplevel"))
+        self.branch = git(self.root, "symbolic-ref", "--short", "HEAD")
+        git(self.root, "rev-parse", "--verify", "HEAD")
+        # Worktree registration uses the shared main checkout's .tickets store.
+        common = Path(git(self.root, "rev-parse", "--git-common-dir"))
+        common = (self.root / common).resolve()
+        self.store = (common.parent if common.name == ".git" else common) / ".tickets"
+        selected = args.dir or os.environ.get("AGENTICKET_DIR")
+        if selected and Path(selected).resolve() != self.store.resolve():
+            raise Failure("swarm requires the shared Git checkout's .tickets store")
+        os.environ["AGENTICKET_DIR"] = str(self.store)
+        self.workers = rotation(args.worker, args.shuffle)
+        self.worker = next(self.workers)
+        self.run_dir = None
+        self.active = {}
+        self.skipped = set()
+        self.failed = False
+        self.signal = 0
+
+    def stop(self, signum, frame):
+        self.signal = signum
+
+    def owned(self, job, action, *options, cwd=None):
+        return ticket(self.cli, cwd or self.root, action, job.id, "--token", job.token, *options)
+
+    def launch(self, info, worker):
+        if self.run_dir is None:
+            self.run_dir = Path(tempfile.mkdtemp(prefix="agenticket-swarm-", dir=self.root.parent))
+            message(f"worker logs and worktrees in {self.run_dir}")
+        tid = info["id"]
+        branch = f"swarm/{self.run_dir.name}/{tid}"
+        job = Job(tid, info["claim_token"], branch, self.run_dir / tid,
+                  "", f".agenticket-result-{os.urandom(8).hex()}.json")
+        self.active[tid] = job
+        job.base = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "worktree", "add", "--no-checkout", "-b", branch, str(job.tree), job.base)
+        self.owned(job, "workspace", cwd=job.tree)
+        git(job.tree, "sparse-checkout", "set", "--no-cone", "/*", "!/.tickets/", "!/TICKETS.md")
+        git(job.tree, "read-tree", "-mu", "HEAD")
+        label, argv = worker
+        prompt = (
+            f"Implement only ticket {tid} in this linked Git worktree. Follow the project instructions "
+            "for implementation and tests. The supervisor owns the lease and handles commits, integration "
+            "and closing the ticket. Leave your edits in this worktree. Do not claim or dispatch other "
+            "tickets, change branches, commit, push or edit the ticket store. Run the relevant tests. "
+            f"Only after completing the task, write {job.result} in the worktree root as a JSON object "
+            'with "summary" (what you did and verified) and "files" (the exact repository-relative '
+            "file paths to commit, including deletions). An empty list is valid for verified no-change work. "
+            "If blocked, explain in your output and exit without the result file.\n\n"
+            f"Title: {info['title']}\n\n{info['body']}"
+        )
+        if info.get("handoff"):
+            prompt += "\n\nPrevious handoff: " + json.dumps(info["handoff"], ensure_ascii=False)
+        if self.args.note:
+            prompt += "\n\nAdditional user instruction: " + self.args.note
+        with (self.run_dir / f"{tid}.log").open("xb") as log:
+            job.process = subprocess.Popen([*argv, prompt], cwd=job.tree, stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        job.renewed = time.monotonic()
+        message(f"{tid} started with {label} (pid {job.process.pid})")
+
+    def fill(self):
+        if git(self.root, "symbolic-ref", "--short", "HEAD") != self.branch:
+            raise Failure("the launching checkout changed branches")
+        for info in ticket(self.cli, self.root, "list", "--available"):
+            if self.signal or len(self.active) >= self.args.count:
+                break
+            tid = info["id"]
+            if tid in self.skipped or tid in self.active:
+                continue
+            if info["workspace_branch"] or info["stored_status"] == "in_progress":
+                message(f"{tid} needs handoff review before reuse (branch {info['workspace_branch']})")
+                self.skipped.add(tid)
+                self.failed = True
+                continue
+            worker = self.worker
+            try:
+                claimed = ticket(self.cli, self.root, "claim", tid, "--by",
+                                 f"swarm/{Path(worker[1][0]).name}", "--ttl", "30m")
+            except Failure:
+                if not ticket(self.cli, self.root, "show", tid)["available"]:
+                    continue  # Another scheduler claimed or blocked it first.
+                raise
+            self.worker = next(self.workers)
+            try:
+                if claimed.get("handoff") and claimed["handoff"]["branch"]:
+                    raise Failure("ticket acquired a handoff while waiting for the claim")
+                self.launch(claimed, worker)
+            except (OSError, Failure) as error:
+                self.fail(tid, claimed["claim_token"], str(error))
+
+    def integrate(self, job):
+        info = self.owned(job, "heartbeat", "--ttl", "30m")
+        try:
+            report = job.tree / job.result
+            if report.is_symlink() or not report.is_file():
+                raise Failure("missing completion report")
+            result = json.loads(report.read_text())
+        except (OSError, ValueError) as error:
+            raise Failure(f"missing or invalid completion report: {error}") from error
+        if not isinstance(result, dict):
+            raise Failure("invalid completion report")
+        summary, files = result.get("summary"), result.get("files")
+        if not isinstance(summary, str) or not summary.strip() or not isinstance(files, list):
+            raise Failure("completion report requires a summary and a list of files")
+        for name in files:
+            if not isinstance(name, str) or not name or any(
+                part in ("", ".", "..", ".git") for part in name.split("/")
+            ) or name.split("/")[0] in (".tickets", "TICKETS.md", job.result):
+                raise Failure(f"invalid result path {name!r}")
+            if (job.tree / name).is_dir() and not (job.tree / name).is_symlink():
+                raise Failure(f"expected a file path: {name!r}")
+        if (git(job.tree, "symbolic-ref", "--short", "HEAD") != job.branch
+                or git(job.tree, "rev-parse", "HEAD") != job.base):
+            raise Failure("worker changed its branch or committed independently")
+        (job.tree / job.result).unlink()
+        if files:
+            git(job.tree, "--literal-pathspecs", "add", "-A", "--", *files)
+        staged = git(job.tree, "diff", "--cached", "--no-renames", "--name-only", "-z")
+        if set(staged.split("\0")[:-1]) - set(files):
+            raise Failure("worktree contains staged files outside the completion report")
+        if (git(job.tree, "diff", "--name-only", "-z")
+                or git(job.tree, "ls-files", "--others", "--exclude-standard", "-z")):
+            raise Failure("worktree contains changes outside the completion report")
+        if staged:
+            git(job.tree, "commit", "-m", f"{job.id} {info['title']}")
+        if git(self.root, "symbolic-ref", "--short", "HEAD") != self.branch:
+            raise Failure("the launching checkout changed branches")
+        head = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "merge-base", "--is-ancestor", job.base, head)
+        if staged:
+            # Resolve divergence only in the worker tree. Fast-forwarding the
+            # launching checkout cannot leave it with merge conflicts.
+            git(job.tree, "merge", "--no-edit", head)
+            revision = git(job.tree, "rev-parse", "HEAD")
+            git(self.root, "-c", "merge.autoStash=false", "merge", "--ff-only",
+                "--no-overwrite-ignore", revision)
+            git(self.root, "merge-base", "--is-ancestor", revision, "HEAD")
+            summary = f"{revision[:12]} {summary}"
+        self.owned(job, "done", "--note", summary)
+        message(f"{job.id} done: {summary}")
+        git(self.root, "worktree", "remove", str(job.tree))
+        git(self.root, "branch", "-d", job.branch)
+
+    def fail(self, tid, token, reason):
+        self.failed = True
+        self.skipped.add(tid)
+        message(f"{tid}: {reason}")
+        try:
+            info = ticket(self.cli, self.root, "show", tid)
+            if info["status"] == "in_progress" and info["claim_token"] == token:
+                ticket(self.cli, self.root, "release", tid, "--token", token,
+                       "--note", "Swarm stopped before completion. Inspect the worker log and registered branch.")
+        except (Failure, OSError) as error:
+            message(f"{tid}: release failed: {error}")
+        self.active.pop(tid, None)
+
+    def poll(self):
+        for job in list(self.active.values()):
+            status = job.process.poll()
+            if status is None:
+                if time.monotonic() - job.renewed > 60:
+                    try:
+                        self.owned(job, "heartbeat", "--ttl", "30m")
+                    except (Failure, OSError) as error:
+                        stop_workers([job])
+                        self.fail(job.id, job.token, str(error))
+                    else:
+                        job.renewed = time.monotonic()
+                continue
+            stop_workers([job])  # Reap any subprocesses left by the harness.
+            try:
+                if status:
+                    raise Failure(f"worker exited with status {status}")
+                self.integrate(job)
+            except (Failure, ValueError, OSError) as error:
+                self.fail(job.id, job.token, str(error))
+            else:
+                del self.active[job.id]
+
+    def shutdown(self):
+        jobs = list(self.active.values())
+        stop_workers(jobs)
+        for job in jobs:
+            self.fail(job.id, job.token, "Supervisor stopped before completion")
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self.stop)
+        try:
+            next_scan = 0
+            while not self.signal:
+                before = len(self.active)
+                self.poll()
+                if len(self.active) < self.args.count and (
+                    len(self.active) < before or time.monotonic() >= next_scan
+                ):
+                    self.fill()
+                    next_scan = time.monotonic() + 2
+                if not self.active and not self.args.watch:
+                    break
+                time.sleep(0.2)
+        finally:
+            self.shutdown()
+        if self.signal:
+            return 128 + self.signal
+        message("no more eligible tickets for this run")
+        return int(self.failed)
+
+
+def stop_workers(jobs):
+    processes = [job.process for job in jobs if job.process is not None]
+    for process in processes:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+    deadline = time.monotonic() + 2
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agenticket swarm", description=__doc__)
+    parser.add_argument("count", type=int, help="maximum number of concurrent workers")
+    parser.add_argument("--worker", type=worker_spec, action="append", metavar="HARNESS[:MODEL]",
+                        help="codex (default), omp, pi, claude or a launcher path; repeat to rotate")
+    parser.add_argument("--shuffle", action="store_true", help="shuffle each cycle of worker choices")
+    parser.add_argument("--note", help="additional instruction for each ticket worker")
+    parser.add_argument("--watch", action="store_true", help="keep waiting for newly available tickets")
+    parser.add_argument("--dir", help="path to the shared Git checkout's .tickets store")
+    args = parser.parse_args()
+    if args.count < 1:
+        parser.error("count must be a positive integer")
+    if not args.worker:
+        try:
+            args.worker = [worker_spec("codex")]
+        except argparse.ArgumentTypeError as error:
+            parser.error(str(error))
+    try:
+        return Swarm(args).run()
+    except (Failure, OSError, ValueError) as error:
+        message(str(error))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,16 +13,18 @@ agenticket: agenticket.c
 test: agenticket
 	./tests/test_agenticket.sh ./agenticket
 	python3 ./tests/test_handoff.py ./agenticket
+	python3 ./tests/test_swarm.py ./agenticket
 
 test-san: agenticket.c
 	$(CC) -std=c99 -g -O1 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -o agenticket-san $<
 	./tests/test_agenticket.sh ./agenticket-san
 	python3 ./tests/test_handoff.py ./agenticket-san
+	python3 ./tests/test_swarm.py ./agenticket-san
 	rm -f agenticket-san
 
 install: agenticket
 	install -d "$(BINDIR)"
-	install -m 0755 agenticket "$(BINDIR)/agenticket"
+	install -m 0755 agenticket agenticket-swarm "$(BINDIR)/"
 
 install-skills:
 	./install-skills.sh
@@ -30,7 +32,7 @@ install-skills:
 install-all: install install-skills
 
 uninstall:
-	rm -f "$(BINDIR)/agenticket"
+	rm -f "$(BINDIR)/agenticket" "$(BINDIR)/agenticket-swarm"
 
 clean:
 	rm -f agenticket agenticket-san

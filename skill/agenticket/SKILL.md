@@ -7,6 +7,12 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 
 `agenticket` is a local, zero-daemon, git-friendly CLI for managing project tickets stored as one Markdown file per ticket in `.tickets/<id>.md`. It discovers `.tickets/` by walking upward to the nearest Git root without crossing it. The first `add` creates the store at the Git root if needed.
 
+## Running a swarm
+
+When asked to keep N workers processing tickets, run `agenticket swarm N` from the intended Git branch. The CLI starts Codex by default. Repeat `--worker HARNESS[:MODEL]` to select or rotate Codex (`codex`), Oh My Pi (`omp`), Pi (`pi`), Claude Code (`claude`) or a custom launcher path. Use `--shuffle` for random order per cycle, `--note '...'` for a shared implementation hint, and `--watch` when the user wants to keep waiting for future tickets. For example, `agenticket swarm 5 --worker codex --worker omp --shuffle` distributes tickets across both harnesses.
+
+The supervisor handles claims, worktrees, heartbeats, local commits, integration and closing. A worker launched by the supervisor should implement and test the single assigned ticket, then write the completion report specified in its prompt. The supervisor prints a log path and retains interrupted worktrees for handoff.
+
 ## Every open ticket is actionable work
 
 - **`.tickets/` holds concrete work meant to be implemented (`bug`, `improvement`, `task`), not unworkable wishlists.** Rough or unscheduled ideas belong in the project's design document (`DESIGN.md` or roadmap) — do **not** file open `--type idea` tickets that workers are forbidden to claim. Only create a ticket once it is concrete, self-contained work that an implementing agent can pick up and finish.

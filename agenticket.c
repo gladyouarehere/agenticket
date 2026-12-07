@@ -1564,6 +1564,7 @@ static bool refresh_overview(const char *dir) {
     append_overview_section(&out, list, count, ticket_dir, false);
     bool ok = write_overview(path, &out);
     sb_free(&out);
+    for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
     free(list);
     return ok;
 }
@@ -2154,6 +2155,7 @@ static void print_usage(void) {
         "  list       [options]           List tickets (default: open & in_progress)\n"
         "  show       <id> [--json]       Show full ticket details\n"
         "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
+        "  swarm      N [options]         Run up to N ticket workers in parallel\n"
         "  workspace  <id> --token TOKEN  Register the current linked worktree branch\n"
         "  deps       <id> [--json]       List direct prerequisites and their statuses\n"
         "  heartbeat  <id> [options]      Extend lease TTL on a claimed ticket (alias: renew)\n"
@@ -3866,6 +3868,33 @@ static int run_cli(int argc, char **argv) {
     int sub_argc    = argc - i - 1;
     char **sub_argv = argv + i + 1;
 
+    if (strcmp(cmd, "swarm") == 0) {
+        char *helper = NULL;
+        if (strchr(argv[0], '/')) {
+            char *binary = realpath(argv[0], NULL);
+            if (!binary) { perror("agenticket"); return 1; }
+            StrBuf path;
+            sb_init(&path);
+            sb_append(&path, dirname(binary));
+            sb_append(&path, "/agenticket-swarm");
+            free(binary);
+            helper = path.data;
+        }
+        char store[MAX_PATH_BUF];
+        bool exists = false;
+        if (!resolve_tickets_dir(opt_dir, false, store, sizeof(store), &exists) ||
+            setenv("_AGENTICKET_SWARM_CLI", argv[0], 1) ||
+            setenv("AGENTICKET_DIR", store, 1)) {
+            fprintf(stderr, "agenticket swarm: could not select the ticket store\n");
+            free(helper);
+            return 1;
+        }
+        argv[i] = "agenticket-swarm";
+        execvp(helper ? helper : argv[i], argv + i);
+        perror("agenticket: could not start agenticket-swarm (install with make install)");
+        free(helper);
+        return 1;
+    }
     if (strcmp(cmd, "init") == 0)      return cmd_init(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "add") == 0)       return cmd_add(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "list") == 0 || strcmp(cmd, "ls") == 0)

@@ -1,6 +1,6 @@
 # agenticket
 
-Dependency-aware Markdown tickets for parallel coding agents · One C file · No third-party libraries or server
+Dependency-aware Markdown tickets for parallel coding agents · C99 ticket CLI · Optional Python swarm runner · No third-party libraries or server
 
 ```console
 $ codex "Please turn DESIGN.md into tickets."
@@ -33,17 +33,35 @@ Run each agent in its own terminal in the same project. Use another terminal for
 
 Commit `.tickets/` and `TICKETS.md` with your code and push them to GitHub.
 
-## Install
+## Run a swarm
 
-From the repository root, install the CLI and the bundled skill for your detected harnesses (C99 compiler and Bash):
+From a Git checkout with tickets, run `agenticket swarm 5` to keep up to five Codex workers busy until the ready queue drains. You can run the same shell command from any harness. The supervisor starts the installed harness CLIs directly. Select a different harness or mix models by repeating `--worker`:
 
 ```sh
-mkdir -p "$HOME/.local/bin" &&
-  cc -std=c99 -Os -s agenticket.c -o "$HOME/.local/bin/agenticket" &&
-  ./install-skills.sh --copy
+agenticket swarm 5 --worker omp
+agenticket swarm 3 --worker codex --worker omp --worker claude --shuffle
+agenticket swarm 5 --worker "codex:$CODEX_MODEL" --worker "omp:$OMP_MODEL" \
+  --note "Keep the existing command-line flags compatible."
 ```
 
-Keep `~/.local/bin` on your `PATH`. Tested on Linux (**67 KiB** with GCC 16.2 on x86-64); cross-compiled for macOS (Apple Silicon and Intel), not runtime-tested there. Linked worktree discovery uses Git.
+Set the model variables in the third example to model IDs accepted by your local harness. Omitting `:MODEL` uses that harness's configured default. Worker choices cycle in the order given. `--shuffle` randomizes each full cycle. Built-in launchers use `codex exec --sandbox workspace-write`, `omp -p`, `pi -p` and `claude -p`. For another non-interactive harness supply `--worker /path/to/launcher[:MODEL]`. The executable receives optional `--model MODEL` and the ticket prompt as its final argument. Configure authentication and permissions in each harness before starting.
+
+Each slot gets one atomically claimed, dependency-ready ticket and a dedicated linked worktree. The supervisor renews the lease while the worker runs. The worker implements, tests and reports its changed files. The supervisor commits those files using your Git identity, merges concurrent changes in the worker's worktree, fast-forwards the branch you launched from and marks the ticket done. Dependent tickets then start from the integrated code. Commits stay local. Keep the launching checkout on the same branch during the run. The ordinary Git checkout's shared `.tickets/` store and an existing commit are required.
+
+The terminal prints assignments, completions and the run directory next to the launching checkout. That directory holds one log per ticket. On a worker error, missing completion report or merge conflict, the supervisor releases its claim and preserves the worktree and branch for inspection. It continues independent work and exits nonzero if any assignment failed or required handoff. Use `git worktree list` to locate interrupted work for the recovery workflow below. Completed workers' worktrees are removed after integration.
+
+Add `--watch` to keep listening when all slots are idle, including when another agent holds a prerequisite or when you plan to add tickets later. Ctrl-C stops the workers, releases their claims and preserves unfinished work.
+
+## Install
+
+From the repository root, install the CLI, swarm runner and bundled skill for your detected harnesses. Building requires Make and a C99 compiler. The skill installer uses Bash. Running a swarm also requires Python 3.7+, Git and the selected harness executables.
+
+```sh
+make install
+./install-skills.sh --copy
+```
+
+Keep `~/.local/bin` on your `PATH`. The ticket CLI is tested on Linux and cross-compiled for macOS (Apple Silicon and Intel). Linked worktree discovery uses Git.
 
 Supported harnesses: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory.
 
@@ -58,7 +76,7 @@ Run `agenticket init` to build or refresh the overview in an existing project, i
 
 ### Commands
 
-Commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every command takes `--json`, and `add --json` also reads a ticket object from stdin.
+Ticket commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every ticket command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
 Types are free-form (`bug`, `improvement`, `idea`, `task`). Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
 
