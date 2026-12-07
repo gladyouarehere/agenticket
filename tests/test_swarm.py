@@ -301,7 +301,7 @@ def test_live_dashboard(base):
     resize(20, 100)
     env = dict(os.environ, TERM="xterm-256color")
     env.pop("TMUX_PANE", None)
-    p = subprocess.Popen([BIN, "swarm", "2", "--supervise", "tmux", "--claude", "haiku"],
+    p = subprocess.Popen([BIN, "swarm", "2", "--supervise", "tmux", "--claude", "claude-haiku-5-5"],
                          cwd=repo, env=env, stdin=subprocess.DEVNULL, stderr=slave)
     def frame(*markers):
         data = b""
@@ -316,17 +316,21 @@ def test_live_dashboard(base):
                         return view
         raise AssertionError(data[-2000:])
     try:
-        view = frame("Running (2)", "external-worker", "claude:haiku", "Blocked")
-        assert local in view and queued in view and "0 free" in view
+        view = frame("Running  2/2", "external-worker", "Haiku 5.5", "Blocked")
+        rows = view.split("could not open log window")[0]
+        assert local not in rows and queued not in rows and "0 failed" not in view
+        assert re.search(r"hang dashboard +\d+s +Haiku 5\.5", view), view
+        assert "/tmp/" not in view and "assigned to" not in view
         resize(9, 32)
-        view = frame("Running (2)", "Blocked", "Ctrl-C")
+        view = frame("Running  2/2", "Blocked", "Ctrl-C")
         assert local not in view and queued not in view
-        assert re.search(r"[1-9]\d*s +hang dashboard", view), view
+        assert re.search(r"hang dashboard +[1-9]\d*s", view), view
         for line in view.splitlines():
             assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
         resize(20, 100)
         gate.touch()
-        frame("2 done", "Running (1)", "Queue (0)")
+        view = frame("2 done", "Running  1/2")
+        assert "Queue  " not in view
         assert show(repo, queued)["status"] == "done"
     finally:
         gate.touch()

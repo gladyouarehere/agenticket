@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -4023,7 +4024,7 @@ static char *sw_output(const char *cwd, const char *const *args) {
 #define SW_GIT(cwd, ...) sw_output(cwd, SW_ARGS("git", __VA_ARGS__))
 
 typedef struct {
-    const char *name, *binary, *model, *level, *label;
+    const char *name, *binary, *model, *level, *label, *display;
 } SwWorker;
 
 typedef struct SwJob {
@@ -4037,7 +4038,7 @@ typedef struct {
     int limit, busy, active;
     bool once, failed, dashboard;
     size_t completed, failures;
-    char last_event[MAX_PATH_BUF + MAX_FIELD_LEN];
+    char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
     const char *waiting;
     char run_dir[MAX_PATH_BUF];
@@ -4088,8 +4089,34 @@ static bool sw_worker(Swarm *s, const char *name, const char *selection, bool le
         fprintf(stderr, "swarm: missing worker executable: %s\n", name);
         return false;
     }
-    s->workers[s->nworkers++] =
-        (SwWorker){name, binary, model, level, *selection ? sw_fmt("%s:%s", name, selection) : name};
+    const char *label = *selection ? sw_fmt("%s:%s", name, selection) : name;
+    const char *display = *selection ? label : sw_basename(name);
+    if (!strcmp(name, "claude")) {
+        display = !strncmp(model, "claude-", 7) ? model + 7 : model;
+        if (!*display) display = "Claude";
+        const char *families[] = {"Haiku", "Sonnet", "Opus"};
+        for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+            size_t len = strlen(families[i]);
+            if (strncasecmp(display, families[i], len)) continue;
+            const char *version = display + len;
+            if (!*version) display = families[i];
+            else if (*version == '-') {
+                const char *major = version + 1;
+                size_t n = strspn(major, "0123456789");
+                if (!n || n > 2) break;
+                if (!major[n]) display = sw_fmt("%s %s", families[i], major);
+                else if (major[n] == '-') {
+                    const char *minor = major + n + 1;
+                    size_t m = strspn(minor, "0123456789");
+                    if (m && m <= 2 && !minor[m])
+                        display = sw_fmt("%s %.*s.%s", families[i], (int)n, major, minor);
+                }
+            }
+            break;
+        }
+        if (*level) display = sw_fmt("%s / %s", display, level);
+    }
+    s->workers[s->nworkers++] = (SwWorker){name, binary, model, level, label, display};
     return true;
 }
 
@@ -4515,8 +4542,12 @@ static const char *sw_herdr(const char *session, const char *const *params) {
     return *params ? NULL : sw_output(NULL, args);
 }
 
-static bool sw_view(Swarm *s, const SwAssignment *j, const SwWorker *w, pid_t pid) {
-    char *title = sw_fmt("%s %s", j->ticket->id, w->label);
+static int sw_clip(StrBuf *out, const char *text, int width);
+
+static bool sw_view(Swarm *s, const SwAssignment *j, pid_t pid) {
+    StrBuf caption = {0};
+    sw_clip(&caption, j->ticket->title, 26);
+    const char *title = caption.data ? sw_keep(caption.data) : j->ticket->id;
     char *number = sw_fmt("%ld", (long)pid);
     if (!strcmp(s->supervise, "tmux")) {
         const char *pane = getenv("TMUX_PANE");
@@ -4689,7 +4720,7 @@ static void sw_interrupt(int sig) { sw_stop = sig; }
 static void sw_event(Swarm *s, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    if (s->dashboard) vsnprintf(s->last_event, sizeof(s->last_event), fmt, ap);
+    if (s->dashboard) vsnprintf(s->notice, sizeof(s->notice), fmt, ap);
     else {
         fputs("swarm: ", stderr);
         vfprintf(stderr, fmt, ap);
@@ -4707,7 +4738,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
             perror("swarm work directory");
             return false;
         }
-        sw_event(s, "worker logs and worktrees in %s", s->run_dir);
+        if (!s->dashboard) sw_event(s, "worker logs and worktrees in %s", s->run_dir);
     }
     char nonce[17];
     random_hex(nonce, 16);
@@ -4757,9 +4788,9 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         return false;
     }
     job->pid = pid;
-    job->label = w->label;
-    sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
-    if (s->supervise && !sw_view(s, &j, w, pid))
+    job->label = w->display;
+    if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
+    if (s->supervise && !sw_view(s, &j, pid))
         sw_event(s, "could not open log window; %s continues", t->id);
     return true;
 }
@@ -4786,7 +4817,8 @@ static bool sw_reap(Swarm *s) {
         *link = job->next;
         if (pid < 0 || status) {
             s->failures++;
-            sw_event(s, "%s failed; see %s/%s.log", job->id, s->run_dir, job->id);
+            if (s->dashboard) sw_event(s, "Failed: %s", job->id);
+            else sw_event(s, "%s failed; see %s/%s.log", job->id, s->run_dir, job->id);
             /* A killed lease keeper cannot run its normal release path. */
             Ticket current;
             if (load_ticket_file(s->store, job->id, false, &current) &&
@@ -4798,7 +4830,7 @@ static bool sw_reap(Swarm *s) {
             s->failed = true;
         } else {
             s->completed++;
-            sw_event(s, "%s completed | checking for the next eligible ticket", job->id);
+            if (!s->dashboard) sw_event(s, "%s completed | checking for the next eligible ticket", job->id);
             free(job);
         }
     }
@@ -4852,62 +4884,76 @@ static int sw_clip(StrBuf *out, const char *text, int width) {
 typedef struct {
     StrBuf output;
     int width, height, rows;
+    bool color;
 } SwScreen;
 
-static void sw_line(SwScreen *screen, const char *text, bool heading) {
+static void sw_line(SwScreen *screen, const char *text, const char *style) {
     if (screen->rows >= screen->height) return;
     if (screen->rows++) sb_append(&screen->output, "\r\n");
-    if (heading) sb_append(&screen->output, "\033[1m");
+    if (style) sb_append(&screen->output, style);
     sw_clip(&screen->output, text, screen->width);
-    if (heading) sb_append(&screen->output, "\033[0m");
+    if (style) sb_append(&screen->output, "\033[0m");
     sb_append(&screen->output, "\033[K");
 }
 
-static void sw_running_row(SwScreen *screen, const char *elapsed, const char *id,
-                           const char *worker, const char *title) {
-    StrBuf row = {0};
-    sb_append(&row, sw_fmt("%-7s ", elapsed));
-    if (screen->width >= 76) sb_append(&row, sw_fmt("%-10s ", id));
-    if (screen->width >= 38) {
-        int width = screen->width / 3;
-        if (width > 34) width = 34;
-        int used = sw_clip(&row, worker, width);
-        while (used++ <= width) sb_append_char(&row, ' ');
+/* Keep task names aligned between sections and leave the right hand side of a
+ * wide terminal empty instead of stretching two short labels across it. */
+static void sw_task_row(SwScreen *screen, int title_width, const char *title,
+                        const char *detail, const char *style) {
+    if (screen->rows >= screen->height) return;
+    if (screen->rows++) sb_append(&screen->output, "\r\n");
+    int indent = screen->width >= 42 ? 2 : 0;
+    if (indent) sb_append(&screen->output, "  ");
+    int used = sw_clip(&screen->output, title, title_width);
+    int detail_width = screen->width - indent - title_width - 2;
+    if (detail_width > 0) {
+        while (used++ < title_width + 2) sb_append_char(&screen->output, ' ');
+        if (style) sb_append(&screen->output, style);
+        sw_clip(&screen->output, detail, detail_width);
+        if (style) sb_append(&screen->output, "\033[0m");
     }
-    sb_append(&row, title);
-    sw_line(screen, row.data, false);
-    sb_free(&row);
+    sb_append(&screen->output, "\033[K");
 }
 
 static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     struct winsize size = {0};
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
-    SwScreen screen = {.width = size.ws_col ? size.ws_col : 80, .height = size.ws_row ? size.ws_row : 24};
-    /* Leave the last column unused to avoid a terminal's automatic wrap. */
-    if (screen.width > 1) screen.width--;
-    int running = 0, queued = 0;
+    SwScreen screen = {.width = size.ws_col ? size.ws_col : 80, .height = size.ws_row ? size.ws_row : 24,
+                       .color = !getenv("NO_COLOR")};
+    if (screen.width > 1) screen.width--; /* Avoid terminal autowrap at the last column. */
+    int running = 0, queued = 0, title_width = 0;
+    int max_title = screen.width >= 42 ? screen.width - 24 : screen.width * 2 / 3;
+    if (max_title > 56) max_title = 56;
+    StrBuf measure = {0};
     for (size_t i = 0; i < count; i++) {
         TicketStatus status = ticket_effective_status(&list[i]);
         if (status == STATUS_IN_PROGRESS) running++;
-        if (status == STATUS_OPEN) queued++;
+        else if (status == STATUS_OPEN) queued++;
+        else continue;
+        measure.len = 0;
+        int n = sw_clip(&measure, list[i].title, max_title);
+        if (n > title_width) title_width = n;
     }
+    sb_free(&measure);
     sb_append(&screen.output, "\033[H");
-    sw_line(&screen, sw_fmt("agenticket swarm   %s", s->branch), true);
-    sw_line(&screen, sw_fmt("%d/%d in progress   %d free   %zu done   %zu failed",
-                            running, s->limit, s->limit > running ? s->limit - running : 0,
-                            s->completed, s->failures), false);
+    sw_line(&screen, sw_fmt("Swarm  /  %s%s%s", s->branch,
+            s->completed ? sw_fmt("    %zu done", s->completed) : "",
+            s->failures ? sw_fmt("    %zu failed", s->failures) : ""), "\033[1m");
 
-    /* Keep room for both section headings, the last event and the stop hint. */
-    bool roomy = screen.height >= 15;
-    int fixed = roomy ? 10 : 6;
+    bool roomy = screen.height >= 14;
+    const char *heading = screen.color ? "\033[1;36m" : "\033[1m";
+    int fixed = 2 + !!s->notice[0] + (roomy ? 2 : 0);
+    if (running) fixed++;
+    if (queued) fixed++;
+    if (roomy && running && queued) fixed++;
     int space = screen.height > fixed ? screen.height - fixed : 0;
     int active_rows = running < space ? running : space;
     if (queued && space > 1 && active_rows == space) active_rows--;
     int queue_rows = space - active_rows;
-    if (roomy) sw_line(&screen, "", false);
-    sw_line(&screen, sw_fmt("Running (%d)%s", running, running > active_rows ?
-                            sw_fmt("   +%d more", running - active_rows) : ""), true);
-    if (roomy) sw_running_row(&screen, "Elapsed", "ID", "Harness / model", "Title");
+
+    if (roomy) sw_line(&screen, "", NULL);
+    if (running) sw_line(&screen, sw_fmt("Running  %d/%d%s", running, s->limit, running > active_rows ?
+                        sw_fmt("   +%d more", running - active_rows) : ""), heading);
     for (size_t i = 0; i < count && active_rows; i++) {
         const Ticket *t = &list[i];
         if (ticket_effective_status(t) != STATUS_IN_PROGRESS) continue;
@@ -4920,12 +4966,12 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
                 label = job->label;
                 break;
             }
-        sw_running_row(&screen, elapsed, t->id, label, t->title);
+        sw_task_row(&screen, title_width, t->title, sw_fmt("%s   %s", elapsed, label), NULL);
     }
 
-    if (roomy) sw_line(&screen, "", false);
-    sw_line(&screen, sw_fmt("Queue (%d)%s", queued, queued > queue_rows ?
-                            sw_fmt("   +%d more", queued - queue_rows) : ""), true);
+    if (roomy && running && queued) sw_line(&screen, "", NULL);
+    if (queued) sw_line(&screen, sw_fmt("Queue  %d%s", queued, queued > queue_rows ?
+                       sw_fmt("   +%d more", queued - queue_rows) : ""), heading);
     for (size_t i = 0; i < count && queue_rows; i++) {
         Ticket *t = &list[i];
         if (ticket_effective_status(t) != STATUS_OPEN) continue;
@@ -4933,14 +4979,13 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
         resolve_dependencies(s->store, t, now, list, count);
         const char *state = t->workspace_branch[0] || t->lease_expired || sw_seen(s->skipped, t->id)
                           ? "Review" : dependencies_done(t) ? "Ready" : "Blocked";
-        sw_line(&screen, sw_fmt("%-7s %s%s%s", state, screen.width >= 76 ? t->id : "",
-                                screen.width >= 76 ? "  " : "", t->title), false);
+        const char *color = !strcmp(state, "Ready") ? "\033[32m" : "\033[33m";
+        sw_task_row(&screen, title_width, t->title, state, screen.color ? color : NULL);
     }
-    if (roomy) sw_line(&screen, "", false);
-    sw_line(&screen, s->last_event[0] ? s->last_event : !queued && !running ?
-            "No open tickets. Waiting..." : "Waiting for the next assignment.", false);
-    sw_line(&screen, !running && !queued ? "Waiting for tickets   |   Ctrl-C stops dispatch" :
-            "Ctrl-C stops dispatch", false);
+    if (!queued && !running) sw_line(&screen, "Waiting for tickets", NULL);
+    if (roomy) sw_line(&screen, "", NULL);
+    if (s->notice[0]) sw_line(&screen, s->notice, screen.color ? "\033[33m" : NULL);
+    sw_line(&screen, "Ctrl-C stops dispatch", NULL);
     sb_append(&screen.output, "\033[J");
     fwrite(screen.output.data, 1, screen.output.len, stderr);
     sb_free(&screen.output);
