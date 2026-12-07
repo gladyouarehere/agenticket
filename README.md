@@ -29,7 +29,7 @@ tk-f78ab9  open        low      task        Add a dark theme
 3 tickets
 ```
 
-Run each agent in its own terminal with its own linked worktree for implementation. Use another terminal for `agenticket list` while they work. See the [Claude Code worktree setup](#claude-code-ticket-worktrees) for ordinary ticket prompts and delegation.
+Run each agent in its own terminal with its own linked worktree for implementation. Use another terminal for `agenticket list` while they work.
 
 Commit `.tickets/` and `TICKETS.md` with your code and push them to GitHub.
 
@@ -82,31 +82,7 @@ Keep `~/.local/bin` on your `PATH`. The ticket CLI is tested on Linux and cross-
 
 Supported harnesses: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory.
 
-### Claude Code ticket worktrees
-
-The installer puts the skill in `$CLAUDE_CONFIG_DIR/skills/agenticket` when that variable is set, and in `~/.claude/skills/agenticket` otherwise. If `claude` is the Omarchy account launcher, the installer asks Omarchy for the active account's directory. Run the installer with the same profile that runs Claude Code: Claude Code does not load skills from another profile's directory. In a new session, `/skills` lists `agenticket` and `/agenticket` invokes it. Without the slash command, Claude loads the skill when it judges a request relevant from the skill's description. See [Claude Code skills](https://code.claude.com/docs/en/skills).
-
-To apply the worktree workflow to every ticket prompt, add it to the `CLAUDE.md` at your project root. Claude Code loads that file at the start of every session. For example:
-
-```markdown
-## Tickets
-
-For any request to take, implement or delegate tickets, invoke the `agenticket` skill before building, testing, editing or delegating.
-
-Claim first. Then, before any build, test or edit, including baseline checks, move into a dedicated linked worktree: use `EnterWorktree`, or reuse a worktree already assigned to you. Verify it with `git rev-parse --absolute-git-dir` and `git rev-parse --path-format=absolute --git-common-dir` (the paths must differ) and register it for each ticket with `agenticket workspace <id> --token <token>`. Never build, test or edit in the main checkout.
-
-When delegating with the Agent tool, set `isolation: "worktree"` on every worker. Give each worker its ticket ID and claim token, and have it verify and register its own worktree before any build, test or edit. If isolation is unavailable, implement in your own verified worktree instead.
-```
-
-This repository's [`CLAUDE.md`](CLAUDE.md) holds the same rules. Claude Code creates its worktrees under `.claude/worktrees/`, so add `/.claude/worktrees/` to `.gitignore`. New worktrees branch from the remote's default branch, or from the current commit if there is no remote. To branch from the current commit when you integrate on another branch, set `"worktree": {"baseRef": "head"}` in your Claude Code settings. A [custom subagent](https://code.claude.com/docs/en/sub-agents) with `isolation: worktree` in its frontmatter always runs in a worktree of its own.
-
-To start the coordinator in a worktree before it reads the prompt, use `--worktree` with a name. A name that already exists reopens that worktree.
-
-```sh
-claude --worktree tickets --settings '{"worktree":{"baseRef":"head"}}' "Please work on the open tickets."
-```
-
-While a session runs in such a worktree, Claude Code refuses its file edits in the main checkout, its commands that run there and its git commands aimed at it. The same checks apply to its subagents. They do not cover files that other shell commands write, such as `cp` into the main checkout; that needs Claude Code's sandbox. See [how Claude Code enforces isolation](https://code.claude.com/docs/en/worktrees#how-claude-code-enforces-isolation). Such a session can claim and close tickets, and it can publish their records with `agenticket publish`, which commits onto the fetched upstream without the main checkout's index or files. It cannot merge into the main checkout; do that from the main checkout afterwards. For workers that Agenticket starts in worktrees it prepares, run `agenticket swarm 2 --claude` from the intended integration branch.
+Claude Code loads a skill only when it judges a request relevant to it. To apply the ticket workflow to every ticket prompt, add a `## Tickets` section like the one in this repository's [`CLAUDE.md`](CLAUDE.md) to your project's `CLAUDE.md`. Claude Code creates its worktrees under `.claude/worktrees/`; add that directory to `.gitignore`.
 
 <details>
 <summary>Ticket storage, commands and concurrency details</summary>
