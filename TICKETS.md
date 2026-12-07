@@ -18,3 +18,4 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
 | [tk-af3053](.tickets/tk-af3053.md) | done | medium | improvement | Hand off interrupted claims with progress and a recoverable worktree |  |
+| [tk-4e85d8](.tickets/tk-4e85d8.md) | done | medium | improvement | Run a bounded swarm of ticket workers from the CLI |  |
