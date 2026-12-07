@@ -4050,7 +4050,7 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed, dashboard, full_access;
+    bool once, failed, dashboard, restricted;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *backend, *supervise;
@@ -4148,7 +4148,7 @@ static bool sw_number(const char *arg, int *out) {
 
 static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
     s->workers = sw_keep(calloc((size_t)argc + 1, sizeof(*s->workers)));
-    bool mode = false;
+    bool mode = false, access = false;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
         const char *value = !strncmp(arg, "--", 2) ? strchr(arg, '=') : NULL;
@@ -4158,9 +4158,11 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
         }
         if (!strcmp(arg, "--shuffle")) {
             if (value) return false;
-        } else if (!strcmp(arg, "--full-access")) {
-            if (value) return false;
-            s->full_access = true;
+        } else if (!strcmp(arg, "--full-access") || !strcmp(arg, "--no-full-access")) {
+            bool restricted = !strcmp(arg, "--no-full-access");
+            if (value || (access && restricted != s->restricted)) return false;
+            s->restricted = restricted;
+            access = true;
         } else if (!strcmp(arg, "--once") || !strcmp(arg, "--watch")) {
             bool once = !strcmp(arg, "--once");
             if (value || (mode && once != s->once)) return false;
@@ -4664,9 +4666,10 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
         args[n++] = codex ? "-c" : (claude || agy) ? "--effort" : "--thinking";
         args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
     }
-    /* --full-access lifts the harness's approval prompts for this worker
-     * process only; the user's normal sessions keep their own settings. */
-    if (s->full_access) {
+    /* Swarm workers run without approval prompts unless --no-full-access is
+     * given. The bypass is passed to this worker process only; the user's
+     * normal sessions keep their own settings. */
+    if (!s->restricted) {
         const char *bypass = codex           ? "--dangerously-bypass-approvals-and-sandbox"
                              : claude || agy ? "--dangerously-skip-permissions"
                              : !strcmp(w->name, "omp") ? "--auto-approve"
@@ -5614,13 +5617,14 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
-                 "                         [--full-access]\n\n"
+                 "                         [--no-full-access]\n\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
-                 "--full-access starts only these workers without approval prompts or sandbox\n"
-                 "(Codex, Claude, Antigravity, OMP), so they can test, commit and push on their own.");
+                 "Workers start without approval prompts or sandbox (Codex, Claude, Antigravity,\n"
+                 "OMP), so they can test, commit and push on their own. --no-full-access keeps\n"
+                 "each harness's configured approval policy instead.");
             return 0;
         }
     Swarm s = {0};

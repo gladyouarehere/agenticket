@@ -145,7 +145,7 @@ def test_rotation(base):
     first = ticket(repo, "first")
     ids = {first, ticket(repo, "another"), ticket(repo, "third"),
            ticket(repo, "needs predecessor", first)}
-    run(repo, BIN, "swarm", "2", "--once", "--codex", "gpt-6.2-sol:high", "--omp", "provider/m2:max")
+    run(repo, BIN, "swarm", "2", "--once", "--no-full-access", "--codex", "gpt-6.2-sol:high", "--omp", "provider/m2:max")
     active = set()
     peak = 0
     starts = []
@@ -166,7 +166,7 @@ def test_rotation(base):
     assert (repo / "first").is_file()
     assert (repo / "needs predecessor").exists()
     assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
-    run(repo, BIN, "swarm", "1", "--once")
+    run(repo, BIN, "swarm", "1", "--once", "--no-full-access")
     assert len(events()) == 8
 
 
@@ -179,7 +179,7 @@ def test_model_selection(base):
                     ["--unknown"], ["--note", "extra text"], ["--worker", "./missing"]):
         run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
     assert not events()
-    run(repo, BIN, "swarm", "1", "--once", "--codex", "--omp", "provider/model:free",
+    run(repo, BIN, "swarm", "1", "--once", "--no-full-access", "--codex", "--omp", "provider/model:free",
         "--pi=provider/model:8b:high", "--claude", "sonnet:medium", "--claude", "opus",
         "--agy", "gemini:medium", "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
@@ -200,9 +200,11 @@ def test_full_access(base):
     custom = str(base / "launcher")
     for n in range(6):
         ticket(repo, f"full access {n}")
-    run(repo, BIN, "swarm", "1", "--once", "--full-access=yes", status=2)
+    for invalid in (["--full-access=yes"], ["--no-full-access=yes"],
+                    ["--full-access", "--no-full-access"], ["--no-full-access", "--full-access"]):
+        run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
     assert not events()
-    run(repo, BIN, "swarm", "1", "--once", "--full-access", "--codex", "--claude", "sonnet:high",
+    run(repo, BIN, "swarm", "1", "--once", "--codex", "--claude", "sonnet:high",
         "--agy", "gemini", "--omp", "provider/m2", "--pi", "--worker", custom)
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
@@ -213,6 +215,10 @@ def test_full_access(base):
         ("pi", ["-p"]),
         ("launcher", []),
     ])
+    ticket(repo, "explicit full access")
+    run(repo, BIN, "swarm", "1", "--once", "--full-access", "--no-full-access=", status=2)
+    run(repo, BIN, "swarm", "1", "--once", "--full-access", "--full-access", "--codex")
+    assert [e[3] for e in events() if e[0] == "start"][-1] == ["exec", "--dangerously-bypass-approvals-and-sandbox"]
 
 
 def test_model_preflight(base):
@@ -419,7 +425,7 @@ def test_native_sessions(base):
     repo = repo_at(base, 'interactive "sessions".v2')
     ids = [ticket(repo, f"interactive {i}") for i in range(5)]
     env = dict(os.environ, TMUX_PANE="%1")
-    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--codex", "local:high",
+    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--no-full-access", "--codex", "local:high",
             "--omp", "provider/m4", "--claude", "haiku", "--pi", "--antigravity", "gemini:high"]
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 0, p.stderr
@@ -453,8 +459,7 @@ def test_native_full_access(base):
     for i in range(2):
         ticket(repo, f"native full {i}")
     env = dict(os.environ, TMUX_PANE="%1")
-    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--full-access",
-            "--codex", "local", "--claude", "haiku"]
+    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--codex", "local", "--claude", "haiku"]
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 0, p.stderr
     starts = {name: args for kind, _, name, args, _, _ in events() if kind == "start"}
