@@ -245,7 +245,7 @@ def test_store_and_wait_states(base):
         _, err = p.communicate(timeout=10)
         assert p.returncode == 128 + sig, err
         return err
-    assert "All slots are in use. Waiting..." in watch("1", signal.SIGHUP)
+    assert "0 in progress | 1 of 1 slots free" in watch("1", signal.SIGHUP)
     assert "waiting for prerequisites" in watch("2", signal.SIGTERM)
     assert show(repo, dependent)["status"] == "open"
     run(repo, BIN, "done", held, "--token", token)
@@ -495,20 +495,21 @@ def test_live_dashboard(base):
                         return view
         raise AssertionError(data[-2000:])
     try:
-        view = frame("Running  2/2", "external-worker", "Haiku 5.5", "Blocked")
+        view = frame("Running  1/2", "Haiku 5.5", "Blocked")
+        assert "external-worker" not in view and "External assignment" not in view
         rows = view.split("could not open log window")[0]
         assert local not in rows and queued not in rows and "0 failed" not in view
         assert re.search(r"hang dashboard +\d+s +Haiku 5\.5", view), view
         assert "/tmp/" not in view and "assigned to" not in view
         resize(9, 32)
-        view = frame("Running  2/2", "Blocked", "Ctrl-C")
+        view = frame("Running  1/2", "Blocked", "Ctrl-C")
         assert local not in view and queued not in view
         assert re.search(r"hang dashboard +[1-9]\d*s", view), view
         for line in view.splitlines():
             assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
         resize(20, 100)
         gate.touch()
-        view = frame("2 done", "Running  1/2")
+        view = frame("2 done", "Waiting for tickets")
         assert "Queue  " not in view
         assert show(repo, queued)["status"] == "done"
     finally:
@@ -533,32 +534,40 @@ def test_shared_capacity(base):
 
 def test_competing_supervisors(base):
     repo = repo_at(base, "two supervisors")
-    ids = [ticket(repo, "hang " + str(i)) for i in range(3)]
+    ids = [ticket(repo, f"hang {i}") for i in range(9)]
     gate = base / "finish-worker"
-    workers = [subprocess.Popen([BIN, "swarm", "2", "--plain"], cwd=repo,
-                                stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    supervisors = []
     try:
-        until = time.monotonic() + 10
-        while len(events()) < 2 and time.monotonic() < until:
-            time.sleep(.1)
-        assert len(events()) == 2 and len({e[1] for e in events()}) == 2
-        for p in workers:
-            p.send_signal(signal.SIGINT)
-        for p in workers:
-            _, err = p.communicate(timeout=10)
-            assert p.returncode == 130, err
+        # Start the second swarm after the first has claimed all four of its slots.
+        for count in (4, 8):
+            supervisors.append(subprocess.Popen([BIN, "swarm", "4", "--plain"], cwd=repo,
+                                                stderr=subprocess.PIPE, text=True))
+            until = time.monotonic() + 10
+            while len(events()) < count and time.monotonic() < until:
+                time.sleep(.05)
+            assert len(events()) == count, events()
+        starts = events()
+        assert len({e[1] for e in starts}) == 8
+        runs = [Path(e[4]).parent for e in starts]
+        assert sorted(runs.count(run_dir) for run_dir in set(runs)) == [4, 4]
+        assert json.loads(run(repo, BIN, "stats", "--json"))["in_progress"] == 8
+        # The remaining supervisor can refill its own slots as workers finish.
+        supervisors[0].send_signal(signal.SIGINT)
+        _, err = supervisors[0].communicate(timeout=10)
+        assert supervisors[0].returncode == 130 and "4 assigned ticket(s)" in err, err
         gate.touch()
-        until = time.monotonic() + 10
-        while sum(show(repo, tid)["status"] == "done" for tid in ids) < 2 and time.monotonic() < until:
+        until = time.monotonic() + 20
+        while sum(show(repo, tid)["status"] == "done" for tid in ids) < 9 and time.monotonic() < until:
             time.sleep(.1)
-        assert sorted(show(repo, tid)["status"] for tid in ids) == ["done", "done", "open"]
+        assert all(show(repo, tid)["status"] == "done" for tid in ids)
+        assert sorted(e[1] for e in events() if e[0] == "start") == sorted(ids)
     finally:
-        for p in workers:
+        gate.touch()
+        for p in supervisors:
             if p.poll() is None:
-                p.kill()
-                p.wait()
-        if gate.exists():
-            gate.unlink()
+                p.send_signal(signal.SIGINT)
+                p.communicate(timeout=10)
+        gate.unlink()
 
 
 def test_watch_interrupt(base):
@@ -579,15 +588,16 @@ def test_watch_interrupt(base):
         assert err.count("No open tickets. Waiting...") == 1, err
         assert show(repo, tid)["status"] == "in_progress"
         os.kill(pid, 0)
-        # Restarting dispatch respects the previous supervisor's live lease.
+        # The new supervisor gets its own slot while the detached worker keeps its lease.
         run(repo, BIN, "swarm", "1", "--once")
-        assert show(repo, queued)["status"] == "open"
+        assert show(repo, queued)["status"] == "done"
+        assert show(repo, tid)["status"] == "in_progress"
         (base / "finish-worker").touch()
         deadline = time.monotonic() + 10
         while show(repo, tid)["status"] != "done" and time.monotonic() < deadline:
             time.sleep(0.1)
         assert show(repo, tid)["status"] == "done" and (repo / "hang").is_file()
-        assert show(repo, queued)["status"] == "open"
+        assert show(repo, queued)["status"] == "done"
     finally:
         if p.poll() is None:
             p.kill()

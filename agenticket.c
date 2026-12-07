@@ -4042,6 +4042,8 @@ typedef struct {
 typedef struct SwJob {
     const char *label;
     char id[MAX_SMALL_LEN], token[MAX_SMALL_LEN];
+    char title[MAX_FIELD_LEN];
+    time_t claimed_at;
     pid_t pid;
     struct SwJob *next;
 } SwJob;
@@ -5160,6 +5162,8 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     }
     job->pid = pid;
     job->label = w->display;
+    copy_str(job->title, sizeof(job->title), t->title);
+    job->claimed_at = t->claimed_at;
     if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
     return true;
 }
@@ -5206,7 +5210,8 @@ static bool sw_reap(Swarm *s) {
     return ended;
 }
 
-static void sw_capacity(Swarm *s, int busy) {
+static void sw_capacity(Swarm *s) {
+    int busy = s->active;
     if (s->busy == busy) return;
     s->busy = busy;
     if (s->dashboard) return;
@@ -5290,17 +5295,20 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     SwScreen screen = {.width = size.ws_col ? size.ws_col : 80, .height = size.ws_row ? size.ws_row : 24,
                        .color = !getenv("NO_COLOR")};
     if (screen.width > 1) screen.width--; /* Avoid terminal autowrap at the last column. */
-    int running = 0, queued = 0, title_width = 0;
+    int running = s->active, queued = 0, title_width = 0;
     int max_title = screen.width >= 42 ? screen.width - 24 : screen.width * 2 / 3;
     if (max_title > 56) max_title = 56;
     StrBuf measure = {0};
     for (size_t i = 0; i < count; i++) {
-        TicketStatus status = ticket_effective_status(&list[i]);
-        if (status == STATUS_IN_PROGRESS) running++;
-        else if (status == STATUS_OPEN) queued++;
-        else continue;
+        if (ticket_effective_status(&list[i]) != STATUS_OPEN) continue;
+        queued++;
         measure.len = 0;
         int n = sw_clip(&measure, list[i].title, max_title);
+        if (n > title_width) title_width = n;
+    }
+    for (SwJob *job = s->jobs; job; job = job->next) {
+        measure.len = 0;
+        int n = sw_clip(&measure, job->title, max_title);
         if (n > title_width) title_width = n;
     }
     sb_free(&measure);
@@ -5323,19 +5331,10 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     if (roomy) sw_line(&screen, "", NULL);
     if (running) sw_line(&screen, sw_fmt("Running  %d/%d%s", running, s->limit, running > active_rows ?
                         sw_fmt("   +%d more", running - active_rows) : ""), heading);
-    for (size_t i = 0; i < count && active_rows; i++) {
-        const Ticket *t = &list[i];
-        if (ticket_effective_status(t) != STATUS_IN_PROGRESS) continue;
-        active_rows--;
-        char elapsed[32] = "?";
-        if (t->claimed_at) format_duration_short((int64_t)difftime(now, t->claimed_at), elapsed, sizeof(elapsed));
-        const char *label = t->claimed_by;
-        for (SwJob *job = s->jobs; job; job = job->next)
-            if (!strcmp(job->id, t->id) && !strcmp(job->token, t->claim_token)) {
-                label = job->label;
-                break;
-            }
-        sw_task_row(&screen, title_width, t->title, sw_fmt("%s   %s", elapsed, label), NULL);
+    for (SwJob *job = s->jobs; job && active_rows; job = job->next, active_rows--) {
+        char elapsed[32];
+        format_duration_short((int64_t)difftime(now, job->claimed_at), elapsed, sizeof(elapsed));
+        sw_task_row(&screen, title_width, job->title, sw_fmt("%s   %s", elapsed, job->label), NULL);
     }
 
     if (roomy && running && queued) sw_line(&screen, "", NULL);
@@ -5374,18 +5373,16 @@ static bool sw_scan(Swarm *s) {
     time_t now = time(NULL);
     char host[MAX_SMALL_LEN];
     get_local_host_id(host, sizeof(host));
-    int busy = 0;
     size_t open = 0;
     bool ok = true;
     for (size_t i = 0; i < count; i++) {
         ticket_eval_lease(&list[i], now, host);
         TicketStatus status = ticket_effective_status(&list[i]);
-        if (status == STATUS_IN_PROGRESS) busy++;
         if (status == STATUS_OPEN) open++;
     }
-    sw_capacity(s, busy);
+    sw_capacity(s);
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
-    for (size_t i = 0; i < count && busy < s->limit && s->active < s->limit && !sw_stop; i++) {
+    for (size_t i = 0; i < count && s->active < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
         resolve_dependencies(s->store, t, now, list, count);
         if (!ticket_is_available(t) || sw_seen(s->jobs, t->id) || sw_seen(s->skipped, t->id)) continue;
@@ -5405,18 +5402,11 @@ static bool sw_scan(Swarm *s) {
                             "--by",
                             sw_fmt("swarm/%s", sw_basename(w->binary)),
                             "--ttl",
-                            "30m",
-                            "--max-in-progress",
-                            sw_fmt("%d", s->limit)};
+                            "30m"};
             Ticket claimed;
-            int rc = cmd_claim(s->store, 7, opts, &claimed);
+            int rc = cmd_claim(s->store, 5, opts, &claimed);
             if (rc) {
                 free(job);
-                if (rc == 2) {
-                    busy = s->limit;
-                    sw_capacity(s, busy);
-                    break;
-                }
                 /* A competing dispatcher may have claimed this ticket. */
                 Ticket current;
                 bool loaded = load_ticket_file(s->store, t->id, false, &current);
@@ -5451,7 +5441,7 @@ static bool sw_scan(Swarm *s) {
                 job->next = s->jobs;
                 s->jobs = job;
                 s->active++;
-                sw_capacity(s, ++busy);
+                sw_capacity(s);
                 open--;
                 continue;
             }
@@ -5460,7 +5450,7 @@ static bool sw_scan(Swarm *s) {
         job->next = s->skipped;
         s->skipped = job;
     }
-    const char *state = busy >= s->limit ? "All slots are in use. Waiting..."
+    const char *state = s->active >= s->limit ? "All slots are in use. Waiting..."
                         : !open          ? "No open tickets. Waiting..."
                                          : "Open tickets are waiting for prerequisites or handoff review.";
     if (!s->dashboard && !s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
@@ -5564,7 +5554,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--note TEXT] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n\n"
-                 "Keep up to N tickets in progress. Repeat harness flags to mix models.\n"
+                 "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.");
