@@ -39,22 +39,29 @@ Run `agenticket swarm 5` from your Git checkout for up to five Codex workers. Se
 
 ```sh
 agenticket swarm 5 --codex --omp --claude
-agenticket swarm 5 --codex gpt-6.2-sol:high --omp openai/gpt-5.2:high --claude sonnet
+agenticket swarm 5 --codex gpt-6.2-sol:high --omp openrouter/minimax/minimax-m4 --claude sonnet
 ```
 
 A bare flag uses that harness's configured model and reasoning level. A model alone, such as `--claude sonnet`, changes only the model. Append `:high` or another level supported by your model to set its reasoning effort. Agenticket translates the level into the native harness option. Model names and aliases come from the harness, including provider-qualified names for Oh My Pi and Pi. Tags such as `:free` and `:8b` stay part of the model name.
 
 The supported flags are `--codex`, `--omp`, `--pi` and `--claude`. Repeat a flag to use several models from the same harness. Each cycle uses every selected entry once in shuffled order. Configure authentication and permissions in each selected harness before starting. For another non-interactive harness, pass `--worker /path/to/launcher[:MODEL]`. The launcher receives optional `--model MODEL` and the ticket prompt as its final argument. Use `--note "Keep existing flags compatible"` to send every worker a shared instruction.
 
-Each slot gets one atomically claimed, dependency-ready ticket and a dedicated linked worktree. The supervisor renews the lease while the worker runs. The worker implements, tests and reports its changed files. The supervisor commits those files using your Git identity, merges concurrent changes in the worker's worktree, fast-forwards the branch you launched from and marks the ticket done. Dependent tickets then start from the integrated code. Commits stay local. Keep the launching checkout on the same branch during the run. The ordinary Git checkout's shared `.tickets/` store and an existing commit are required.
+In an interactive terminal the swarm opens Herdr. The first tab, **Supervisor**, shows the branch, ticket assignments, selected models and free slots. Each active ticket has a separate live log tab. Use `--tmux` for the same layout in tmux, or `--plain` to stay in the current terminal. Non-interactive commands use plain output by default.
 
-The terminal prints assignments, completions and the run directory next to the launching checkout. That directory holds one log per ticket. On a worker error, missing completion report or merge conflict, the supervisor releases its claim and preserves the worktree and branch for inspection. It continues independent work and exits nonzero if any assignment failed or required handoff. Use `git worktree list` to locate interrupted work for the recovery workflow below. Completed workers' worktrees are removed after integration.
+```sh
+agenticket swarm 2 --claude claude-haiku-5-5
+agenticket swarm 2 --tmux --claude claude-haiku-5-5
+```
 
-When all slots are idle, the swarm waits for new or newly unblocked tickets. Ctrl-C stops the workers, releases their claims and preserves unfinished work. For a finite run, add `--once` to exit when the ready queue drains.
+The scheduler counts active ticket leases in the shared store. With a limit of five and four tickets already in progress, it can claim one ready ticket. Each assignment runs in its own linked Git worktree, renews its lease, commits the files reported by the harness using your Git identity and integrates them locally into the starting branch before marking the ticket done. Keep the launching checkout on that branch. Swarms require an existing Git commit and the checkout's shared `.tickets/` store.
+
+**Press Ctrl-C in Supervisor to stop dispatching.** The supervisor exits immediately. Already assigned workers finish their tickets independently, including lease renewal and integration. Detaching from the multiplexer leaves dispatch running. An idle supervisor waits for new work. Use `--once` to drain the ready queue and exit.
+
+The supervisor prints a run directory next to the checkout with a persistent log for each ticket. A worker error, missing completion report or merge conflict releases the claim and preserves the worktree and branch for inspection. Use `git worktree list` to locate interrupted work for the recovery workflow below. Completed workers' worktrees are removed after integration.
 
 ## Install
 
-From the repository root, install the CLI, swarm runner and bundled skill for your detected harnesses. Building requires Make and a C99 compiler. The skill installer uses Bash. Running a swarm also requires Python 3.7+, Git and the selected harness executables.
+From the repository root, install the CLI, swarm runner and bundled skill for your detected harnesses. Building requires Make and a C99 compiler. The skill installer uses Bash. Running a swarm also requires Python 3.7+, Git and the selected harness executables. The interactive views require Herdr or tmux.
 
 ```sh
 make install

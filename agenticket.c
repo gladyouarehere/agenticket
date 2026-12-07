@@ -2699,6 +2699,7 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
     bool has_prio_filter    = false;
     TicketPriority filter_prio = PRIO_MEDIUM;
     long pid_arg            = 0;
+    long capacity = 0;
     bool force              = false;
     bool as_json            = false;
 
@@ -2706,7 +2707,7 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: agenticket claim [<id> | --next] [--by ACTOR] [--ttl 30m] [--pid PID]\n"
                    "                        [--type TYPE] [--priority PRIO] [--tag TAG]\n"
-                   "                        [--force] [--json]\n");
+                   "                        [--max-in-progress N] [--force] [--json]\n");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opt_dir = argv[++i];
@@ -2728,6 +2729,14 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
             has_prio_filter = true;
         } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
             filter_tag = argv[++i];
+        } else if (strcmp(argv[i], "--max-in-progress") == 0 && i + 1 < argc) {
+            char *end;
+            errno = 0;
+            capacity = strtol(argv[++i], &end, 10);
+            if (errno || *end || capacity < 1) {
+                print_error(as_json, "--max-in-progress requires a positive integer");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--force") == 0) {
             force = true;
         } else if (strcmp(argv[i], "--json") == 0) {
@@ -2780,6 +2789,29 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv) {
     }
 
     time_t now = time(NULL);
+    /* Count leases under the same lock that publishes the claim. */
+    if (capacity) {
+        Ticket *list;
+        size_t count;
+        if (!load_all_tickets(dir, false, &list, &count)) {
+            release_lock(lock_fd);
+            print_error(as_json, "failed to read tickets");
+            return 1;
+        }
+        long busy = 0;
+        for (size_t i = 0; i < count; i++) {
+            ticket_eval_lease(&list[i], now, local_host);
+            if (ticket_effective_status(&list[i]) == STATUS_IN_PROGRESS) busy++;
+            ticket_free(&list[i]);
+        }
+        free(list);
+        if (busy >= capacity) {
+            release_lock(lock_fd);
+            print_error(as_json, "in-progress limit reached");
+            return 2;
+        }
+    }
+
     Ticket chosen;
     ticket_init(&chosen);
     bool found = false;

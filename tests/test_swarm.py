@@ -44,7 +44,10 @@ def emit(kind):
 assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
 if title == "hang":
-    time.sleep(120)
+    deadline = time.monotonic() + 15
+    while not (events.parent / "finish-worker").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
 if title == "needs predecessor":
     assert Path("first").read_text() == "first"
 if "expected hint" in os.environ:
@@ -161,6 +164,17 @@ def test_merge_conflict(base):
     assert next(t["workspace_branch"] for t in info if t["status"] == "open")
 
 
+def test_shared_capacity(base):
+    repo = repo_at(base, "shared capacity")
+    ids = [ticket(repo, f"contender {i}") for i in range(8)]
+    claims = [subprocess.Popen([BIN, "claim", tid, "--max-in-progress", "2", "--json"], cwd=repo,
+                               stdout=subprocess.PIPE, text=True) for tid in ids]
+    for claim in claims:
+        claim.communicate(timeout=10)
+    assert sorted(p.returncode for p in claims) == [0, 0, 2, 2, 2, 2, 2, 2]
+    assert json.loads(run(repo, BIN, "stats", "--json"))["in_progress"] == 2
+
+
 def test_watch_interrupt(base):
     repo = repo_at(base, "watch")
     p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stderr=subprocess.PIPE, text=True)
@@ -172,16 +186,21 @@ def test_watch_interrupt(base):
         while not events() and time.monotonic() < deadline:
             time.sleep(0.1)
         pid = events()[0][-1]
-        p.send_signal(signal.SIGTERM)
+        queued = ticket(repo, "leave this queued")
+        p.send_signal(signal.SIGINT)
         _, err = p.communicate(timeout=10)
-        assert p.returncode == 143, err
-        assert show(repo, tid)["status"] == "open"
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            pass
-        else:
-            raise AssertionError("worker still running")
+        assert p.returncode == 130 and "dispatch stopped" in err, err
+        assert show(repo, tid)["status"] == "in_progress"
+        os.kill(pid, 0)
+        # Restarting dispatch respects the previous supervisor's live lease.
+        run(repo, BIN, "swarm", "1", "--once")
+        assert show(repo, queued)["status"] == "open"
+        (base / "finish-worker").touch()
+        deadline = time.monotonic() + 10
+        while show(repo, tid)["status"] != "done" and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert show(repo, tid)["status"] == "done" and (repo / "hang").is_file()
+        assert show(repo, queued)["status"] == "open"
     finally:
         if p.poll() is None:
             p.kill()
@@ -201,7 +220,8 @@ if __name__ == "__main__":
             path.write_text(FAKE)
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
-        for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict, test_watch_interrupt):
+        for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict,
+                     test_shared_capacity, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")

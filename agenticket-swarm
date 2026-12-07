@@ -2,11 +2,13 @@
 """Run ticket workers against a shared Git checkout and ticket store."""
 
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
 import random
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -26,17 +28,19 @@ class Failure(Exception):
 
 def git(cwd, *args):
     result = subprocess.run(["git", *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, start_new_session=True)
     if result.returncode:
         raise Failure(result.stderr.strip() or result.stdout.strip() or f"git {args[0]} failed")
     return result.stdout.rstrip("\n")
 
 
-def ticket(cli, cwd, *args):
-    result = subprocess.run([cli, *args, "--json"], cwd=cwd, capture_output=True, text=True)
+def ticket(cli, cwd, *args, capacity_check=False):
+    result = subprocess.run([cli, *args, "--json"], cwd=cwd, capture_output=True, text=True, start_new_session=True)
     # Status 3 means the mutation is visible, including the returned claim token.
     if result.stderr:
         sys.stderr.write(result.stderr)
+    if capacity_check and result.returncode == 2:
+        return None
     if result.returncode not in (0, 3):
         raise Failure(result.stdout.strip() or f"agenticket {args[0]} failed")
     return json.loads(result.stdout)
@@ -109,8 +113,7 @@ class Job:
     tree: Path
     base: str
     result: str
-    process: subprocess.Popen = None
-    renewed: float = 0
+    pid: int = 0
 
 
 class Swarm:
@@ -126,6 +129,7 @@ class Swarm:
         # Worktree registration uses the shared main checkout's .tickets store.
         common = Path(git(self.root, "rev-parse", "--git-common-dir"))
         common = (self.root / common).resolve()
+        self.integration_lock = common / "agenticket-swarm-integration.lock"
         self.store = (common.parent if common.name == ".git" else common) / ".tickets"
         selected = args.dir or os.environ.get("AGENTICKET_DIR")
         if selected and Path(selected).resolve() != self.store.resolve():
@@ -162,7 +166,7 @@ class Swarm:
         label, argv = worker
         prompt = (
             f"Implement only ticket {tid} in this linked Git worktree. Follow the project instructions "
-            "for implementation and tests. The supervisor owns the lease and handles commits, integration "
+            "for implementation and tests. Agenticket owns the lease and handles commits, integration "
             "and closing the ticket. Leave your edits in this worktree. Do not claim or dispatch other "
             "tickets, change branches, commit, push or edit the ticket store. Run the relevant tests. "
             f"Only after completing the task, write {job.result} in the worktree root as a JSON object "
@@ -175,16 +179,65 @@ class Swarm:
             prompt += "\n\nPrevious handoff: " + json.dumps(info["handoff"], ensure_ascii=False)
         if self.args.note:
             prompt += "\n\nAdditional user instruction: " + self.args.note
-        with (self.run_dir / f"{tid}.log").open("xb") as log:
-            job.process = subprocess.Popen([*argv, prompt], cwd=job.tree, stdin=subprocess.DEVNULL,
-                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        job.renewed = time.monotonic()
-        message(f"{tid} started with {label} (pid {job.process.pid})")
+        logfile = self.run_dir / f"{tid}.log"
+        with logfile.open("xb") as log:
+            job.pid = os.fork()
+            if job.pid == 0:
+                code = 1
+                try:
+                    os.setsid()
+                    with open(os.devnull, "rb") as null:
+                        os.dup2(null.fileno(), 0)
+                    os.dup2(log.fileno(), 1)
+                    os.dup2(log.fileno(), 2)
+                    code = self.work_ticket(job, label, [*argv, prompt])
+                finally:
+                    os._exit(code)
+        message(f"{tid} assigned to {label} | {info['title']} | log {logfile}")
+        if self.args.supervise:
+            try:
+                open_worker_view(self.args.supervise, job, label, logfile)
+            except (OSError, Failure, ValueError, KeyError) as error:
+                message(f"{tid} continues; could not open log window: {error}")
+
+    def work_ticket(self, job, label, command):
+        # This one-ticket process owns the lease through completion even after
+        # the dispatch terminal closes. Only the foreground supervisor claims.
+        message(f"{job.id} | {label} | {job.tree}")
+        try:
+            process = subprocess.Popen(command, cwd=job.tree, start_new_session=True)
+            try:
+                while True:
+                    try:
+                        status = process.wait(timeout=60)
+                        break
+                    except subprocess.TimeoutExpired:
+                        self.owned(job, "heartbeat", "--ttl", "30m")
+            finally:
+                stop_process_group(process)
+            if status:
+                raise Failure(f"worker exited with status {status}")
+            with self.integration_lock.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.integrate(job)
+            return 0
+        except (Failure, OSError, ValueError) as error:
+            self.fail(job.id, job.token, str(error))
+            return 1
+        finally:
+            (self.run_dir / f"{job.id}.finished").touch()
 
     def fill(self):
         if git(self.root, "symbolic-ref", "--short", "HEAD") != self.branch:
             raise Failure("the launching checkout changed branches")
-        for info in ticket(self.cli, self.root, "list", "--available"):
+        tickets = ticket(self.cli, self.root, "list")
+        busy = sum(t["status"] == "in_progress" for t in tickets)
+        self.report_capacity(busy)
+        for info in tickets:
+            if busy >= self.args.count:
+                break
+            if not info["available"]:
+                continue
             if self.signal or len(self.active) >= self.args.count:
                 break
             tid = info["id"]
@@ -198,16 +251,25 @@ class Swarm:
             worker = self.worker
             try:
                 claimed = ticket(self.cli, self.root, "claim", tid, "--by",
-                                 f"swarm/{Path(worker[1][0]).name}", "--ttl", "30m")
+                                 f"swarm/{Path(worker[1][0]).name}", "--ttl", "30m",
+                                 "--max-in-progress", str(self.args.count), capacity_check=True)
+                if claimed is None:
+                    break
             except Failure:
                 if not ticket(self.cli, self.root, "show", tid)["available"]:
                     continue  # Another scheduler claimed or blocked it first.
                 raise
+            if self.signal:
+                ticket(self.cli, self.root, "release", tid, "--token", claimed["claim_token"],
+                       "--note", "Dispatch stopped before worker setup.")
+                break
             self.worker = next(self.workers)
             try:
                 if claimed.get("handoff") and claimed["handoff"]["branch"]:
                     raise Failure("ticket acquired a handoff while waiting for the claim")
                 self.launch(claimed, worker)
+                busy += 1
+                self.report_capacity(busy)
             except (OSError, Failure) as error:
                 self.fail(tid, claimed["claim_token"], str(error))
 
@@ -277,85 +339,177 @@ class Swarm:
             message(f"{tid}: release failed: {error}")
         self.active.pop(tid, None)
 
+    def report_capacity(self, busy):
+        if self.last_busy != busy:
+            message(f"{busy} in progress | {max(0, self.args.count - busy)} of {self.args.count} slots free")
+            self.last_busy = busy
+
     def poll(self):
         for job in list(self.active.values()):
-            status = job.process.poll()
-            if status is None:
-                if time.monotonic() - job.renewed > 60:
-                    try:
-                        self.owned(job, "heartbeat", "--ttl", "30m")
-                    except (Failure, OSError) as error:
-                        stop_workers([job])
-                        self.fail(job.id, job.token, str(error))
-                    else:
-                        job.renewed = time.monotonic()
+            pid, status = os.waitpid(job.pid, os.WNOHANG)
+            if not pid:
                 continue
-            stop_workers([job])  # Reap any subprocesses left by the harness.
-            try:
-                if status:
-                    raise Failure(f"worker exited with status {status}")
-                self.integrate(job)
-            except (Failure, ValueError, OSError) as error:
-                self.fail(job.id, job.token, str(error))
+            if status:
+                self.fail(job.id, job.token, f"assignment failed; see {self.run_dir / (job.id + '.log')}")
             else:
+                message(f"{job.id} completed | checking for the next eligible ticket")
                 del self.active[job.id]
 
-    def shutdown(self):
-        jobs = list(self.active.values())
-        stop_workers(jobs)
-        for job in jobs:
-            self.fail(job.id, job.token, "Supervisor stopped before completion")
-
     def run(self):
-        signal.signal(signal.SIGINT, self.stop)
-        signal.signal(signal.SIGTERM, self.stop)
-        try:
-            next_scan = 0
-            waiting = False
-            while not self.signal:
-                before = len(self.active)
-                self.poll()
-                if len(self.active) < self.args.count and (
-                    len(self.active) < before or time.monotonic() >= next_scan
-                ):
-                    self.fill()
-                    next_scan = time.monotonic() + 2
-                if not self.active:
-                    if self.args.once:
-                        break
-                    if not waiting:
-                        message("waiting for eligible tickets (Ctrl-C to stop)")
-                waiting = not self.active
-                time.sleep(0.2)
-        finally:
-            self.shutdown()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, self.stop)
+        self.last_busy = None
+        message(f"dispatching from {self.root} on {self.branch} | limit {self.args.count} | Ctrl-C stops dispatch")
+        next_scan = 0
+        waiting = False
+        while not self.signal:
+            before = len(self.active)
+            self.poll()
+            if not self.signal and len(self.active) < self.args.count and (
+                len(self.active) < before or time.monotonic() >= next_scan
+            ):
+                self.fill()
+                next_scan = time.monotonic() + 2
+            if not self.active:
+                if self.args.once:
+                    break
+                if not waiting:
+                    message("waiting for eligible tickets or a free slot")
+            waiting = not self.active
+            time.sleep(0.2)
         if self.signal:
+            message(f"dispatch stopped | {len(self.active)} assigned ticket(s) continue to completion")
             return 128 + self.signal
         message("no more eligible tickets for this run")
         return int(self.failed)
 
 
-def stop_workers(jobs):
-    processes = [job.process for job in jobs if job.process is not None]
-    for process in processes:
+def stop_process_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            continue
-    deadline = time.monotonic() + 2
-    for process in processes:
-        try:
-            process.wait(timeout=max(0, deadline - time.monotonic()))
+            process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def mux_command(args):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if result.returncode:
+        raise Failure(result.stderr.strip() or f"{args[0]} exited with status {result.returncode}")
+    return result.stdout
+
+
+def herdr_result(prefix, *args):
+    return json.loads(mux_command([*prefix, *args]))["result"]
+
+
+def open_worker_view(backend, job, label, logfile):
+    title = f"{job.id} {label}"
+    view = [sys.executable, str(Path(__file__).resolve()), "--follow-log", str(logfile), str(job.pid)]
+    if backend == "tmux":
+        session = mux_command(["tmux", "display-message", "-p", "-t", os.environ["TMUX_PANE"],
+                               "#{session_id}"]).strip()
+        mux_command(["tmux", "new-window", "-d", "-t", session + ":",
+                     "-n", title, "-c", str(job.tree.parent), *view])
+    else:
+        tab = herdr_result(["herdr"], "tab", "create", "--workspace", os.environ["HERDR_WORKSPACE_ID"],
+                           "--label", title, "--cwd", str(job.tree.parent), "--no-focus")
+        mux_command(["herdr", "pane", "run", tab["root_pane"]["pane_id"], shell_command(["exec", *view])])
+
+
+def follow_log(logfile, pid):
+    finished = logfile.with_suffix(".finished")
+    with logfile.open(errors="replace") as log:
+        while True:
+            chunk = log.read(65536)
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                continue
+            if finished.exists():
+                break
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.2)
+        sys.stdout.write(log.read())
+
+
+def shell_command(words):
+    return " ".join(shlex.quote(word) for word in words)
+
+
+def open_terminal(swarm, backend):
+    if not shutil.which(backend):
+        raise Failure(f"{backend} is unavailable; install it or select --plain")
+    inside = os.environ.get("HERDR_ENV") == "1" if backend == "herdr" else bool(os.environ.get("TMUX"))
+    if not inside and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Failure(f"open an interactive terminal for {backend}, or use --plain")
+    name = "swarm-" + os.urandom(5).hex()
+    # Multiplexers can start a login shell with a different PATH and cwd.
+    # A private script also keeps a multiline note out of interactive shell input.
+    with tempfile.NamedTemporaryFile(mode="w", prefix="agenticket-launch-", delete=False) as script:
+        script.write('rm -f -- "$0"\n')
+        script.write("cd " + shlex.quote(os.getcwd()) + " || exit 1\n")
+        launch = ["env", f"_AGENTICKET_SWARM_CLI={swarm.cli}", f"AGENTICKET_DIR={swarm.store}",
+                  "PATH=" + os.environ["PATH"], sys.executable, str(Path(__file__).resolve()),
+                  *sys.argv[1:], "--supervise", backend]
+        script.write(shell_command(["exec", *launch]) + "\n")
+    shell = ["/bin/sh", script.name]
+    started = False
+    try:
+        if backend == "tmux":
+            new = ["tmux", "new-session", "-s", name, "-n", "Supervisor", "-c", str(swarm.root)]
+            if inside:
+                mux_command([*new, "-d", *shell])
+                started = True
+                mux_command(["tmux", "switch-client", "-t", name])
+                return 0
+            return subprocess.call([*new, *shell])
+        prefix = ["herdr"] if inside else ["herdr", "--session", name]
+        server = None
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
+            if not inside:
+                server = subprocess.Popen([*prefix, "server"], cwd=swarm.root, start_new_session=True,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        herdr_result(prefix, "workspace", "list")
+                        break
+                    except Failure:
+                        if server.poll() is not None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+            workspace = herdr_result(prefix, "workspace", "create", "--cwd", str(swarm.root),
+                                     "--label", f"Swarm · {swarm.root.name}", "--focus")
+            herdr_result(prefix, "tab", "rename", workspace["tab"]["tab_id"], "Supervisor")
+            mux_command([*prefix, "pane", "run", workspace["root_pane"]["pane_id"], shell_command(shell)])
+            started = True
+        finally:
+            if server and not started and server.poll() is None:
+                server.terminate()
+                server.wait()
+        if inside:
+            return 0
+        message(f"Herdr session {name} | reattach with: herdr --session {name}")
+        return subprocess.call(prefix)
+    finally:
+        if not started and os.path.exists(script.name):
+            os.unlink(script.name)
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--follow-log":
+        follow_log(Path(sys.argv[2]), int(sys.argv[3]))
+        return 0
     parser = argparse.ArgumentParser(
         prog="agenticket swarm", allow_abbrev=False,
         description="Keep ticket workers running. Each cycle shuffles the selected models. "
@@ -369,6 +523,13 @@ def main():
                             help=f"select {name} with its default or a specific model (repeatable)")
     parser.add_argument("--worker", type=worker_spec, action="append", metavar="PATH[:MODEL]",
                         help="select a custom non-interactive launcher")
+    terminal = parser.add_mutually_exclusive_group()
+    for backend, help_text in (("herdr", "open a Herdr workspace (interactive default)"),
+                               ("tmux", "open a tmux session"),
+                               ("plain", "run directly in this terminal (non-interactive default)")):
+        terminal.add_argument("--" + backend, dest="terminal", action="store_const",
+                              const=backend, help=help_text)
+    parser.add_argument("--supervise", choices=["herdr", "tmux"], help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="exit when the ready queue drains")
     mode.add_argument("--watch", dest="once", action="store_false", help=argparse.SUPPRESS)
@@ -385,7 +546,11 @@ def main():
         except argparse.ArgumentTypeError as error:
             parser.error(str(error))
     try:
-        return Swarm(args).run()
+        swarm = Swarm(args)
+        backend = args.terminal or ("herdr" if sys.stdin.isatty() and sys.stdout.isatty() else "plain")
+        if args.supervise or backend == "plain":
+            return swarm.run()
+        return open_terminal(swarm, backend)
     except (Failure, OSError, ValueError) as error:
         message(str(error))
         return 1
