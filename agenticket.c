@@ -40,6 +40,9 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #define AGENTICKET_VERSION "0.1.0"
 #define DEFAULT_TTL_SEC    1800  /* 30 minutes */
@@ -4024,14 +4027,18 @@ static int sw_run(const char *cwd, const char *const *args, StrBuf *out) {
 
 #define SW_RUN(cwd, ...) sw_run(cwd, SW_ARGS(__VA_ARGS__), NULL)
 
-static char *sw_output(const char *cwd, const char *const *args) {
+static char *sw_capture(const char *cwd, const char *const *args, bool quiet) {
     StrBuf out = {0};
-    if (sw_run(cwd, args, &out)) {
+    if (sw_run_io(cwd, args, &out, quiet)) {
         sb_free(&out);
         return NULL;
     }
     if (out.len && out.data[out.len - 1] == '\n') out.data[--out.len] = 0;
     return sw_keep(out.data ? out.data : strdup(""));
+}
+
+static char *sw_output(const char *cwd, const char *const *args) {
+    return sw_capture(cwd, args, false);
 }
 #define SW_GIT(cwd, ...) sw_output(cwd, SW_ARGS("git", __VA_ARGS__))
 
@@ -4710,14 +4717,18 @@ static const char *sw_command(const char *const *args) {
     return sw_keep(b.data);
 }
 
-static char *sw_herdr_id(const char *response, const char *object, const char *field) {
-    const char *value = sw_member(sw_member(sw_member(response, "result"), object), field);
+static char *sw_text(const char *object, const char *name) {
+    const char *value = sw_member(object, name);
     if (!value) return NULL;
     JsonParser jp = {value};
     return sw_string(&jp);
 }
 
-static const char *sw_herdr(const char *session, const char *const *params) {
+static char *sw_herdr_id(const char *response, const char *object, const char *field) {
+    return sw_text(sw_member(sw_member(response, "result"), object), field);
+}
+
+static const char *sw_herdr_io(const char *session, const char *const *params, bool quiet) {
     const char *args[20] = {"herdr"};
     size_t i = 1;
     if (session) {
@@ -4726,7 +4737,11 @@ static const char *sw_herdr(const char *session, const char *const *params) {
     }
     for (; *params && i < 19; params++)
         args[i++] = *params;
-    return *params ? NULL : sw_output(NULL, args);
+    return *params ? NULL : sw_capture(NULL, args, quiet);
+}
+
+static const char *sw_herdr(const char *session, const char *const *params) {
+    return sw_herdr_io(session, params, false);
 }
 
 static int sw_clip(StrBuf *out, const char *text, int width);
@@ -4772,7 +4787,7 @@ static bool sw_desktop_ready(void) {
 }
 
 static bool sw_open_worker(Swarm *s, const Ticket *t, const SwWorker *w, const char *socket_path,
-                           const char **desktop_terminal) {
+                           const char **desktop_terminal, const char **herdr_pane) {
     StrBuf caption = {0};
     sw_clip(&caption, t->title, 26);
     const char *title = caption.data ? sw_keep(caption.data) : t->id;
@@ -4817,6 +4832,7 @@ static bool sw_open_worker(Swarm *s, const Ticket *t, const SwWorker *w, const c
                                "--agent", agent, "--state", "working", "--message", title)))
         sw_herdr(NULL, SW_ARGS("pane", "report-metadata", pane, "--source", "agenticket", "--agent", agent,
                                "--display-agent", w->display, "--title", title));
+    *herdr_pane = pane;
     return true;
 }
 
@@ -4856,15 +4872,217 @@ static int sw_pane_socket(const char *path, bool server) {
     return -1;
 }
 
+/* Herdr TUI sessions stay open after their ticket leaves in_progress so that
+ * the harness can publish the ticket record. The lease keeper keeps the slot,
+ * hands the pane state back to Herdr and asks the pane worker to close the
+ * session once it has stayed idle and unfocused for the grace period. */
+#define SW_CLOSE 'C'
+static bool sw_unpublished;
+
+static double sw_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+/* Seconds; the overrides exist so tests need not wait a minute. */
+static double sw_setting(const char *name, double fallback) {
+    const char *value = getenv(name);
+    char *end;
+    if (!value || !*value) return fallback;
+    errno = 0;
+    double seconds = strtod(value, &end);
+    return errno || *end || !(seconds > 0) || seconds > 604800 ? fallback : seconds;
+}
+
+typedef struct {
+    char upstream[MAX_FIELD_LEN], path[MAX_PATH_BUF], local[32], remote[32];
+} SwRecord;
+
+/* Run a bounded command with its output discarded and without credential prompts. */
+static int sw_run_bounded(const char *cwd, const char *const *args, int seconds) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd < 0 || setpgid(0, 0) || setenv("GIT_TERMINAL_PROMPT", "0", 1)) _exit(126);
+        for (int i = 0; i < 3; i++)
+            if (dup2(nullfd, i) < 0) _exit(126);
+        close(nullfd);
+        sw_exec(cwd, args);
+    }
+    if (pid < 0) return -1;
+    (void)setpgid(pid, pid);
+    double deadline = sw_now() + seconds;
+    for (;;) {
+        int status;
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (ended < 0 && errno != EINTR) return -1;
+        if (sw_now() >= deadline) {
+            kill(-pid, SIGKILL);
+            (void)sw_wait(pid);
+            return -1;
+        }
+        sw_pause(100);
+    }
+}
+
+/* Compare the stored status with the record on the swarm branch's upstream.
+ * Returns 1 when they match, 0 when the upstream differs or lacks the file,
+ * and -1 when the branch has no upstream. */
+static int sw_record_published(const Swarm *s, const Ticket *t, SwRecord *r) {
+    memset(r, 0, sizeof(*r));
+    const char *remote_key = sw_fmt("branch.%s.remote", s->branch), *merge_key = sw_fmt("branch.%s.merge", s->branch);
+    const char *remote = sw_capture(s->root, SW_ARGS("git", "config", "--get", remote_key), true);
+    const char *merge = sw_capture(s->root, SW_ARGS("git", "config", "--get", merge_key), true);
+    const char *spec = sw_fmt("%s@{upstream}", s->branch);
+    const char *ref = remote && merge && *remote && *merge
+        ? sw_capture(s->root, SW_ARGS("git", "rev-parse", "--symbolic-full-name", spec), true) : NULL;
+    const char *name = ref ? sw_capture(s->root, SW_ARGS("git", "rev-parse", "--abbrev-ref", spec), true) : NULL;
+    if (!ref || !*ref || !name || !*name) return -1;
+    copy_str(r->upstream, sizeof(r->upstream), name);
+    if (strcmp(remote, ".") &&
+        sw_run_bounded(s->root, SW_ARGS("git", "fetch", "--quiet", "--no-tags", remote, merge), 30))
+        fprintf(stderr, "swarm: could not fetch %s; comparing with its last fetched state\n", name);
+    const char *prefix = sw_capture(s->store, SW_ARGS("git", "rev-parse", "--show-prefix"), true);
+    if (!prefix || !*prefix) prefix = sw_fmt("%s/", sw_basename(s->store));
+    snprintf(r->path, sizeof(r->path), "%s%s.md", prefix, t->id);
+
+    Ticket current;
+    TicketStatus local = load_ticket_file(s->store, t->id, false, &current) ? current.status : STATUS_OPEN;
+    ticket_free(&current);
+    copy_str(r->local, sizeof(r->local), status_to_str(local));
+    const char *content = sw_capture(s->root, SW_ARGS("git", "show", sw_fmt("%s:%s", ref, r->path)), true);
+    Ticket published;
+    ticket_init(&published);
+    bool found = content && parse_ticket_content(content, t->id, false, &published);
+    copy_str(r->remote, sizeof(r->remote), found ? status_to_str(published.status) : "missing");
+    bool same = found && published.status == local;
+    ticket_free(&published);
+    return same;
+}
+
+typedef struct {
+    bool known, quiet;
+    char agent[64], session[256];
+} SwSession;
+
+static void sw_session_state(const char *pane, SwSession *session) {
+    SwAlloc *mark = sw_allocations;
+    const char *reply = sw_herdr_io(NULL, SW_ARGS("pane", "get", pane), true);
+    const char *info = sw_member(sw_member(reply, "result"), "pane");
+    const char *state = sw_text(info, "agent_status");
+    const char *focused = sw_member(info, "focused");
+    session->quiet = state && (!strcmp(state, "idle") || !strcmp(state, "done")) && focused &&
+                     !strncmp(focused, "false", 5);
+    const char *identity = sw_member(info, "agent_session");
+    const char *agent = sw_text(identity, "agent"), *value = sw_text(identity, "value");
+    if (agent && value && *value) {
+        copy_str(session->agent, sizeof(session->agent), agent);
+        copy_str(session->session, sizeof(session->session), value);
+        session->known = true;
+    }
+    sw_clear(mark);
+}
+
+static void sw_resume_hint(const SwSession *session) {
+    if (!session->known) {
+        fprintf(stderr, "swarm: Herdr did not report the session identity\n");
+        return;
+    }
+    if (!strcmp(session->agent, "claude"))
+        fprintf(stderr, "swarm: session claude %s | resume with: claude --resume %s\n", session->session,
+                session->session);
+    else if (!strcmp(session->agent, "codex"))
+        fprintf(stderr, "swarm: session codex %s | resume with: codex resume %s\n", session->session,
+                session->session);
+    else
+        fprintf(stderr, "swarm: session %s %s\n", session->agent, session->session);
+}
+
+static void sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s, const char *pane) {
+    if (!sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent",
+                                sw_basename(w->name))))
+        fprintf(stderr, "swarm: could not return pane %s to Herdr's agent detection\n", pane);
+    double grace = sw_setting("AGENTICKET_SWARM_IDLE_GRACE", 60);
+    double cap = sw_setting("AGENTICKET_SWARM_CLOSE_CAP", 1800);
+    double interval = sw_setting("AGENTICKET_SWARM_POLL_INTERVAL", 2);
+    fprintf(stderr, "swarm: %s left in_progress; closing the session after %.0fs idle (at most %.0fs)\n", t->id,
+            grace, cap);
+    double deadline = sw_now() + cap, idle = -1;
+    SwSession session = {0};
+    SwRecord record;
+    int published = 2; /* Not checked yet. */
+    bool reminded = false;
+    for (;;) {
+        int ready = sw_readable(fd, (int)(interval * 1000));
+        if (ready != 0) {
+            char result;
+            if (ready > 0) (void)sw_transfer(fd, &result, 1, false);
+            fprintf(stderr, "swarm: %s session ended\n", t->id);
+            break;
+        }
+        double now = sw_now();
+        if (now >= deadline) {
+            char finish = 'F';
+            (void)sw_transfer(fd, &finish, 1, true);
+            fprintf(stderr, "swarm: %s session did not stay idle for %.0fs within %.0fs; freed the slot and left "
+                    "the session open\n", t->id, grace, cap);
+            break;
+        }
+        sw_session_state(pane, &session);
+        if (!session.quiet) {
+            idle = -1;
+            continue;
+        }
+        if (idle < 0) idle = now;
+        if (now - idle < grace) continue;
+        SwAlloc *mark = sw_allocations;
+        published = sw_record_published(s, t, &record);
+        if (!published && !reminded) {
+            reminded = true;
+            idle = -1;
+            const char *text = sw_fmt("agenticket swarm: ticket %s is %s in the ticket store, but %s still records "
+                                      "it as %s. Publish the ticket record now as the project instructions require "
+                                      "(commit %s and the matching TICKETS.md change, verify, and push), then stop.",
+                                      t->id, record.local, record.upstream, record.remote, record.path);
+            if (sw_herdr(NULL, SW_ARGS("agent", "prompt", pane, text)))
+                fprintf(stderr, "swarm: %s record is %s on %s; asked the session to publish it\n", t->id,
+                        record.remote, record.upstream);
+            else
+                fprintf(stderr, "swarm: could not send the publication reminder to pane %s\n", pane);
+            sw_clear(mark);
+            continue;
+        }
+        sw_clear(mark);
+        char close_now = SW_CLOSE;
+        if (sw_transfer(fd, &close_now, 1, true) && sw_readable(fd, 15000) > 0) {
+            char result;
+            (void)sw_transfer(fd, &result, 1, false);
+        }
+        fprintf(stderr, "swarm: %s session closed after %.0fs idle\n", t->id, grace);
+        break;
+    }
+    if (published == 2) published = sw_record_published(s, t, &record);
+    if (published < 0)
+        fprintf(stderr, "swarm: branch %s has no upstream; skipped the ticket publication check\n", s->branch);
+    else if (!published) {
+        sw_unpublished = true;
+        fprintf(stderr, "swarm: warning: ticket %s is %s in the ticket store, but %s still records it as %s; "
+                "publish %s\n", t->id, record.local, record.upstream, record.remote, record.path);
+    }
+    sw_resume_hint(&session);
+}
+
 static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const char *const *args) {
     char dir[] = "/tmp/agenticket-pane-XXXXXX";
     if (!mkdtemp(dir)) { perror("swarm pane directory"); return 1; }
     char *path = sw_fmt("%s/control", dir);
-    const char *desktop_terminal = NULL;
+    const char *desktop_terminal = NULL, *pane = NULL;
     int listener = sw_pane_socket(path, true);
     int fd = -1;
     if (listener >= 0) {
-        if (sw_open_worker(s, t, w, path, &desktop_terminal) && sw_readable(listener, 20000) > 0) {
+        if (sw_open_worker(s, t, w, path, &desktop_terminal, &pane) && sw_readable(listener, 20000) > 0) {
             do { fd = accept(listener, NULL, NULL); } while (fd < 0 && errno == EINTR);
         }
         close(listener);
@@ -4903,11 +5121,15 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
         }
         TicketStatus status = sw_assignment_status(s, t);
         if (status != STATUS_IN_PROGRESS) {
+            result = status == STATUS_DONE ? 0 : 1;
+            if (pane) {
+                sw_finish(fd, t, w, s, pane);
+                break;
+            }
             /* The project may publish its ticket bookkeeping after done. Give
              * the slot back without interrupting the native terminal. */
             char finish = 'F';
             detached = sw_transfer(fd, &finish, 1, true);
-            result = status == STATUS_DONE ? 0 : 1;
             break;
         }
         if (time(NULL) >= renew) {
@@ -4920,6 +5142,144 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
     if (!detached && desktop_terminal) sw_run_io(NULL, SW_ARGS("hc", "kill", desktop_terminal), NULL, true);
     if (result) fprintf(stderr, "swarm: interactive worker disconnected or exited unsuccessfully\n");
     return result;
+}
+
+/* Harness tools can leave the harness's process group and session (Claude
+ * Code starts background shells with setsid), so closing a session ends the
+ * whole process tree. On Linux the pane worker is a child subreaper: orphans
+ * of the tree become its children and remain reachable. */
+typedef struct {
+    pid_t pid, ppid;
+    unsigned long long start;
+} SwProc;
+
+#ifdef __linux__
+static bool sw_proc(pid_t pid, SwProc *proc) {
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    /* Fields after the parenthesized command: state (3), ppid (4) ... starttime (22). */
+    char *p = strrchr(buf, ')');
+    if (!p) return false;
+    proc->pid = pid;
+    for (int field = 3; field <= 22; field++) {
+        while (*++p == ' ') {}
+        if (!*p) return false;
+        if (field == 3 && *p == 'Z') return false; /* Already ended. */
+        if (field == 4) proc->ppid = (pid_t)strtol(p, NULL, 10);
+        if (field == 22) proc->start = strtoull(p, NULL, 10);
+        p = strchr(p, ' ');
+        if (!p && field < 22) return false;
+    }
+    return true;
+}
+#endif
+
+/* All live descendants of the root, collected before any of them is signalled. */
+static size_t sw_descendants(pid_t root, SwProc **out) {
+    *out = NULL;
+    size_t count = 0;
+#ifdef __linux__
+    SwProc *all = NULL;
+    size_t total = 0, capacity = 0;
+    DIR *dir = opendir("/proc");
+    struct dirent *entry;
+    while (dir && (entry = readdir(dir))) {
+        char *end;
+        long pid = strtol(entry->d_name, &end, 10);
+        if (*end || pid <= 0) continue;
+        if (total == capacity) {
+            capacity = capacity ? capacity * 2 : 256;
+            SwProc *grown = realloc(all, capacity * sizeof(*all));
+            if (!grown) break;
+            all = grown;
+        }
+        if (sw_proc((pid_t)pid, &all[total])) total++;
+    }
+    if (dir) closedir(dir);
+    /* Move each process whose parent is the root or already selected to the front. */
+    for (bool added = true; added;) {
+        added = false;
+        for (size_t i = count; i < total; i++) {
+            bool child = all[i].ppid == root;
+            for (size_t j = 0; j < count && !child; j++) child = all[i].ppid == all[j].pid;
+            if (!child) continue;
+            SwProc tmp = all[count];
+            all[count++] = all[i];
+            all[i] = tmp;
+            added = true;
+        }
+    }
+    *out = all;
+#else
+    (void)root;
+#endif
+    return count;
+}
+
+static bool sw_still_running(const SwProc *proc) {
+#ifdef __linux__
+    SwProc now;
+    return sw_proc(proc->pid, &now) && now.start == proc->start;
+#else
+    (void)proc;
+    return false;
+#endif
+}
+
+/* Reap every ended child. Returns true when the harness was among them. */
+static bool sw_collect(pid_t harness, int *status) {
+    bool ended = false;
+    int st;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0 || (pid < 0 && errno == EINTR))
+        if (pid > 0 && pid == harness) {
+            *status = st;
+            ended = true;
+        }
+    return ended;
+}
+
+/* Terminate the harness (when still running), its process group and every
+ * descendant of the pane worker. Survivors get SIGKILL after about 3 s. */
+static void sw_end_tree(pid_t harness, int *status) {
+    SwProc *procs;
+    size_t count = sw_descendants(getpid(), &procs);
+    bool running = harness > 0;
+    if (running) kill(-harness, SIGTERM);
+    for (size_t i = 0; i < count; i++) kill(procs[i].pid, SIGTERM);
+    for (int wait = 0; wait < 30; wait++) {
+        if (sw_collect(running ? harness : 0, status)) running = false;
+        bool left = running;
+        for (size_t i = 0; i < count && !left; i++) left = sw_still_running(&procs[i]);
+        if (!left) break;
+        sw_pause(100);
+    }
+    if (harness > 0) kill(-harness, SIGKILL);
+    for (size_t i = 0; i < count; i++)
+        if (sw_still_running(&procs[i])) kill(procs[i].pid, SIGKILL);
+    free(procs);
+    /* Processes started during the grace period. */
+    count = sw_descendants(getpid(), &procs);
+    for (size_t i = 0; i < count; i++) kill(procs[i].pid, SIGKILL);
+    free(procs);
+    if (running) {
+        while (waitpid(harness, status, 0) < 0 && errno == EINTR) {}
+    }
+    for (int wait = 0; wait < 10; wait++) {
+        (void)sw_collect(0, status);
+        if (!sw_descendants(getpid(), &procs)) {
+            free(procs);
+            break;
+        }
+        free(procs);
+        sw_pause(100);
+    }
 }
 
 static volatile sig_atomic_t sw_pane_stopped;
@@ -4968,6 +5328,10 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
     sigemptyset(&action.sa_mask);
     sigaction(SIGHUP, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
+    signal(SIGCHLD, SIG_DFL); /* An inherited SIG_IGN would discard the exit status. */
+#ifdef __linux__
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1);
+#endif
     /* Put the harness (including its tools) in the foreground. Keystrokes,
      * resizes and Ctrl-C then have their normal native-terminal semantics. */
     pid_t pid = fork();
@@ -4983,34 +5347,32 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
     if (pid < 0) { close(fd); return 1; }
     (void)setpgid(pid, pid);
     signal(SIGPIPE, SIG_IGN);
-    int status;
+    int status = 0;
     char result = '1';
     for (;;) {
-        pid_t ended = waitpid(pid, &status, WNOHANG);
-        if (ended == pid) {
+        if (sw_collect(pid, &status)) {
             if (WIFEXITED(status) && WEXITSTATUS(status) == 0) result = '0';
+            /* End tools the harness left behind. */
+            sw_end_tree(0, &status);
             break;
         }
-        if (ended < 0 && errno != EINTR) break;
         int ready = sw_readable(fd, 200);
         if (!ready && !sw_pane_stopped) continue;
         char stop;
         if (ready > 0 && sw_transfer(fd, &stop, 1, false)) {
             if (stop == 'F') {
+                /* The slot is free; the session stays until the harness exits. */
                 close(fd);
-                return sw_wait(pid);
+                while (!sw_collect(pid, &status)) sw_pause(200);
+                sw_end_tree(0, &status);
+                return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             }
-            if (stop == 'D') result = '0';
+            if (stop == 'D' || stop == SW_CLOSE) result = '0';
         }
-        kill(-pid, SIGTERM);
-        for (int i = 0; i < 20; i++) {
-            if (waitpid(pid, &status, WNOHANG) == pid) break;
-            sw_pause(100);
-        }
+        sw_end_tree(pid, &status);
         break;
     }
     kill(-pid, SIGKILL);
-    (void)sw_wait(pid);
     sw_transfer(fd, &result, 1, true);
     close(fd);
     return result == '0' ? 0 : 1;
@@ -5077,6 +5439,12 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     const char *prefix[] = {sw_fmt("PATH=%s", path ? path : "/bin:/usr/bin"),
                             sw_fmt("AGENTICKET_DIR=%s", s->store), NULL};
     for (size_t i = 0; prefix[i]; i++) sw_quote(&cmd, prefix[i]);
+    const char *settings[] = {"AGENTICKET_SWARM_IDLE_GRACE", "AGENTICKET_SWARM_CLOSE_CAP",
+                              "AGENTICKET_SWARM_POLL_INTERVAL"};
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+        const char *value = getenv(settings[i]);
+        if (value && *value) sw_quote(&cmd, sw_fmt("%s=%s", settings[i], value));
+    }
     const char *app_home = getenv("HERDR_APP_HOME");
     if (desktop && app_home && *app_home) sw_quote(&cmd, sw_fmt("HERDR_APP_HOME=%s", app_home));
     sw_quote(&cmd, s->cli);
@@ -5226,7 +5594,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         if (status == STATUS_IN_PROGRESS)
             sw_owned(s, t, s->root, "release", "--note", sw_fmt("Worker stopped before completion. See %s.", log));
         fprintf(stderr, "swarm: %s %s\n", t->id, ok ? "completed" : "stopped");
-        _exit(ok ? 0 : 1);
+        _exit(!ok ? 1 : sw_unpublished ? 3 : 0);
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
     close(fd);
@@ -5262,7 +5630,9 @@ static bool sw_reap(Swarm *s) {
         ended = true;
         s->active--;
         *link = job->next;
-        if (pid < 0 || status) {
+        /* Exit status 3: completed, but the ticket record is not on the upstream. */
+        bool unpublished = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 3;
+        if (pid < 0 || (status && !unpublished)) {
             s->failures++;
             if (s->dashboard) sw_event(s, "Failed: %s", job->id);
             else sw_event(s, "%s failed; see %s/%s.log", job->id, s->run_dir, job->id);
@@ -5277,7 +5647,11 @@ static bool sw_reap(Swarm *s) {
             s->failed = true;
         } else {
             s->completed++;
-            if (!s->dashboard) sw_event(s, "%s completed | checking for the next eligible ticket", job->id);
+            if (unpublished && s->dashboard) sw_event(s, "Not published: %s ticket record", job->id);
+            else if (unpublished)
+                sw_event(s, "warning: %s completed, but its ticket record is not published upstream; see %s/%s.log",
+                         job->id, s->run_dir, job->id);
+            else if (!s->dashboard) sw_event(s, "%s completed | checking for the next eligible ticket", job->id);
             free(job);
         }
     }
@@ -5408,7 +5782,15 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     for (SwJob *job = s->jobs; job && active_rows; job = job->next, active_rows--) {
         char elapsed[32];
         format_duration_short((int64_t)difftime(now, job->claimed_at), elapsed, sizeof(elapsed));
-        sw_task_row(&screen, title_width, job->title, sw_fmt("%s   %s", elapsed, job->label), NULL);
+        /* The ticket has left in_progress; its session is being closed. */
+        bool finishing = false;
+        for (size_t i = 0; i < count; i++)
+            if (!strcmp(list[i].id, job->id)) {
+                finishing = list[i].status != STATUS_IN_PROGRESS;
+                break;
+            }
+        sw_task_row(&screen, title_width, job->title,
+                    sw_fmt("%s   %s%s", elapsed, job->label, finishing ? "   Finishing" : ""), NULL);
     }
 
     if (roomy && running && queued) sw_line(&screen, "", NULL);

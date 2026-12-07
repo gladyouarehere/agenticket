@@ -65,6 +65,10 @@ swarm: codex model '6.2-sol' not found.
        Did you mean --codex gpt-6.2-sol:high?
 ```
 
+In Herdr (`--herdr`, the default), a worker session closes on its own after its ticket leaves `in_progress`. The supervisor hands the pane's status back to Herdr and waits until Herdr has reported the session idle or done, and the pane unfocused, for 60 seconds without a break. A working or blocked session is never closed. Before closing, the supervisor fetches the upstream of the swarm branch and compares the ticket's `status:` there with the store. If the record is missing or differs, it prompts the session once to commit and push it. If the record is still unpublished at close, the worker log and the supervisor show a warning. Closing ends the harness and all of its child processes, including background shells in their own session. The tab then closes, and the worker log records the session ID with a resume command such as `claude --resume <id>`. A session that has not closed after 30 minutes stays open, and its slot is freed. With `--herdr-desktop` or `--tmux`, the slot is freed as soon as the ticket leaves `in_progress` and the session stays open. `--plain` workers exit when they finish.
+
+For testing, `AGENTICKET_SWARM_IDLE_GRACE`, `AGENTICKET_SWARM_CLOSE_CAP` and `AGENTICKET_SWARM_POLL_INTERVAL` override the idle period (60), the 30-minute limit (1800) and the Herdr poll interval (2), in seconds.
+
 ## Install
 
 Install the CLI and bundled skill from the repository root with Make, a C99 compiler and Bash.

@@ -123,6 +123,18 @@ subprocess.run([cli, "done", tid, "--token", token, "--note", "Checked " + title
 if os.isatty(0):
     time.sleep(.5)
     Path("after done " + tid).write_text("Project follow-up completed")
+if title.startswith("linger"):
+    # Stay open like an interactive session, with a background tool in its own session.
+    if title == "linger published":
+        record = str(Path(os.environ["AGENTICKET_DIR"]).relative_to(project) / (tid + ".md"))
+        subprocess.run(["git", "add", "-f", "--", record], cwd=project, check=True)
+        subprocess.run(["git", "commit", "-qm", "Close " + tid], cwd=project, check=True)
+        subprocess.run(["git", "push", "-q"], cwd=project, check=True)
+    child = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    with events.open("a") as f:
+        print(json.dumps(["background", tid, Path(sys.argv[0]).name, [], str(Path.cwd()), child.pid]), file=f)
+    while True:
+        time.sleep(1)
 
 '''
 
@@ -771,6 +783,158 @@ def test_watch_interrupt(base):
             p.wait()
 
 
+HERDR = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["HERDR_CALLS"], "a") as f:
+    print(json.dumps(args), file=f)
+if args[:2] == ["tab", "create"]:
+    print(json.dumps({"result": {"root_pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["pane", "run"]:
+    subprocess.run(["tmux", "new-window", "-c", os.getcwd(), "/bin/sh", "-c", args[3]], check=True)
+elif args[:2] == ["pane", "get"]:
+    state = json.loads(Path(os.environ["PANE_STATE"]).read_text())
+    pane = {"pane_id": args[2], "agent": state["agent"], "agent_status": state["status"],
+            "focused": state["focused"],
+            "agent_session": {"agent": state["agent"], "kind": "id", "source": "herdr:" + state["agent"],
+                              "value": state["session"]}}
+    print(json.dumps({"id": "1", "result": {"pane": pane, "type": "pane_info"}}))
+elif args[:2] not in (["pane", "report-agent"], ["pane", "report-metadata"], ["pane", "release-agent"],
+                      ["agent", "prompt"]):
+    sys.exit(7)
+"""
+
+
+def alive(pid):
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def wait_for(predicate, message, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(.05)
+
+
+class HerdrSession:
+    """A supervisor in Herdr TUI mode with one lingering worker session."""
+
+    def __init__(self, base, name, title, agent, **settings):
+        self.repo = repo_at(base, name)
+        remote = base / (name + ".git")
+        run(base, "git", "init", "-q", "--bare", str(remote))
+        run(self.repo, "git", "remote", "add", "origin", str(remote))
+        run(self.repo, "git", "push", "-qu", "origin", "main")
+        herdr = base / "herdr"
+        herdr.write_text(HERDR)
+        herdr.chmod(0o755)
+        self.calls = base / (name + " herdr calls")
+        self.state = base / (name + " pane state")
+        self.agent = agent
+        self.set("working")
+        self.tid = ticket(self.repo, title)
+        env = dict(os.environ, HERDR_ENV="1", HERDR_WORKSPACE_ID="workspace", HERDR_CALLS=str(self.calls),
+                   PANE_STATE=str(self.state), AGENTICKET_SWARM_IDLE_GRACE="1",
+                   AGENTICKET_SWARM_POLL_INTERVAL="0.1", AGENTICKET_SWARM_CLOSE_CAP="60")
+        env.update(settings)
+        self.supervisor = subprocess.Popen([BIN, "swarm", "1", "--supervise", "herdr", "--once"], cwd=self.repo,
+                                           env=env, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: show(self.repo, self.tid)["status"] == "done" and
+                 any(e[0] == "background" for e in events()), "the worker did not complete its ticket")
+        self.harness = next(e[5] for e in events() if e[0] == "start" and e[1] == self.tid)
+        self.background = next(e[5] for e in events() if e[0] == "background" and e[1] == self.tid)
+        wait_for(lambda: self.called("pane", "release-agent"), "the pane was not returned to Herdr")
+
+    def set(self, status, focused=False):
+        self.state.write_text(json.dumps({"status": status, "focused": focused, "agent": self.agent,
+                                          "session": "session-" + self.agent}))
+
+    def called(self, *prefix):
+        lines = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return [args for args in map(json.loads, lines) if args[:len(prefix)] == list(prefix)]
+
+    def finish(self):
+        _, err = self.supervisor.communicate(timeout=20)
+        log = next(Path(os.environ["TMPDIR"]).glob(f"agenticket-swarm-*/{self.tid}.log")).read_text()
+        return self.supervisor.returncode, err, log
+
+    def stop(self):
+        if self.supervisor.poll() is None:
+            self.supervisor.kill()
+            self.supervisor.wait()
+        for pid in (getattr(self, "harness", None), getattr(self, "background", None)):
+            if pid and alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_herdr_session_close(base):
+    session = HerdrSession(base, "herdr close", "linger without a record", "claude")
+    try:
+        assert session.called("pane", "release-agent") == [
+            ["pane", "release-agent", "w1:p2", "--source", "agenticket", "--agent", "codex"]]
+        # A working, blocked or focused session is never closed, however long it waits.
+        for status, focused in (("working", False), ("blocked", False), ("idle", True), ("unknown", False)):
+            session.set(status, focused)
+            time.sleep(1.6)
+            assert session.supervisor.poll() is None, (status, focused)
+            assert alive(session.harness) and alive(session.background), (status, focused)
+            assert not session.called("agent", "prompt")
+        session.set("idle")
+        status, err, log = session.finish()
+        assert status == 0, err
+        reminder = (f"agenticket swarm: ticket {session.tid} is done in the ticket store, but origin/main still "
+                    "records it as missing. Publish the ticket record now as the project instructions require "
+                    f"(commit .tickets/{session.tid}.md and the matching TICKETS.md change, verify, and push), "
+                    "then stop.")
+        assert session.called("agent", "prompt") == [["agent", "prompt", "w1:p2", reminder]], (session.called("agent"), log)
+        assert f"warning: ticket {session.tid} is done in the ticket store, but origin/main still records it " \
+               "as missing" in log, log
+        assert f"warning: {session.tid} completed, but its ticket record is not published upstream" in err, err
+        assert "session claude session-claude | resume with: claude --resume session-claude" in log, log
+        assert "session closed" in log, log
+        wait_for(lambda: not alive(session.harness) and not alive(session.background),
+                 "the harness or its background tool survived the close", 5)
+    finally:
+        session.stop()
+
+
+def test_herdr_session_published(base):
+    session = HerdrSession(base, "herdr published", "linger published", "codex")
+    try:
+        session.set("done")
+        status, err, log = session.finish()
+        assert status == 0, err
+        assert not session.called("agent", "prompt")
+        assert "warning" not in log and "warning" not in err, (log, err)
+        assert "resume with: codex resume session-codex" in log, log
+        wait_for(lambda: not alive(session.harness) and not alive(session.background),
+                 "the harness or its background tool survived the close", 5)
+    finally:
+        session.stop()
+
+
+def test_herdr_session_cap(base):
+    session = HerdrSession(base, "herdr cap", "linger past the cap", "omp", AGENTICKET_SWARM_CLOSE_CAP="2")
+    try:
+        status, err, log = session.finish()
+        assert status == 0, err
+        assert "freed the slot and left the session open" in log, log
+        assert "session omp session-omp" in log, log
+        assert not session.called("agent", "prompt")
+        # 'F' leaves the session running until the harness exits on its own.
+        time.sleep(.5)
+        assert alive(session.harness) and alive(session.background)
+        os.kill(session.harness, signal.SIGTERM)
+        wait_for(lambda: not alive(session.background), "the orphaned background tool survived", 5)
+    finally:
+        session.stop()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="agenticket swarm test ") as temp:
         base = Path(temp)
@@ -790,6 +954,7 @@ if __name__ == "__main__":
         for test in (test_native_sessions, test_native_full_access, test_claude_trust, test_desktop_sessions, test_rotation,
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
+                     test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
