@@ -4540,9 +4540,49 @@ static size_t sw_model_distance(const char *a, const char *b) {
     return row[m];
 }
 
-static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
-    const char *suggestion = NULL;
+static const char sw_model_separators[] = "-_/: ";
+
+/* Prefer a component prefix, then a substring, then letters typed in order
+ * within one component (e.g. "tr" or "ta" for "terra"). */
+static size_t sw_fragment_score(const char *name, const char *fragment, size_t len) {
     size_t best = SIZE_MAX;
+    for (const char *p = name; *p; p++) {
+        bool start = p == name || strchr(sw_model_separators, p[-1]);
+        if (!strncasecmp(p, fragment, len)) {
+            if (start) return 0;
+            best = 1;
+        } else if (start && best > 2 && !strncasecmp(p, fragment, 1)) {
+            size_t matched = 1;
+            for (const char *q = p + 1; matched < len && *q && !strchr(sw_model_separators, *q); q++)
+                if (!strncasecmp(q, fragment + matched, 1)) matched++;
+            if (matched == len) best = 2;
+        }
+    }
+    return best;
+}
+
+static size_t sw_model_score(const char *query, const char *name, const char *typo_name) {
+    size_t worst = 0;
+    const char *p = query + strspn(query, sw_model_separators);
+    if (!*p) return SIZE_MAX;
+    while (*p) {
+        size_t len = strcspn(p, sw_model_separators);
+        size_t score = sw_fragment_score(name, p, len);
+        if (score == SIZE_MAX) {
+            size_t distance = sw_model_distance(query, typo_name);
+            return distance <= 1 + strlen(query)/3 ? 3 + distance : SIZE_MAX;
+        }
+        if (score > worst) worst = score;
+        p += len;
+        p += strspn(p, sw_model_separators);
+    }
+    return worst;
+}
+
+static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
+    enum { max_hits = 5 };
+    struct { const char *name; size_t score; } hits[max_hits];
+    size_t count = 0;
     for (size_t i = 0; i < names->len;) {
         const char *name = names->data + i;
         i += strlen(name) + 1;
@@ -4550,12 +4590,21 @@ static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
         const char *compare = name;
         if (!strcmp(w->name, "claude") && !strncmp(name, "claude-", 6) && strncmp(w->model, "claude-", 6))
             compare += 6;
-        size_t distance = sw_model_distance(w->model, compare);
-        if (distance < best) { best = distance; suggestion = name; }
+        size_t score = sw_model_score(w->model, name, compare);
+        if (score == SIZE_MAX) continue;
+        size_t pos = 0;
+        while (pos < count && hits[pos].score <= score && strcmp(hits[pos].name, name)) pos++;
+        if (pos == max_hits || (pos < count && !strcmp(hits[pos].name, name))) continue;
+        if (count < max_hits) count++;
+        memmove(hits + pos + 1, hits + pos, (count - pos - 1) * sizeof(*hits));
+        hits[pos].name = name;
+        hits[pos].score = score;
     }
     fprintf(stderr, "swarm: '%s' is not listed by %s for the current configuration.\n", w->model, w->name);
-    if (suggestion && best <= 1 + strlen(w->model)/3)
-        fprintf(stderr, "swarm: did you mean --%s %s%s%s?\n", w->name, suggestion, *w->level ? ":" : "", w->level);
+    if (count > 1) fprintf(stderr, "swarm: matching models:\n");
+    for (size_t i = 0; i < count; i++)
+        fprintf(stderr, "%s--%s %s%s%s%s\n", count == 1 ? "swarm: did you mean " : "  ",
+                w->name, hits[i].name, *w->level ? ":" : "", w->level, count == 1 ? "?" : "");
     return false;
 }
 

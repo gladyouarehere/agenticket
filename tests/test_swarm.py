@@ -47,7 +47,9 @@ if "--input-format" in args:
                                    "response": {"models": models}}}))
     sys.exit(0)
 if args == ["debug", "models"]:
-    print(json.dumps({"models": [{"slug": "gpt-6.2-sol"}, {"slug": "local"}]}))
+    models = ("gpt-6.2-sol", "local", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-terra",
+              "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra")
+    print(json.dumps({"models": [{"slug": m} for m in models]}))
     sys.exit(0)
 if args == ["models", "--json"]:
     print(json.dumps({"models": [{"selector": "provider/" + m, "id": m} for m in ("model:free", "m2", "m4")]}))
@@ -216,7 +218,19 @@ def test_model_preflight(base):
         assert p.returncode == 2 and message in p.stderr, p.stderr
         assert not marker.exists() and not events() and show(repo, tid)["status"] == "open"
         assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
+        return p.stderr
     rejected("did you mean --claude claude-opus-5-5:high?")
+    for query in ("terra-6.1", "t", "te", "ter", "TERRA", "tr", "ta", "6.1", "6"):
+        args = [BIN, "swarm", "3", "--herdr-desktop", "--codex", query + ":max"]
+        stderr = rejected("--codex gpt-6.1-terra:max")
+        matches = re.findall(r"--codex ([\w.-]+):max", stderr)
+        assert len(matches) == len(set(matches)) <= 5, matches
+        if query == "terra-6.1":
+            assert matches == ["gpt-6.1-terra"], matches
+        if query == "6.1":
+            assert "gpt-6.1-sol" in matches, matches
+        if query == "te":
+            assert "gpt-5.6-terra" in matches, matches
     for harness in ("codex", "omp", "pi", "agy"):
         args = [BIN, "swarm", "3", "--herdr-desktop", "--" + harness, "no-such-model"]
         rejected("'no-such-model' is not listed by " + harness)
