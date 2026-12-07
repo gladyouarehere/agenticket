@@ -1,11 +1,11 @@
 ---
 id: tk-eecfae
 type: task
-status: open
+status: done
 priority: medium
 title: Poll the ticket queue and refill free worker slots in agenticket swarm
 created_at: 2026-12-07T00:42:53Z
-updated_at: 2026-12-07T00:49:11Z
+updated_at: 2026-12-07T01:11:42Z
 created_by: maintainer
 tags: swarm
 depends_on: tk-db1a8a, tk-b29adc
@@ -20,3 +20,4 @@ Acceptance: race two supervisors against a shared cap, free a slot held by anoth
 ## Log
 - 2026-12-07T00:42:53Z [maintainer] created
 - 2026-12-07T00:49:11Z [maintainer] updated
+- 2026-12-07T01:11:42Z [maintainer] done: Implemented in 064789c. Tested capacity, competing supervisors, delayed tickets, signals and dependent work under the normal and sanitized builds.

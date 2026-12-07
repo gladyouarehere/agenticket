@@ -1,11 +1,11 @@
 ---
 id: tk-ba938b
 type: task
-status: open
+status: done
 priority: medium
 title: Set up the built-in swarm command in agenticket.c
 created_at: 2026-12-07T00:42:52Z
-updated_at: 2026-12-07T00:49:11Z
+updated_at: 2026-12-07T01:11:42Z
 created_by: maintainer
 tags: swarm
 depends_on:
@@ -18,3 +18,5 @@ Acceptance: build with the repository's strict flags and no new library or inter
 ## Log
 - 2026-12-07T00:42:52Z [maintainer] created
 - 2026-12-07T00:49:11Z [maintainer] updated
+- 2026-12-07T00:56:29Z [maintainer] claimed (ttl=2h)
+- 2026-12-07T01:11:42Z [maintainer] done: Implemented in 064789c. Verified shared store discovery from a nested linked checkout, store mismatch handling and strict C99 compilation.
