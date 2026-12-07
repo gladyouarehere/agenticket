@@ -195,6 +195,26 @@ def test_model_selection(base):
     ])
 
 
+def test_full_access(base):
+    repo = repo_at(base, "full access")
+    custom = str(base / "launcher")
+    for n in range(6):
+        ticket(repo, f"full access {n}")
+    run(repo, BIN, "swarm", "1", "--once", "--full-access=yes", status=2)
+    assert not events()
+    run(repo, BIN, "swarm", "1", "--once", "--full-access", "--codex", "--claude", "sonnet:high",
+        "--agy", "gemini", "--omp", "provider/m2", "--pi", "--worker", custom)
+    started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
+    assert sorted(started) == sorted([
+        ("codex", ["exec", "--dangerously-bypass-approvals-and-sandbox"]),
+        ("claude", ["-p", "--model", "sonnet", "--effort", "high", "--dangerously-skip-permissions"]),
+        ("agy", ["--model", "gemini", "--dangerously-skip-permissions", "-p"]),
+        ("omp", ["-p", "--model", "provider/m2", "--auto-approve"]),
+        ("pi", ["-p"]),
+        ("launcher", []),
+    ])
+
+
 def test_model_preflight(base):
     repo = repo_at(base, "model preflight")
     tid = ticket(repo, "never dispatched")
@@ -426,6 +446,21 @@ def test_native_sessions(base):
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 1
     assert show(repo, left)["status"] == "open" and not show(repo, left)["workspace_branch"]
+
+
+def test_native_full_access(base):
+    repo = repo_at(base, "native full access")
+    for i in range(2):
+        ticket(repo, f"native full {i}")
+    env = dict(os.environ, TMUX_PANE="%1")
+    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--full-access",
+            "--codex", "local", "--claude", "haiku"]
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    starts = {name: args for kind, _, name, args, _, _ in events() if kind == "start"}
+    assert starts["codex"][2:] == \
+        ["--model", "local", "--dangerously-bypass-approvals-and-sandbox"]
+    assert starts["claude"] == ["--model", "haiku", "--dangerously-skip-permissions"]
 
 
 def test_claude_trust(base):
@@ -747,8 +782,8 @@ if __name__ == "__main__":
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
-        for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
-                     test_model_selection, test_model_preflight, test_failures, test_project_git_policy,
+        for test in (test_native_sessions, test_native_full_access, test_claude_trust, test_desktop_sessions, test_rotation,
+                     test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))

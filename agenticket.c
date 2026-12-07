@@ -4050,7 +4050,7 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed, dashboard;
+    bool once, failed, dashboard, full_access;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *backend, *supervise;
@@ -4158,6 +4158,9 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
         }
         if (!strcmp(arg, "--shuffle")) {
             if (value) return false;
+        } else if (!strcmp(arg, "--full-access")) {
+            if (value) return false;
+            s->full_access = true;
         } else if (!strcmp(arg, "--once") || !strcmp(arg, "--watch")) {
             bool once = !strcmp(arg, "--once");
             if (value || (mode && once != s->once)) return false;
@@ -4660,6 +4663,15 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     if (*w->level) {
         args[n++] = codex ? "-c" : (claude || agy) ? "--effort" : "--thinking";
         args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
+    }
+    /* --full-access lifts the harness's approval prompts for this worker
+     * process only; the user's normal sessions keep their own settings. */
+    if (s->full_access) {
+        const char *bypass = codex           ? "--dangerously-bypass-approvals-and-sandbox"
+                             : claude || agy ? "--dangerously-skip-permissions"
+                             : !strcmp(w->name, "omp") ? "--auto-approve"
+                                                       : NULL;
+        if (bypass) args[n++] = bypass;
     }
     if (agy) args[n++] = s->supervise ? "-i" : "-p";
     args[n] = prompt;
@@ -5601,11 +5613,14 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--pi [MODEL[:LEVEL]]] [--claude [MODEL[:LEVEL]]]\n"
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--dir PATH]\n"
-                 "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n\n"
+                 "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
+                 "                         [--full-access]\n\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
-                 "Interactive sessions open in Herdr by default; redirected sessions use plain output.");
+                 "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
+                 "--full-access starts only these workers without approval prompts or sandbox\n"
+                 "(Codex, Claude, Antigravity, OMP), so they can test, commit and push on their own.");
             return 0;
         }
     Swarm s = {0};

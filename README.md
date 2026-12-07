@@ -45,6 +45,20 @@ agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 
 If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
 
+Add `--full-access` to start the swarm's workers without approval prompts or sandbox, so they can test, commit and push on their own. The flag applies only to the worker processes this swarm starts; your normal Codex, Claude Code and Antigravity sessions keep their own settings. Each worker then runs with your user account's full rights.
+
+```sh
+agenticket swarm 3 --codex gpt-6.2-sol:high --claude opus --full-access
+```
+
+| Harness | Flag passed to each worker |
+|---|---|
+| Codex | `--dangerously-bypass-approvals-and-sandbox` |
+| Claude Code | `--dangerously-skip-permissions` |
+| Antigravity | `--dangerously-skip-permissions` |
+| OMP | `--auto-approve` |
+| Pi, `--worker` | none |
+
 ```console
 $ agenticket swarm 3 --codex 6.2-sol:high
 swarm: codex model '6.2-sol' not found.
