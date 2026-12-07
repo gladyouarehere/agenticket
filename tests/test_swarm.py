@@ -311,6 +311,68 @@ def test_native_sessions(base):
     assert show(repo, left)["status"] == "open" and show(repo, left)["workspace_branch"]
 
 
+def test_desktop_sessions(base):
+    repo = repo_at(base, "desktop's project")
+    title = 'Choose a "trail"'
+    tid = ticket(repo, title)
+    screen = base / "desktop-window"
+    app = base / "herdr-app"
+    app.write_text(r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+window = Path(os.environ["DESKTOP_WINDOW"])
+args = sys.argv[1:]
+if not args:
+    window.touch()
+elif args == ["ls"]:
+    sys.exit(0 if window.exists() else 1)
+elif args[:2] == ["do", "space.new"]:
+    assert args[args.index("--tab") + 1] == "Supervisor"
+    os.environ["HC_TERMINAL_ID"] = "t-supervisor"
+    if os.environ.get("CLOSE_WINDOW"): window.unlink()
+    sys.exit(subprocess.call(json.loads(args[args.index("--argv") + 1])))
+elif args[:2] == ["do", "tab.new"]:
+    assert args[args.index("--space") + 1] == "swarm-space"
+    assert args[args.index("--focus") + 1] == "false"
+    assert args[args.index("--name") + 1] == 'Choose a "trail"'
+    cwd = args[args.index("--folder") + 1]
+    command = json.loads(args[args.index("--argv") + 1])
+    subprocess.run(["tmux", "new-window", "-c", cwd, *command], check=True)
+    print('{"terminal":"t-worker"}')
+else:
+    sys.exit(2)
+""")
+    core = base / "hc"
+    core.write_text(r"""#!/usr/bin/env python3
+import subprocess, sys
+args = sys.argv[1:]
+if args == ["get", "t-supervisor", "--json"]:
+    print('{"labels":{"herdr.space":"swarm-space"}}')
+elif args == ["kill", "t-worker"]:
+    pass
+elif args[0] == "run":
+    assert "--outlive-parent" in args and "--no-notify" in args
+    assert "herdr.space=swarm-space" in args and "where=Window closed" in args
+    cwd = args[args.index("--cwd") + 1]
+    sys.exit(subprocess.call(["tmux", "new-window", "-c", cwd, *args[args.index("--") + 1:]]))
+else:
+    sys.exit(2)
+""")
+    for exe in (app, core):
+        exe.chmod(0o755)
+    env = dict(os.environ, DESKTOP_WINDOW=str(screen))
+    args = [BIN, "swarm", "1", "--herdr-desktop", "--once", "--claude", "haiku"]
+    for name in (title, "Window closed"):
+        if name != title:
+            tid = ticket(repo, name)
+            env["CLOSE_WINDOW"] = "1"
+        p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
+        assert p.returncode == 0, p.stderr
+        assert show(repo, tid)["status"] == "done"
+        assert (repo / name).read_text() == "Use the revised title"
+    run(repo, BIN, "swarm", "1", "--herdr-desktop", "--tmux", status=2)
+
+
 def test_terminal_helpers(base):
     repo = repo_at(base, "terminal with 'quotes'")
     tid = ticket(repo, "terminal job")
@@ -498,7 +560,7 @@ if __name__ == "__main__":
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
-        for test in (test_native_sessions, test_rotation, test_model_selection, test_failures, test_merge_conflict,
+        for test in (test_native_sessions, test_desktop_sessions, test_rotation, test_model_selection, test_failures, test_merge_conflict,
                      test_completion_reports, test_store_and_wait_states, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))

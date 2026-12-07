@@ -3980,7 +3980,7 @@ static void sw_exec(const char *cwd, const char *const *args) {
 
 /* Pass argv directly. Capture stdout byte-for-byte, including NUL-delimited
  * Git paths. Diagnostics inherit the worker log or the supervisor terminal. */
-static int sw_run(const char *cwd, const char *const *args, StrBuf *out) {
+static int sw_run_io(const char *cwd, const char *const *args, StrBuf *out, bool quiet) {
     int fd[2];
     if (pipe(fd)) {
         perror("swarm pipe");
@@ -3989,8 +3989,9 @@ static int sw_run(const char *cwd, const char *const *args, StrBuf *out) {
     pid_t pid = fork();
     if (pid == 0) {
         close(fd[0]);
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd < 0 || dup2(nullfd, 0) < 0 || dup2(fd[1], 1) < 0) _exit(126);
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd < 0 || dup2(nullfd, 0) < 0 || dup2(fd[1], 1) < 0 ||
+            (quiet && dup2(nullfd, 2) < 0)) _exit(126);
         close(nullfd);
         close(fd[1]);
         sw_exec(cwd, args);
@@ -4013,6 +4014,10 @@ static int sw_run(const char *cwd, const char *const *args, StrBuf *out) {
 }
 
 #define SW_ARGS(...) ((const char *const[]){__VA_ARGS__, NULL})
+static int sw_run(const char *cwd, const char *const *args, StrBuf *out) {
+    return sw_run_io(cwd, args, out, false);
+}
+
 #define SW_RUN(cwd, ...) sw_run(cwd, SW_ARGS(__VA_ARGS__), NULL)
 
 static char *sw_output(const char *cwd, const char *const *args) {
@@ -4043,7 +4048,7 @@ typedef struct {
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
-    const char *waiting;
+    const char *waiting, *desktop_space;
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
     size_t nworkers, rotation;
@@ -4149,7 +4154,8 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
             if (value || (mode && once != s->once)) return false;
             s->once = once;
             mode = true;
-        } else if (!strcmp(arg, "--tmux") || !strcmp(arg, "--plain") || !strcmp(arg, "--herdr")) {
+        } else if (!strcmp(arg, "--tmux") || !strcmp(arg, "--plain") || !strcmp(arg, "--herdr") ||
+                   !strcmp(arg, "--herdr-desktop")) {
             if (value || (s->backend && strcmp(s->backend, arg + 2))) return false;
             s->backend = arg + 2;
         } else if (!strcmp(arg, "--note") || !strcmp(arg, "--dir") || !strcmp(arg, "--supervise") ||
@@ -4163,7 +4169,7 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
             else if (!strcmp(arg, "--dir"))
                 *dir = value;
             else if (!strcmp(arg, "--supervise")) {
-                if (strcmp(value, "tmux") && strcmp(value, "herdr")) return false;
+                if (strcmp(value, "tmux") && strcmp(value, "herdr") && strcmp(value, "herdr-desktop")) return false;
                 s->supervise = value;
             } else {
                 char *name = sw_keep(strdup(value));
@@ -4554,10 +4560,68 @@ static const char *sw_herdr(const char *session, const char *const *params) {
 
 static int sw_clip(StrBuf *out, const char *text, int width);
 
-static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, const char *socket_path) {
+static const char *sw_json_argv(const char *const *args) {
+    StrBuf b = {0};
+    sb_append_char(&b, '[');
+    for (size_t i = 0; args[i]; i++) {
+        if (i) sb_append_char(&b, ',');
+        sb_append_json_str(&b, args[i]);
+    }
+    sb_append_char(&b, ']');
+    return sw_keep(b.data);
+}
+
+static bool sw_desktop_open(void) {
+    return !sw_run_io(NULL, SW_ARGS("herdr-app", "ls"), NULL, true);
+}
+
+static bool sw_desktop_ready(void) {
+    if (sw_desktop_open()) return true;
+    pid_t pid = fork();
+    if (pid < 0) { perror("herdr-app"); return false; }
+    if (!pid) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd < 0 || setsid() < 0) _exit(1);
+        for (int i = 0; i < 3; i++)
+            if (dup2(fd, i) < 0) _exit(1);
+        close(fd);
+        sw_exec(NULL, SW_ARGS("herdr-app"));
+    }
+    for (int i = 0; i < 100; i++) {
+        if (sw_desktop_open()) return true;
+        int status;
+        if (pid > 0 && waitpid(pid, &status, WNOHANG) == pid) {
+            if (status) break;
+            pid = -1; /* A launcher may hand off the window. */
+        }
+        sw_pause(100);
+    }
+    fprintf(stderr, "swarm: could not open Herdr Desktop; start herdr-app in your graphical session\n");
+    return false;
+}
+
+static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, const char *socket_path,
+                           const char **desktop_terminal) {
     StrBuf caption = {0};
     sw_clip(&caption, j->ticket->title, 26);
     const char *title = caption.data ? sw_keep(caption.data) : j->ticket->id;
+    if (s->desktop_space) {
+        const char *agent = strchr(w->name, '/') ? "worker" : w->name;
+        const char *const *args = SW_ARGS(s->cli, "swarm", "--desktop-worker", socket_path, agent);
+        if (sw_desktop_open()) {
+            const char *reply = sw_output(NULL, SW_ARGS("herdr-app", "do", "tab.new", "--space", s->desktop_space,
+                    "--focus", "false", "--name", title, "--folder", j->tree, "--argv", sw_json_argv(args)));
+            const char *value = sw_member(reply, "terminal");
+            JsonParser jp = {value};
+            *desktop_terminal = value ? sw_string(&jp) : NULL;
+            return *desktop_terminal && **desktop_terminal;
+        }
+        /* The core keeps dispatching while the desktop window is closed.
+         * Its space label makes this terminal visible when the window reopens. */
+        return !SW_RUN(NULL, "hc", "run", "--bg", "--outlive-parent", "--no-notify", "--cwd", j->tree,
+                       "--label", sw_fmt("herdr.space=%s", s->desktop_space), "--label", sw_fmt("where=%s", title),
+                       "--", args[0], args[1], args[2], args[3], args[4]);
+    }
     if (!strcmp(s->supervise, "tmux")) {
         const char *pane = getenv("TMUX_PANE");
         if (!pane) return false;
@@ -4625,10 +4689,11 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
     char dir[] = "/tmp/agenticket-pane-XXXXXX";
     if (!mkdtemp(dir)) { perror("swarm pane directory"); return 1; }
     char *path = sw_fmt("%s/control", dir);
+    const char *desktop_terminal = NULL;
     int listener = sw_pane_socket(path, true);
     int fd = -1;
     if (listener >= 0) {
-        if (sw_open_worker(s, j, w, path) && sw_readable(listener, 20000) > 0) {
+        if (sw_open_worker(s, j, w, path, &desktop_terminal) && sw_readable(listener, 20000) > 0) {
             do { fd = accept(listener, NULL, NULL); } while (fd < 0 && errno == EINTR);
         }
         close(listener);
@@ -4636,6 +4701,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
     unlink(path);
     rmdir(dir);
     if (fd < 0) {
+        if (desktop_terminal && *desktop_terminal) SW_RUN(NULL, "hc", "kill", desktop_terminal);
         fprintf(stderr, "swarm: could not start the interactive worker pane\n");
         return 1;
     }
@@ -4679,6 +4745,8 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
         }
     }
     close(fd);
+    /* Desktop-created tabs return to a shell when their command exits. */
+    if (desktop_terminal) sw_run_io(NULL, SW_ARGS("hc", "kill", desktop_terminal), NULL, true);
     if (result) fprintf(stderr, "swarm: interactive worker disconnected or exited unsuccessfully\n");
     return result;
 }
@@ -4686,7 +4754,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
 static volatile sig_atomic_t sw_pane_stopped;
 static void sw_pane_stop(int sig) { sw_pane_stopped = sig; }
 
-static int sw_pane_worker(const char *path) {
+static int sw_pane_worker(const char *path, const char *desktop_agent) {
     if (!isatty(0) || !isatty(1) || !isatty(2)) {
         fprintf(stderr, "swarm: worker requires an interactive terminal\n");
         return 1;
@@ -4708,6 +4776,13 @@ static int sw_pane_worker(const char *path) {
     if (n < 4 || setenv("AGENTICKET_DIR", fields[0], 1) || setenv("PATH", fields[1], 1)) {
         close(fd);
         return 1;
+    }
+
+    if (desktop_agent) {
+        /* Publish initial sidebar state. The harness can report its own next state. */
+        if (strspn(desktop_agent, "abcdefghijklmnopqrstuvwxyz") != strlen(desktop_agent)) desktop_agent = "worker";
+        fprintf(stdout, "\033]7501;state=working:app=%s\033\\", desktop_agent);
+        fflush(stdout);
     }
 
     struct sigaction action = {0};
@@ -4762,7 +4837,12 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     bool tmux = !strcmp(s->backend, "tmux");
     const char *context = getenv(tmux ? "TMUX" : "HERDR_ENV");
     bool inside = context && (tmux ? *context != 0 : !strcmp(context, "1"));
-    if (!sw_executable(s->backend) || (!inside && !(isatty(0) && isatty(1)))) {
+    bool desktop = !strcmp(s->backend, "herdr-desktop");
+    if (desktop && (!sw_executable("herdr-app") || !sw_executable("hc"))) {
+        fprintf(stderr, "swarm: --herdr-desktop requires herdr-app and hc on PATH\n");
+        return 1;
+    }
+    if (!desktop && (!sw_executable(s->backend) || (!inside && !(isatty(0) && isatty(1))))) {
         fprintf(stderr,
                 "swarm: %s requires its executable and an interactive terminal; use --plain to run here\n",
                 s->backend);
@@ -4792,9 +4872,12 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     sw_quote(&cmd, cwd);
     sb_append(&cmd, " || exit 1\nexec");
     const char *prefix[] = {"env", sw_fmt("PATH=%s", path ? path : "/bin:/usr/bin"),
-                            sw_fmt("AGENTICKET_DIR=%s", s->store), s->cli, "swarm"};
-    for (size_t i = 0; i < sizeof(prefix) / sizeof(prefix[0]); i++)
-        sw_quote(&cmd, prefix[i]);
+                            sw_fmt("AGENTICKET_DIR=%s", s->store), NULL};
+    for (size_t i = 0; prefix[i]; i++) sw_quote(&cmd, prefix[i]);
+    const char *app_home = getenv("HERDR_APP_HOME");
+    if (desktop && app_home && *app_home) sw_quote(&cmd, sw_fmt("HERDR_APP_HOME=%s", app_home));
+    sw_quote(&cmd, s->cli);
+    sw_quote(&cmd, "swarm");
     for (int i = 0; i < argc; i++)
         sw_quote(&cmd, argv[i]);
     sw_quote(&cmd, "--supervise");
@@ -4809,6 +4892,14 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
         return 1;
     }
 
+    if (desktop) {
+        if (sw_desktop_ready() &&
+            !SW_RUN(NULL, "herdr-app", "do", "space.new", "--name", sw_fmt("Swarm · %s", sw_basename(s->root)),
+                    "--folder", s->root, "--tab", "Supervisor", "--argv", sw_json_argv(SW_ARGS("/bin/sh", script))))
+            return 0;
+        unlink(script);
+        return 1;
+    }
     if (tmux) {
         if (inside) {
             if (!SW_RUN(NULL, "tmux", "new-session", "-d", "-s", name, "-n", "Supervisor", "-c", s->root,
@@ -5261,6 +5352,17 @@ static bool sw_scan(Swarm *s) {
 }
 
 static int sw_dispatch(Swarm *s) {
+    if (s->supervise && !strcmp(s->supervise, "herdr-desktop")) {
+        const char *id = getenv("HC_TERMINAL_ID");
+        const char *terminal = id && *id ? sw_output(NULL, SW_ARGS("hc", "get", id, "--json")) : NULL;
+        const char *value = sw_member(sw_member(terminal, "labels"), "herdr.space");
+        JsonParser jp = {value};
+        s->desktop_space = value ? sw_string(&jp) : NULL;
+        if (!s->desktop_space || !*s->desktop_space) {
+            fprintf(stderr, "swarm: could not identify the Supervisor's Herdr Desktop space\n");
+            return 1;
+        }
+    }
     struct sigaction action = {0};
     action.sa_handler = sw_interrupt;
     sigemptyset(&action.sa_mask);
@@ -5326,13 +5428,14 @@ static char *sw_resolve_store(const char *path) {
 }
 
 static int cmd_swarm(const char *program, const char *dir, int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[0], "--pane-worker")) return sw_pane_worker(argv[1]);
+    if (argc == 2 && !strcmp(argv[0], "--pane-worker")) return sw_pane_worker(argv[1], NULL);
+    if (argc == 3 && !strcmp(argv[0], "--desktop-worker")) return sw_pane_worker(argv[1], argv[2]);
     for (int i = 0; i < argc; i++)
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             puts("Usage: agenticket swarm N [--codex [MODEL[:LEVEL]]] [--omp [MODEL[:LEVEL]]]\n"
                  "                         [--pi [MODEL[:LEVEL]]] [--claude [MODEL[:LEVEL]]]\n"
                  "                         [--worker PATH[:MODEL]] [--note TEXT] [--dir PATH]\n"
-                 "                         [--herdr | --tmux | --plain] [--once]\n\n"
+                 "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n\n"
                  "Keep up to N tickets in progress. Repeat harness flags to mix models.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"

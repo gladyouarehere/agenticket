@@ -3,18 +3,21 @@
 set -eu
 
 usage() {
-    echo 'Usage: tests/test_ui_swarm.sh [--herdr | --tmux]'
+    echo 'Usage: tests/test_ui_swarm.sh [--herdr | --herdr-desktop | --tmux]'
     echo 'Opens a live dashboard with two Claude Haiku workers and four sample tickets.'
     echo 'Uses your configured Claude account. The temporary repository and logs are kept.'
 }
 
 case "$#:${1:-}" in
     0:|1:--herdr) backend=herdr ;;
+    1:--herdr-desktop) backend=herdr-desktop ;;
     1:--tmux) backend=tmux ;;
     1:--help|1:-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
-for tool in git make claude "$backend"; do
+set -- "$backend"
+if [ "$backend" = herdr-desktop ]; then set -- herdr-app hc; fi
+for tool in git make claude "$@"; do
     command -v "$tool" >/dev/null || { echo "Missing executable: $tool" >&2; exit 1; }
 done
 
