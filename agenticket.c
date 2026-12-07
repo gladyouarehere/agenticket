@@ -4376,51 +4376,94 @@ static bool sw_integrate(Swarm *s, const SwAssignment *j) {
            !SW_RUN(s->root, "git", "branch", "-d", j->branch);
 }
 
-static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
-    const Ticket *t = j->ticket;
-    StrBuf note = {0};
-    if (t->handoff_reason[0]) ticket_last_note(t, &note);
-    const char *prompt = sw_fmt(
-        "Implement only ticket %s in this linked Git worktree. Follow the project instructions "
-        "for implementation and tests. Agenticket owns the lease and handles commits, integration "
-        "and closing the ticket. Leave your edits in this worktree. Do not claim or dispatch other "
-        "tickets, change branches, commit, push or edit the ticket store. Run the relevant tests. "
-        "Only after completing the task, write %s in the worktree root as a JSON object "
-        "with \"summary\" (what you did and verified) and \"files\" (the exact repository-relative "
-        "file paths to commit, including deletions). An empty list is valid for verified no-change work. "
-        "If blocked, explain in your output and exit without the result file.\n\nTitle: %s\n\n%s%s%s%s%s",
-        t->id, j->result, t->title, t->body.data ? t->body.data : "",
-        note.len ? "\n\nPrevious handoff: " : "", note.len ? note.data : "",
-        s->note ? "\n\nAdditional user instruction: " : "", s->note ? s->note : "");
-    sb_free(&note);
-    const char *args[12] = {w->binary};
-    int n = 1;
-    bool codex = !strcmp(w->name, "codex");
-    if (codex) {
-        args[n++] = "exec";
-        args[n++] = "--sandbox";
-        args[n++] = "workspace-write";
-    } else if (!strchr(w->name, '/'))
-        args[n++] = "-p";
-    if (*w->model) {
-        args[n++] = "--model";
-        args[n++] = w->model;
+/* Find a member at the current object level, skipping nested JSON values. */
+static const char *sw_member(const char *object, const char *name) {
+    if (!object) return NULL;
+    JsonParser jp = {object};
+    if (!sw_char(&jp, '{')) return NULL;
+    do {
+        char *key = sw_string(&jp);
+        if (!key || !sw_char(&jp, ':')) return NULL;
+        jp_skip_ws(&jp);
+        if (!strcmp(key, name)) return jp.p;
+        if (!jp_skip_value(&jp, 0)) return NULL;
+    } while (sw_char(&jp, ','));
+    return NULL;
+}
+
+static const char *sw_json_string(const char *object, const char *key) {
+    const char *value = sw_member(object, key);
+    if (!value) return "";
+    JsonParser jp = {value};
+    const char *str = sw_string(&jp);
+    return str ? str : "";
+}
+
+/* Render public Claude messages and tool calls as they arrive. Keep protocol
+ * metadata and private reasoning out of the human-readable worker log. */
+static void sw_activity_line(const char *label, const char *value) {
+    fputs(label, stdout);
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+        putchar((*p < 32 && *p != '\n' && *p != '\t') || *p == 127 ? ' ' : *p);
+    putchar('\n');
+}
+
+static void sw_claude_event(const char *line) {
+    const char *type = sw_json_string(line, "type");
+    if (!*type) {
+        if (line[strspn(line, " \t")] == '{') return;
+        sw_activity_line("", line);
+        return;
     }
-    if (*w->level) {
-        args[n++] = codex ? "-c" : !strcmp(w->name, "claude") ? "--effort" : "--thinking";
-        args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
+    if (!strcmp(type, "result")) {
+        const char *error = sw_member(line, "is_error");
+        if (error && !strncmp(error, "true", 4))
+            sw_activity_line("Claude error: ", sw_json_string(line, "result"));
+        return;
     }
-    args[n] = prompt;
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (setpgid(0, 0)) _exit(126);
-        sw_exec(j->tree, args);
+    if (strcmp(type, "assistant")) return;
+    const char *content = sw_member(sw_member(line, "message"), "content");
+    if (!content) return;
+    JsonParser jp = {content};
+    if (!sw_char(&jp, '[')) return;
+    do {
+        const char *block = jp.p;
+        if (!jp_skip_value(&jp, 0)) break;
+        const char *kind = sw_json_string(block, "type");
+        if (!strcmp(kind, "text")) {
+            sw_activity_line("", sw_json_string(block, "text"));
+        } else if (!strcmp(kind, "tool_use")) {
+            const char *name = sw_json_string(block, "name");
+            const char *input = sw_member(block, "input");
+            const char *detail = sw_json_string(input, "description");
+            if (!*detail) detail = sw_json_string(input, "file_path");
+            if (!*detail) detail = sw_json_string(input, "command");
+            if (!*detail) detail = sw_json_string(input, "pattern");
+            sw_activity_line(sw_fmt("%s%s", name, *detail ? "  " : ""), detail);
+        }
+    } while (sw_char(&jp, ','));
+}
+
+static int sw_stream_claude(int fd) {
+    FILE *stream = fdopen(fd, "r");
+    if (!stream) return 1;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    while ((len = getline(&line, &cap, stream)) >= 0) {
+        SwAlloc *mark = sw_allocations;
+        if (len && line[len-1] == '\n') line[len-1] = 0;
+        sw_claude_event(line);
+        fflush(stdout);
+        sw_clear(mark);
     }
-    if (pid < 0) {
-        perror("swarm fork");
-        return 1;
-    }
-    (void)setpgid(pid, pid);
+    free(line);
+    bool ok = !ferror(stream) && !ferror(stdout);
+    fclose(stream);
+    return ok ? 0 : 1;
+}
+
+static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     time_t renew = time(NULL) + 60;
     for (;;) {
         int status;
@@ -4443,6 +4486,92 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
         }
         sw_pause(200);
     }
+}
+
+static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
+    const Ticket *t = j->ticket;
+    StrBuf note = {0};
+    if (t->handoff_reason[0]) ticket_last_note(t, &note);
+    const char *prompt = sw_fmt(
+        "Implement only ticket %s in this linked Git worktree. Follow the project instructions "
+        "for implementation and tests. Agenticket owns the lease and handles commits, integration "
+        "and closing the ticket. Leave your edits in this worktree. Do not claim or dispatch other "
+        "tickets, change branches, commit, push or edit the ticket store. Run the relevant tests. "
+        "Only after completing the task, write %s in the worktree root as a JSON object "
+        "with \"summary\" (what you did and verified) and \"files\" (the exact repository-relative "
+        "file paths to commit, including deletions). An empty list is valid for verified no-change work. "
+        "If blocked, explain in your output and exit without the result file.\n\nTitle: %s\n\n%s%s%s%s%s",
+        t->id, j->result, t->title, t->body.data ? t->body.data : "",
+        note.len ? "\n\nPrevious handoff: " : "", note.len ? note.data : "",
+        s->note ? "\n\nAdditional user instruction: " : "", s->note ? s->note : "");
+    sb_free(&note);
+    const char *args[16] = {w->binary};
+    int n = 1;
+    bool codex = !strcmp(w->name, "codex");
+    if (codex) {
+        args[n++] = "exec";
+        args[n++] = "--sandbox";
+        args[n++] = "workspace-write";
+    } else if (!strchr(w->name, '/'))
+        args[n++] = "-p";
+    if (*w->model) {
+        args[n++] = "--model";
+        args[n++] = w->model;
+    }
+    if (*w->level) {
+        args[n++] = codex ? "-c" : !strcmp(w->name, "claude") ? "--effort" : "--thinking";
+        args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
+    }
+    bool stream = s->supervise && !strcmp(w->name, "claude");
+    int channel[2];
+    pid_t formatter = -1;
+    if (stream) {
+        args[n++] = "--verbose";
+        args[n++] = "--output-format";
+        args[n++] = "stream-json";
+        if (pipe(channel)) { perror("swarm activity pipe"); return 1; }
+        formatter = fork();
+        if (!formatter) {
+            close(channel[1]);
+            _exit(sw_stream_claude(channel[0]));
+        }
+        close(channel[0]);
+        if (formatter < 0) { close(channel[1]); perror("swarm activity fork"); return 1; }
+    }
+    args[n] = prompt;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setpgid(0, 0)) _exit(126);
+        if (stream) {
+            if (dup2(channel[1], STDOUT_FILENO) < 0) _exit(126);
+            close(channel[1]);
+        }
+        sw_exec(j->tree, args);
+    }
+    if (stream) close(channel[1]);
+    if (pid < 0) {
+        if (formatter > 0) sw_wait(formatter);
+        perror("swarm fork");
+        return 1;
+    }
+    (void)setpgid(pid, pid);
+    int result = sw_monitor_harness(pid, t, s);
+    if (formatter > 0) {
+        /* A background tool can inherit stdout beyond the harness lifetime. */
+        for (int i = 0; i < 50; i++) {
+            int status;
+            pid_t ended = waitpid(formatter, &status, WNOHANG);
+            if (ended == formatter) {
+                if (status) fprintf(stderr, "swarm: activity log ended early\n");
+                return result;
+            }
+            if (ended < 0 && errno != EINTR) return result;
+            sw_pause(100);
+        }
+        kill(formatter, SIGTERM);
+        sw_wait(formatter);
+    }
+    return result;
 }
 
 static int sw_repo_lock(Swarm *s, const Ticket *t) {
@@ -4508,21 +4637,6 @@ static const char *sw_command(const char *const *args) {
     return sw_keep(b.data);
 }
 
-/* Find a member at the current object level, skipping nested JSON values. */
-static const char *sw_member(const char *object, const char *name) {
-    if (!object) return NULL;
-    JsonParser jp = {object};
-    if (!sw_char(&jp, '{')) return NULL;
-    do {
-        char *key = sw_string(&jp);
-        if (!key || !sw_char(&jp, ':')) return NULL;
-        jp_skip_ws(&jp);
-        if (!strcmp(key, name)) return jp.p;
-        if (!jp_skip_value(&jp, 0)) return NULL;
-    } while (sw_char(&jp, ','));
-    return NULL;
-}
-
 static char *sw_herdr_id(const char *response, const char *object, const char *field) {
     const char *value = sw_member(sw_member(sw_member(response, "result"), object), field);
     if (!value) return NULL;
@@ -4544,7 +4658,7 @@ static const char *sw_herdr(const char *session, const char *const *params) {
 
 static int sw_clip(StrBuf *out, const char *text, int width);
 
-static bool sw_view(Swarm *s, const SwAssignment *j, pid_t pid) {
+static bool sw_view(Swarm *s, const SwAssignment *j, const SwWorker *w, pid_t pid) {
     StrBuf caption = {0};
     sw_clip(&caption, j->ticket->title, 26);
     const char *title = caption.data ? sw_keep(caption.data) : j->ticket->id;
@@ -4565,7 +4679,8 @@ static bool sw_view(Swarm *s, const SwAssignment *j, pid_t pid) {
     return pane &&
            sw_herdr(NULL,
                     SW_ARGS("pane", "run", pane,
-                            sw_command(SW_ARGS("exec", s->cli, "swarm", "--follow-log", j->log, number))));
+                            sw_command(SW_ARGS("exec", s->cli, "swarm", "--herdr-worker", j->log, number,
+                                               sw_basename(w->name), w->display, title))));
 }
 
 static int sw_follow(const char *path, const char *number) {
@@ -4597,6 +4712,32 @@ static int sw_follow(const char *path, const char *number) {
         clearerr(f);
     }
     return fclose(f) != 0;
+}
+
+/* The log viewer owns its own sidebar entry for as long as its pane exists.
+ * This also works when an assigned worker outlives the supervisor. */
+static int sw_herdr_worker(char **args) {
+    const char *pane = getenv("HERDR_PANE_ID");
+    const char *agent = args[2], *display = args[3], *title = args[4];
+    if (isatty(STDOUT_FILENO) && getenv("TERM") && strcmp(getenv("TERM"), "dumb")) {
+        fputs("\033[H\033[2J", stdout);
+        sw_activity_line("", title);
+        sw_activity_line("", display);
+        putchar('\n');
+        fflush(stdout);
+    }
+    bool registered = pane && sw_herdr(NULL, SW_ARGS("pane", "report-agent", pane, "--source", "agenticket",
+                                "--agent", agent, "--state", "working", "--message", title));
+    if (registered) {
+        sw_herdr(NULL, SW_ARGS("pane", "report-metadata", pane, "--source", "agenticket", "--agent", agent,
+                              "--display-agent", display, "--title", title));
+    } else {
+        fprintf(stderr, "swarm: Herdr sidebar registration failed; showing the worker log here\n");
+    }
+    int rc = sw_follow(args[0], args[1]);
+    if (registered)
+        sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent", agent));
+    return rc;
 }
 
 static int sw_terminal(Swarm *s, int argc, char **argv) {
@@ -4790,7 +4931,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     job->pid = pid;
     job->label = w->display;
     if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
-    if (s->supervise && !sw_view(s, &j, pid))
+    if (s->supervise && !sw_view(s, &j, w, pid))
         sw_event(s, "could not open log window; %s continues", t->id);
     return true;
 }
@@ -5170,6 +5311,7 @@ static char *sw_resolve_store(const char *path) {
 }
 
 static int cmd_swarm(const char *program, const char *dir, int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[0], "--herdr-worker")) return sw_herdr_worker(argv + 1);
     for (int i = 0; i < argc; i++)
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             puts("Usage: agenticket swarm N [--codex [MODEL[:LEVEL]]] [--omp [MODEL[:LEVEL]]]\n"

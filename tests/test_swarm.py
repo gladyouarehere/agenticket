@@ -49,6 +49,11 @@ def emit(kind):
 
 assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
+if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") + 1] == "stream-json":
+    print(json.dumps({"type":"assistant", "message":{"content":[
+        {"type":"thinking", "thinking":"internal-fixture"},
+        {"type":"text", "text":"Checking the input."},
+        {"type":"tool_use", "name":"Read", "input":{"file_path":"trails.csv"}}]}}), flush=True)
 if title.startswith("hang"):
     deadline = time.monotonic() + 15
     while not (events.parent / "finish-worker").exists():
@@ -255,6 +260,7 @@ case "$1 $2" in
     if test -f "$MOCK_HERDR_BAD"; then echo '{}'; else
         echo '{"result":{"tab":{"tab_id":"tab"},"root_pane":{"pane_id":"supervisor"}}}'
     fi ;;
+ 'pane report-agent'|'pane report-metadata'|'pane release-agent') echo "$*" >> "$SIDEBAR_CALLS" ;;
 'tab rename') test "$3" = tab ;;
 'pane run') test "$3" = supervisor && /bin/sh -c "$4" ;;
 'tab create') exit 1 ;; # Even a failed log tab must leave the assignment running.
@@ -267,6 +273,21 @@ esac
     env = dict(os.environ, HERDR_ENV="1", HERDR_WORKSPACE_ID="workspace", MOCK_HERDR_BAD=str(bad))
     env["expected hint"] = note
     args = [BIN, "swarm", "1", "--herdr", "--once", "--note", note]
+    # The log pane registers itself and releases its entry on completion.
+    env["HERDR_PANE_ID"] = "demo:worker"
+    calls = base / "sidebar-calls"
+    env["SIDEBAR_CALLS"] = str(calls)
+    finished_log = base / "finished.log"
+    finished_log.write_text("worker activity")
+    finished_log.with_suffix(".finished").touch()
+    sidebar = [BIN, "swarm", "--herdr-worker", str(finished_log), str(os.getpid()),
+               "claude", "Haiku 5.5", "Count the trails"]
+    p = subprocess.run(sidebar, env=env, capture_output=True, text=True, timeout=5)
+    assert p.returncode == 0 and p.stdout == "worker activity"
+    actions = calls.read_text().splitlines()
+    assert len(actions) == 3 and "report-agent demo:worker" in actions[0]
+    assert "--state working" in actions[0] and "--title Count the trails" in actions[1]
+    assert "--display-agent Haiku 5.5" in actions[1] and "release-agent demo:worker" in actions[2]
     bad.touch()
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
     assert p.returncode == 1 and show(repo, tid)["status"] == "open"
@@ -321,6 +342,13 @@ def test_live_dashboard(base):
         assert local not in rows and queued not in rows and "0 failed" not in view
         assert re.search(r"hang dashboard +\d+s +Haiku 5\.5", view), view
         assert "/tmp/" not in view and "assigned to" not in view
+        logfile = next(base.glob("agenticket-swarm-*/" + local + ".log"))
+        deadline = time.monotonic() + 5
+        while "Read  trails.csv" not in logfile.read_text() and time.monotonic() < deadline:
+            time.sleep(.05)
+        activity = logfile.read_text()
+        assert "Checking the input." in activity and "Read  trails.csv" in activity
+        assert "internal-fixture" not in activity
         resize(9, 32)
         view = frame("Running  2/2", "Blocked", "Ctrl-C")
         assert local not in view and queued not in view
