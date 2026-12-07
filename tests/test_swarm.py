@@ -65,22 +65,25 @@ if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
     assert directory == os.environ["EXPECTED_PROFILE"]
     config = json.loads((Path(directory) / ".claude.json").read_text())
     assert config["projects"][os.environ["EXPECTED_PROJECT"]]["hasTrustDialogAccepted"]
-tid = re.search(r"Ticket (tk-[a-f0-9]+) has already been claimed", prompt)[1]
+tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", prompt.splitlines()[0])[1]
+hint = os.environ.get("expected hint")
+assert prompt == f"Work on ticket {tid}." + ("\n\n" + hint if hint else "")
 cli = os.environ["AGENTICKET_CLI"]
 token = os.environ["AGENTICKET_CLAIM_TOKEN"]
 assert token not in prompt
 project = Path(os.environ["AGENTICKET_DIR"]).parent
-title = prompt.split("Title: ", 1)[1].splitlines()[0]
+title = json.loads(subprocess.check_output([cli, "show", tid, "--json"]))["title"]
 events = Path(os.environ["EVENTS"])
 def emit(kind):
     with events.open("a") as f:
         print(json.dumps([kind, tid, Path(sys.argv[0]).name, sys.argv[1:-1],
                           str(Path.cwd()), os.getpid()]), file=f)
 
-if "Inspect the previous handoff" in prompt:
-    subprocess.run([cli, "release", tid, "--token", token, "--note", "Handoff requires coordination"], check=True)
-    sys.exit(0)
-assert Path.cwd().name == tid and not Path(".tickets").exists()
+if "EXPECTED_TREE" in os.environ:
+    assert Path.cwd() == Path(os.environ["EXPECTED_TREE"])
+    assert Path("unfinished").read_text() == "keep my edits"
+else:
+    assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
 reply = title
 if os.isatty(0):
@@ -97,8 +100,6 @@ if title.startswith("hang"):
         time.sleep(0.05)
 if title == "needs predecessor":
     assert Path("first").read_text() == "first"
-if "expected hint" in os.environ:
-    assert os.environ["expected hint"] in prompt
 name = "shared" if title.startswith("conflict") else title
 Path(name).write_text(reply)
 time.sleep(0.35)
@@ -269,10 +270,13 @@ def test_failures(base):
     for tid in bad:
         info = show(repo, tid)
         assert info["status"] == "open" and info["workspace_branch"]
+        assert any(info["workspace_branch"] in line and tid + ".log" in line for line in info["log"])
         assert not (repo / info["title"]).exists()
     previous = events()
     run(repo, BIN, "swarm", "2", "--once", status=1)
-    assert events() == previous  # The worker released the old handoffs without editing them.
+    retries = [e for e in events()[len(previous):] if e[0] == "start"]
+    assert sorted(e[1] for e in retries) == sorted(bad)
+    assert all(Path(e[4]) == worker_tree(e[1]) for e in retries)
     run(repo, BIN, "swarm", "0", status=2)
     run(repo, BIN, "swarm", "1", "--worker", "unknown", status=2)
 
@@ -332,6 +336,42 @@ def test_store_and_wait_states(base):
     assert (worker_tree(dependent) / "dependent").is_file() and not (repo / "dependent").exists()
     run(other, "git", "switch", "--detach")
     run(other, BIN, "swarm", "1", "--once", status=1)
+
+
+def test_resume_registered_worktree(base):
+    repo = repo_at(base, "resume project")
+    tree = base / "manually registered checkout"
+    branch = "topic/part-one"
+    run(repo, "git", "worktree", "add", "-qb", branch, str(tree))
+    tid = ticket(repo, "continue implementation")
+    token = json.loads(run(repo, BIN, "claim", tid, "--json"))["claim_token"]
+    run(tree, BIN, "workspace", tid, "--token", token)
+    run(tree, BIN, "release", tid, "--token", token, "--note", "Review unfinished first")
+    (tree / "unfinished").write_text("keep my edits")
+    env = dict(os.environ, EXPECTED_TREE=str(tree), TMUX_PANE="%1")
+    subprocess.run([BIN, "swarm", "1", "--supervise", "tmux", "--once"], cwd=repo,
+                   env=env, capture_output=True, check=True, timeout=30)
+    assert show(repo, tid)["status"] == "done"
+    assert run(tree, "git", "branch", "--show-current").strip() == branch
+    assert (tree / "continue implementation").read_text() == "Use the revised title"
+
+
+def test_resume_branch_without_checkout(base):
+    repo = repo_at(base, "resume branch")
+    tree = base / "old checkout"
+    branch = "manual/saved"
+    run(repo, "git", "worktree", "add", "-qb", branch, str(tree))
+    (tree / "first").write_text("first")
+    run(tree, "git", "add", "first")
+    run(tree, "git", "commit", "-qm", "Save earlier work")
+    tid = ticket(repo, "needs predecessor")
+    token = json.loads(run(repo, BIN, "claim", tid, "--json"))["claim_token"]
+    run(tree, BIN, "workspace", tid, "--token", token)
+    run(tree, BIN, "release", tid, "--token", token, "--note", "Implementation committed")
+    run(repo, "git", "worktree", "remove", str(tree))
+    run(repo, BIN, "swarm", "1", "--plain", "--once")
+    assert show(repo, tid)["status"] == "done"
+    assert run(worker_tree(tid), "git", "branch", "--show-current").strip() == branch
 
 
 def test_release_worktree(base):
@@ -764,7 +804,7 @@ if __name__ == "__main__":
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
                      test_model_selection, test_model_preflight, test_failures, test_project_git_policy,
-                     test_store_and_wait_states, test_release_worktree, test_default_upstream, test_terminal_helpers,
+                     test_store_and_wait_states, test_resume_registered_worktree, test_resume_branch_without_checkout, test_release_worktree, test_default_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

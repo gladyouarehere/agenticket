@@ -4640,19 +4640,8 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
 
 static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     const Ticket *t = j->ticket;
-    StrBuf note = {0};
-    if (t->handoff_reason[0]) ticket_last_note(t, &note);
-    const char *prompt = sw_fmt(
-        "Ticket %s has already been claimed for you. Follow this project's instructions, "
-        "including AGENTS.md, exactly as for a manually claimed ticket. "
-        "The agenticket executable is $AGENTICKET_CLI. Use --token \"$AGENTICKET_CLAIM_TOKEN\" for claim-owned commands. "
-        "The launch checkout is %s (branch %s).%s%s\n\nTitle: %s\n\n%s%s%s%s%s",
-        t->id, s->root, s->branch,
-        t->workspace_branch[0] ? " Inspect the previous handoff before resuming branch " : "",
-        t->workspace_branch, t->title, t->body.data ? t->body.data : "",
-        note.len ? "\n\nPrevious handoff: " : "", note.len ? note.data : "",
-        s->note ? "\n\nAdditional user instruction: " : "", s->note ? s->note : "");
-    sb_free(&note);
+    const char *prompt = sw_fmt("Work on ticket %s.%s%s", t->id,
+                                s->note && *s->note ? "\n\n" : "", s->note ? s->note : "");
     const char *args[20] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
@@ -4723,31 +4712,92 @@ static int sw_repo_lock(Swarm *s, const Ticket *t) {
     return lock;
 }
 
-static bool sw_work(Swarm *s, SwAssignment *j, const SwWorker *w) {
-    if (j->ticket->workspace_branch[0]) {
-        /* Let the worker inspect ownership and recover the registered handoff
-         * using the same workflow as a manual claim. */
-        j->tree = s->root;
-        sw_harness(j, w, s);
-        return sw_assignment_status(s, j->ticket) == STATUS_DONE;
+/* A released session may still be finishing project work in its terminal.
+ * Hold this per-directory lock for the lifetime of the native harness. */
+static int sw_lock_tree(const char *tree) {
+    int fd = open(tree, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        perror(tree);
+        if (fd >= 0) close(fd);
+        return -1;
     }
-    /* The first sparse worktree also modifies the repository's shared config. */
-    int lock = sw_repo_lock(s, j->ticket);
-    if (lock < 0) return false;
+    return fd;
+}
+
+static bool sw_sparse_checkout(const char *tree) {
+    return !SW_RUN(tree, "git", "sparse-checkout", "set", "--no-cone", "/*", "!/.tickets/", "!/TICKETS.md") &&
+           !SW_RUN(tree, "git", "read-tree", "-mu", "HEAD");
+}
+
+static bool sw_resume_tree(Swarm *s, SwAssignment *j) {
+    const char *branch = j->ticket->workspace_branch;
+    const char *ref = sw_fmt("refs/heads/%s", branch);
+    if (SW_RUN(s->root, "git", "check-ref-format", ref) ||
+        SW_RUN(s->root, "git", "show-ref", "--verify", "--quiet", ref)) {
+        fprintf(stderr, "swarm: registered branch %s is unavailable\n", branch);
+        return false;
+    }
+    Ticket *list;
+    size_t count;
+    if (!load_all_tickets(s->store, false, &list, &count)) return false;
+    char host[MAX_SMALL_LEN];
+    get_local_host_id(host, sizeof(host));
+    bool busy = false;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].id, j->ticket->id) && !strcmp(list[i].workspace_branch, branch)) {
+            ticket_eval_lease(&list[i], time(NULL), host);
+            if (ticket_effective_status(&list[i]) == STATUS_IN_PROGRESS) {
+                fprintf(stderr, "swarm: branch %s is in use by %s\n", branch, list[i].id);
+                busy = true;
+            }
+        }
+        ticket_free(&list[i]);
+    }
+    free(list);
+    if (busy) return false;
+
+    const char *tree = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
+    if (!tree) return false;
+    if (*tree) {
+        if (!sw_matches(SW_GIT(tree, "symbolic-ref", "--quiet", "HEAD"), ref)) return false;
+        j->tree = tree;
+    } else {
+        /* The checkout was removed, but the registered branch still exists. */
+        if (SW_RUN(s->root, "git", "worktree", "add", "--no-checkout", "--", j->tree, branch) ||
+            !sw_sparse_checkout(j->tree)) return false;
+    }
+    j->branch = branch;
+    return sw_owned(s, j->ticket, j->tree, "workspace", NULL, NULL);
+}
+
+static bool sw_prepare_tree(Swarm *s, SwAssignment *j) {
+    if (j->ticket->workspace_branch[0]) return sw_resume_tree(s, j);
     const char *base = SW_GIT(s->root, "rev-parse", "HEAD");
     if (base && s->release_ref) {
         int rc = SW_RUN(s->root, "git", "merge-base", "--is-ancestor", s->release_ref, base);
         if (rc == 1) base = SW_GIT(s->root, "rev-parse", "--verify", s->release_ref);
         else if (rc) base = NULL;
     }
-    bool ready = base &&
+    return base &&
         !SW_RUN(s->root, "git", "worktree", "add", "--no-checkout", "-b", j->branch, j->tree, base) &&
         sw_owned(s, j->ticket, j->tree, "workspace", NULL, NULL) &&
-        !SW_RUN(j->tree, "git", "sparse-checkout", "set", "--no-cone", "/*", "!/.tickets/", "!/TICKETS.md") &&
-        !SW_RUN(j->tree, "git", "read-tree", "-mu", "HEAD");
+        sw_sparse_checkout(j->tree);
+}
+
+static bool sw_work(Swarm *s, SwAssignment *j, const SwWorker *w) {
+    int lock = sw_repo_lock(s, j->ticket);
+    if (lock < 0) return false;
+    bool ready = sw_prepare_tree(s, j);
     close(lock);
     if (!ready) return false;
+    fprintf(stderr, "swarm: %s | %s | %s\n", j->ticket->id, w->label, j->tree);
+    int tree_lock = -1;
+    if (!s->supervise) {
+        tree_lock = sw_lock_tree(j->tree);
+        if (tree_lock < 0) return false;
+    }
     sw_harness(j, w, s);
+    if (tree_lock >= 0) close(tree_lock);
     return sw_assignment_status(s, j->ticket) == STATUS_DONE;
 }
 
@@ -5015,6 +5065,8 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
             setenv("AGENTICKET_CLI", fields[5], 1)) { close(fd); return 1; }
         command = 6;
     }
+    /* The pane process stays alive until the harness exits, even after release. */
+    if (sw_lock_tree(fields[2]) < 0) { close(fd); return 1; }
     if (desktop_agent) {
         /* Publish initial sidebar state. The harness can report its own next state. */
         if (strspn(desktop_agent, "abcdefghijklmnopqrstuvwxyz") != strlen(desktop_agent)) desktop_agent = "worker";
@@ -5281,9 +5333,17 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
-        fprintf(stderr, "swarm: %s | %s | %s\n", t->id, w->label, j.tree);
         bool ok = sw_work(s, &j, w);
-        if (!ok && sw_assignment_status(s, t) == STATUS_IN_PROGRESS) sw_release(s, t);
+        if (!ok && sw_assignment_status(s, t) == STATUS_IN_PROGRESS) {
+            const char *head = NULL;
+            if (is_dir(j.tree) && sw_matches(SW_GIT(j.tree, "symbolic-ref", "--short", "HEAD"), j.branch))
+                head = SW_GIT(j.tree, "rev-parse", "--short", "HEAD");
+            const char *note = head
+                ? sw_fmt("Worker stopped before completion. Branch %s at %s. Inspect the worktree and %s.",
+                         j.branch, head, j.log)
+                : sw_fmt("Worker stopped before completion. See %s.", j.log);
+            sw_owned(s, t, s->root, "release", "--note", note);
+        }
         fprintf(stderr, "swarm: %s %s\n", t->id, ok ? "completed" : "stopped");
         _exit(ok ? 0 : 1);
     }

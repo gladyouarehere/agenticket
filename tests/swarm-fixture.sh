@@ -2,7 +2,7 @@
 # A non-interactive worker for offline swarm and installation tests.
 set -eu
 prompt=$1
-id=$(printf '%s\n' "$prompt" | sed -n 's/^Ticket \(tk-[a-f0-9]*\) has already been claimed.*/\1/p')
+id=$(printf '%s\n' "$prompt" | sed -n 's/^Work on ticket \(tk-[a-f0-9]*\)\.$/\1/p')
 test -n "$id"
 if test -n "${SWARM_GATE:-}"; then
     count=0
