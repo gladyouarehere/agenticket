@@ -65,9 +65,7 @@ if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
     assert directory == os.environ["EXPECTED_PROFILE"]
     config = json.loads((Path(directory) / ".claude.json").read_text())
     assert config["projects"][os.environ["EXPECTED_PROJECT"]]["hasTrustDialogAccepted"]
-tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", prompt.splitlines()[0])[1]
-hint = os.environ.get("expected hint")
-assert prompt == f"Work on ticket {tid}." + ("\n\n" + hint if hint else "")
+tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", prompt)[1]
 cli = os.environ["AGENTICKET_CLI"]
 token = os.environ["AGENTICKET_CLAIM_TOKEN"]
 assert token not in prompt
@@ -79,12 +77,12 @@ def emit(kind):
         print(json.dumps([kind, tid, Path(sys.argv[0]).name, sys.argv[1:-1],
                           str(Path.cwd()), os.getpid()]), file=f)
 
-if "EXPECTED_TREE" in os.environ:
-    assert Path.cwd() == Path(os.environ["EXPECTED_TREE"])
-    assert Path("unfinished").read_text() == "keep my edits"
-else:
-    assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
+if Path("AGENTS.md").exists() and Path("AGENTS.md").read_text().strip() == "Publish the ticket branch before closing.":
+    tree = project.parent / ("worker-chosen-" + tid)
+    subprocess.run(["git", "worktree", "add", "-qb", "worker/" + tid, str(tree)], check=True)
+    os.chdir(tree)
+    subprocess.run([cli, "workspace", tid, "--token", token], check=True)
 reply = title
 if os.isatty(0):
     assert os.isatty(1) and os.isatty(2) and os.tcgetpgrp(0) == os.getpgrp()
@@ -121,14 +119,10 @@ if Path("AGENTS.md").exists():
         git("add", "--", name)
         git("commit", "-qm", "Complete " + tid)
         git("push", "-u", "origin", "HEAD")
-    elif policy == "Integrate first on main before closing." and title == "first":
-        git("add", "--", name)
-        git("commit", "-qm", "Complete " + tid)
-        git("-C", str(project), "merge", "--ff-only", git("rev-parse", "HEAD"))
 subprocess.run([cli, "done", tid, "--token", token, "--note", "Checked " + title], check=True)
 if os.isatty(0):
     time.sleep(.5)
-    Path("after done").write_text("Project follow-up completed")
+    Path("after done " + tid).write_text("Project follow-up completed")
 
 '''
 
@@ -148,22 +142,16 @@ def repo_at(base, name):
 
 def test_rotation(base):
     repo = repo_at(base, "with spaces")
-    (repo / "AGENTS.md").write_text("Integrate first on main before closing.")
-    run(repo, "git", "add", "AGENTS.md")
-    run(repo, "git", "commit", "-qm", "Set project policy")
     first = ticket(repo, "first")
     ids = {first, ticket(repo, "another"), ticket(repo, "third"),
            ticket(repo, "needs predecessor", first)}
-    os.environ["expected hint"] = "keep $HOME literal; (check)"
-    run(repo, BIN, "swarm", "2", "--once", "--codex", "gpt-6.2-sol:high", "--omp", "provider/m2:max",
-        "--note", os.environ["expected hint"])
-    del os.environ["expected hint"]
+    run(repo, BIN, "swarm", "2", "--once", "--codex", "gpt-6.2-sol:high", "--omp", "provider/m2:max")
     active = set()
     peak = 0
     starts = []
     for kind, tid, name, args, tree, _ in events():
         if kind == "start":
-            assert tid not in active and Path(tree).parent != repo
+            assert tid not in active and Path(tree) == repo
             active.add(tid)
             starts.append((name, args))
         else:
@@ -176,8 +164,8 @@ def test_rotation(base):
         ("omp", ["-p", "--model", "provider/m2", "--thinking", "max"])] * 2)
     assert all(show(repo, tid)["status"] == "done" for tid in ids)
     assert (repo / "first").is_file()
-    assert not (repo / "needs predecessor").exists()
-    assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 5
+    assert (repo / "needs predecessor").exists()
+    assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
     run(repo, BIN, "swarm", "1", "--once")
     assert len(events()) == 8
 
@@ -188,7 +176,7 @@ def test_model_selection(base):
     for n in range(8):
         ticket(repo, f"selection {n}")
     for invalid in (["--claude", "opus:ultra"], ["--codex", "m:"], ["--omp", ":high"],
-                    ["--unknown"], ["--worker", "./missing"]):
+                    ["--unknown"], ["--note", "extra text"], ["--worker", "./missing"]):
         run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
     assert not events()
     run(repo, BIN, "swarm", "1", "--once", "--codex", "--omp", "provider/model:free",
@@ -269,9 +257,9 @@ def test_failures(base):
     assert show(repo, held)["claimed_by"] == "another" and not show(repo, blocked)["available"]
     for tid in bad:
         info = show(repo, tid)
-        assert info["status"] == "open" and info["workspace_branch"]
-        assert any(info["workspace_branch"] in line and tid + ".log" in line for line in info["log"])
-        assert not (repo / info["title"]).exists()
+        assert info["status"] == "open" and not info["workspace_branch"]
+        assert any(tid + ".log" in line for line in info["log"])
+        assert (repo / info["title"]).exists()
     previous = events()
     run(repo, BIN, "swarm", "2", "--once", status=1)
     retries = [e for e in events()[len(previous):] if e[0] == "start"]
@@ -295,8 +283,8 @@ def test_project_git_policy(base):
     assert run(repo, "git", "rev-parse", "HEAD") == before
     for tid, suffix in zip(ids, ("A", "B")):
         assert show(repo, tid)["status"] == "done"
-        tree = worker_tree(tid)
-        branch = run(tree, "git", "branch", "--show-current").strip()
+        assert worker_tree(tid) == repo
+        branch = "worker/" + tid
         assert run(remote, "git", "show", branch + ":shared") == "conflict " + suffix
     tid = ticket(repo, "release")
     run(repo, BIN, "swarm", "1", "--once", status=1)
@@ -335,10 +323,10 @@ def test_store_and_wait_states(base):
     run(nested, BIN, "swarm", "1", "--once")
     assert (worker_tree(dependent) / "dependent").is_file() and not (repo / "dependent").exists()
     run(other, "git", "switch", "--detach")
-    run(other, BIN, "swarm", "1", "--once", status=1)
+    run(other, BIN, "swarm", "1", "--once")
 
 
-def test_resume_registered_worktree(base):
+def test_dispatch_with_registered_worktree(base):
     repo = repo_at(base, "resume project")
     tree = base / "manually registered checkout"
     branch = "topic/part-one"
@@ -348,69 +336,27 @@ def test_resume_registered_worktree(base):
     run(tree, BIN, "workspace", tid, "--token", token)
     run(tree, BIN, "release", tid, "--token", token, "--note", "Review unfinished first")
     (tree / "unfinished").write_text("keep my edits")
-    env = dict(os.environ, EXPECTED_TREE=str(tree), TMUX_PANE="%1")
+    env = dict(os.environ, TMUX_PANE="%1")
     subprocess.run([BIN, "swarm", "1", "--supervise", "tmux", "--once"], cwd=repo,
                    env=env, capture_output=True, check=True, timeout=30)
     assert show(repo, tid)["status"] == "done"
     assert run(tree, "git", "branch", "--show-current").strip() == branch
-    assert (tree / "continue implementation").read_text() == "Use the revised title"
+    assert worker_tree(tid) == repo
+    assert (tree / "unfinished").read_text() == "keep my edits"
+    assert not (tree / "continue implementation").exists()
 
 
-def test_resume_branch_without_checkout(base):
-    repo = repo_at(base, "resume branch")
-    tree = base / "old checkout"
-    branch = "manual/saved"
-    run(repo, "git", "worktree", "add", "-qb", branch, str(tree))
-    (tree / "first").write_text("first")
-    run(tree, "git", "add", "first")
-    run(tree, "git", "commit", "-qm", "Save earlier work")
-    tid = ticket(repo, "needs predecessor")
-    token = json.loads(run(repo, BIN, "claim", tid, "--json"))["claim_token"]
-    run(tree, BIN, "workspace", tid, "--token", token)
-    run(tree, BIN, "release", tid, "--token", token, "--note", "Implementation committed")
-    run(repo, "git", "worktree", "remove", str(tree))
+def test_dispatch_with_unavailable_upstream(base):
+    repo = repo_at(base, "offline")
+    run(repo, "git", "remote", "add", "origin", str(base / "missing remote"))
+    run(repo, "git", "config", "branch.main.remote", "origin")
+    run(repo, "git", "config", "branch.main.merge", "refs/heads/main")
+    run(repo, "git", "config", "branch.main.agenticketIntegration", "absent")
+    tid = ticket(repo, "offline worker")
     run(repo, BIN, "swarm", "1", "--plain", "--once")
+    assert worker_tree(tid) == repo
     assert show(repo, tid)["status"] == "done"
-    assert run(worker_tree(tid), "git", "branch", "--show-current").strip() == branch
-
-
-def test_release_worktree(base):
-    remote = repo_at(base, "published release")
-    repo = base / "stale main"
-    run(base, "git", "clone", "-q", str(remote), str(repo))
-    run(repo, "git", "commit", "-qm", "Local tickets", "--allow-empty")
-    launch_head = run(repo, "git", "rev-parse", "HEAD")
-    (repo / "local edits").write_text("keep")
-    integration = base / "release integration"
-    run(repo, "git", "worktree", "add", "--no-track", "-qb", "swarm/release", str(integration), "origin/main")
-    run(repo, "git", "config", "branch.main.agenticketIntegration", "swarm/release")
-    (remote / "first").write_text("first")
-    run(remote, "git", "add", "first")
-    run(remote, "git", "commit", "-qm", "Publish prerequisite")
-    tid = ticket(repo, "needs predecessor")
-    run(repo, BIN, "swarm", "1", "--once")
-    assert show(repo, tid)["status"] == "done"
-    assert (worker_tree(tid) / "first").is_file()
-    assert (repo / "local edits").read_text() == "keep"
-    assert not (integration / "first").exists()
-    assert run(repo, "git", "rev-parse", "HEAD") == launch_head
-
-
-def test_default_upstream(base):
-    remote = repo_at(base, "ordinary upstream")
-    run(remote, "git", "switch", "-c", "release")
-    repo = base / "ordinary clone"
-    run(base, "git", "clone", "-qo", "team", str(remote), str(repo))
-    (remote / "first").write_text("first")
-    run(remote, "git", "add", "first")
-    run(remote, "git", "commit", "-qm", "Publish prerequisite")
-    run(repo, "git", "commit", "--allow-empty", "-qm", "Local work")
-    before = run(repo, "git", "rev-parse", "HEAD")
-    tid = ticket(repo, "needs predecessor")
-    run(repo, BIN, "swarm", "1", "--once")
-    assert show(repo, tid)["status"] == "done"
-    assert run(worker_tree(tid), "git", "rev-parse", "HEAD") == run(remote, "git", "rev-parse", "HEAD")
-    assert run(repo, "git", "rev-parse", "HEAD") == before
+    assert run(repo, "git", "branch", "--format=%(refname:short)").splitlines() == ["main"]
 
 
 def install_pane_fixture(base):
@@ -473,13 +419,13 @@ def test_native_sessions(base):
         assert show(repo, tid)["status"] == "done"
         assert (worker_tree(tid) / f"interactive {i}").read_text() == "Use the revised title"
     deadline = time.monotonic() + 5
-    while not all((worker_tree(tid) / "after done").exists() for tid in ids):
+    while not all((worker_tree(tid) / ("after done " + tid)).exists() for tid in ids):
         assert time.monotonic() < deadline, "Completing a ticket interrupted project follow-up"
         time.sleep(.05)
     left = ticket(repo, "leave the session")
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 1
-    assert show(repo, left)["status"] == "open" and show(repo, left)["workspace_branch"]
+    assert show(repo, left)["status"] == "open" and not show(repo, left)["workspace_branch"]
 
 
 def test_claude_trust(base):
@@ -629,10 +575,8 @@ esac
 """)
     herdr.chmod(0o755)
     bad = base / "malformed"
-    note = "keep 'quotes', $HOME and\nthis second line verbatim"
     env = dict(os.environ, HERDR_ENV="1", HERDR_WORKSPACE_ID="workspace", MOCK_HERDR_BAD=str(bad))
-    env["expected hint"] = note
-    args = [BIN, "swarm", "1", "--herdr", "--once", "--note", note]
+    args = [BIN, "swarm", "1", "--herdr", "--once"]
     calls = base / "sidebar-calls"
     env["SIDEBAR_CALLS"] = str(calls)
     bad.touch()
@@ -731,8 +675,8 @@ def test_competing_supervisors(base):
             assert len(events()) == count, events()
         starts = events()
         assert len({e[1] for e in starts}) == 8
-        runs = [Path(e[4]).parent for e in starts]
-        assert sorted(runs.count(run_dir) for run_dir in set(runs)) == [4, 4]
+        assert all(Path(e[4]) == repo for e in starts)
+        assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
         assert json.loads(run(repo, BIN, "stats", "--json"))["in_progress"] == 8
         # The remaining supervisor can refill its own slots as workers finish.
         supervisors[0].send_signal(signal.SIGINT)
@@ -790,6 +734,7 @@ def test_watch_interrupt(base):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="agenticket swarm test ") as temp:
         base = Path(temp)
+        os.environ["TMPDIR"] = temp
         for key in ("AGENTICKET_DIR", "AGENTICKET_AGENT"):
             os.environ.pop(key, None)
         for role in ("AUTHOR", "COMMITTER"):
@@ -804,7 +749,7 @@ if __name__ == "__main__":
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
                      test_model_selection, test_model_preflight, test_failures, test_project_git_policy,
-                     test_store_and_wait_states, test_resume_registered_worktree, test_resume_branch_without_checkout, test_release_worktree, test_default_upstream, test_terminal_helpers,
+                     test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

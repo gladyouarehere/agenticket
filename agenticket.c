@@ -4053,19 +4053,14 @@ typedef struct {
     bool once, failed, dashboard;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
-    const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
-    const char *waiting, *desktop_space, *claude_dir, *release_ref;
+    const char *cli, *root, *branch, *store, *backend, *supervise;
+    const char *waiting, *desktop_space, *claude_dir;
     const char *claude_env[6];
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
     size_t nworkers, rotation;
     SwJob *jobs, *skipped;
 } Swarm;
-
-typedef struct {
-    const Ticket *ticket;
-    const char *tree, *branch, *log;
-} SwAssignment;
 
 static const struct {
     const char *name, *title, *levels;
@@ -4172,15 +4167,13 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
                    !strcmp(arg, "--herdr-desktop")) {
             if (value || (s->backend && strcmp(s->backend, arg + 2))) return false;
             s->backend = arg + 2;
-        } else if (!strcmp(arg, "--note") || !strcmp(arg, "--dir") || !strcmp(arg, "--supervise") ||
+        } else if (!strcmp(arg, "--dir") || !strcmp(arg, "--supervise") ||
                    !strcmp(arg, "--worker")) {
             if (!value) {
                 if (i + 1 == argc || argv[i + 1][0] == '-') return false;
                 value = argv[++i];
             }
-            if (!strcmp(arg, "--note"))
-                s->note = value;
-            else if (!strcmp(arg, "--dir"))
+            if (!strcmp(arg, "--dir"))
                 *dir = value;
             else if (!strcmp(arg, "--supervise")) {
                 if (strcmp(value, "tmux") && strcmp(value, "herdr") && strcmp(value, "herdr-desktop")) return false;
@@ -4226,7 +4219,7 @@ static bool sw_owned(Swarm *s, const Ticket *t, const char *cwd, const char *act
 
 static void sw_release(Swarm *s, const Ticket *t) {
     sw_owned(s, t, s->root, "release", "--note",
-             "Swarm stopped before completion. Inspect the worker log and registered branch.");
+             "Swarm stopped before completion.");
 }
 
 static bool sw_char(JsonParser *jp, char c) {
@@ -4636,12 +4629,10 @@ static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     }
 }
 
-static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, const char *const *args);
+static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const char *const *args);
 
-static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
-    const Ticket *t = j->ticket;
-    const char *prompt = sw_fmt("Work on ticket %s.%s%s", t->id,
-                                s->note && *s->note ? "\n\n" : "", s->note ? s->note : "");
+static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
+    const char *prompt = sw_fmt("Work on ticket %s.", t->id);
     const char *args[20] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
@@ -4655,11 +4646,11 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
         if (!s->supervise) args[n++] = "exec";
         if (s->supervise) {
             args[n++] = "-c";
-            args[n++] = sw_fmt("projects={%s={trust_level=\"trusted\"}}", sw_quoted(j->tree));
+            args[n++] = sw_fmt("projects={%s={trust_level=\"trusted\"}}", sw_quoted(s->root));
         }
     } else if (agy && s->supervise) {
         args[n++] = "--settings";
-        args[n++] = sw_fmt("{\"trustedWorkspaces\":[%s]}", sw_quoted(j->tree));
+        args[n++] = sw_fmt("{\"trustedWorkspaces\":[%s]}", sw_quoted(s->root));
     } else if (!agy && !s->supervise && !strchr(w->name, '/'))
         args[n++] = "-p";
     if (*w->model) {
@@ -4672,12 +4663,12 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     }
     if (agy) args[n++] = s->supervise ? "-i" : "-p";
     args[n] = prompt;
-    if (s->supervise) return sw_interactive(j, w, s, args);
+    if (s->supervise) return sw_interactive(t, w, s, args);
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
         if (setenv("AGENTICKET_CLAIM_TOKEN", t->claim_token, 1) || setenv("AGENTICKET_CLI", s->cli, 1)) _exit(126);
-        sw_exec(j->tree, args);
+        sw_exec(s->root, args);
     }
     if (pid < 0) { perror("swarm fork"); return 1; }
     (void)setpgid(pid, pid);
@@ -4685,121 +4676,6 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
 }
 
 static volatile sig_atomic_t sw_stop;
-
-static int sw_repo_lock(Swarm *s, const Ticket *t) {
-    int lock = open(s->lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (lock < 0) {
-        perror(s->lock);
-        return -1;
-    }
-    time_t renew = time(NULL) + 60;
-    while (flock(lock, LOCK_EX | LOCK_NB) < 0) {
-        if (errno == EINTR) continue;
-        if (errno != EWOULDBLOCK) {
-            perror("swarm worktree lock");
-            close(lock);
-            return -1;
-        }
-        if (time(NULL) >= renew) {
-            if (!sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) {
-                close(lock);
-                return -1;
-            }
-            renew = time(NULL) + 60;
-        }
-        sw_pause(200);
-    }
-    return lock;
-}
-
-/* A released session may still be finishing project work in its terminal.
- * Hold this per-directory lock for the lifetime of the native harness. */
-static int sw_lock_tree(const char *tree) {
-    int fd = open(tree, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        perror(tree);
-        if (fd >= 0) close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static bool sw_sparse_checkout(const char *tree) {
-    return !SW_RUN(tree, "git", "sparse-checkout", "set", "--no-cone", "/*", "!/.tickets/", "!/TICKETS.md") &&
-           !SW_RUN(tree, "git", "read-tree", "-mu", "HEAD");
-}
-
-static bool sw_resume_tree(Swarm *s, SwAssignment *j) {
-    const char *branch = j->ticket->workspace_branch;
-    const char *ref = sw_fmt("refs/heads/%s", branch);
-    if (SW_RUN(s->root, "git", "check-ref-format", ref) ||
-        SW_RUN(s->root, "git", "show-ref", "--verify", "--quiet", ref)) {
-        fprintf(stderr, "swarm: registered branch %s is unavailable\n", branch);
-        return false;
-    }
-    Ticket *list;
-    size_t count;
-    if (!load_all_tickets(s->store, false, &list, &count)) return false;
-    char host[MAX_SMALL_LEN];
-    get_local_host_id(host, sizeof(host));
-    bool busy = false;
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(list[i].id, j->ticket->id) && !strcmp(list[i].workspace_branch, branch)) {
-            ticket_eval_lease(&list[i], time(NULL), host);
-            if (ticket_effective_status(&list[i]) == STATUS_IN_PROGRESS) {
-                fprintf(stderr, "swarm: branch %s is in use by %s\n", branch, list[i].id);
-                busy = true;
-            }
-        }
-        ticket_free(&list[i]);
-    }
-    free(list);
-    if (busy) return false;
-
-    const char *tree = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
-    if (!tree) return false;
-    if (*tree) {
-        if (!sw_matches(SW_GIT(tree, "symbolic-ref", "--quiet", "HEAD"), ref)) return false;
-        j->tree = tree;
-    } else {
-        /* The checkout was removed, but the registered branch still exists. */
-        if (SW_RUN(s->root, "git", "worktree", "add", "--no-checkout", "--", j->tree, branch) ||
-            !sw_sparse_checkout(j->tree)) return false;
-    }
-    j->branch = branch;
-    return sw_owned(s, j->ticket, j->tree, "workspace", NULL, NULL);
-}
-
-static bool sw_prepare_tree(Swarm *s, SwAssignment *j) {
-    if (j->ticket->workspace_branch[0]) return sw_resume_tree(s, j);
-    const char *base = SW_GIT(s->root, "rev-parse", "HEAD");
-    if (base && s->release_ref) {
-        int rc = SW_RUN(s->root, "git", "merge-base", "--is-ancestor", s->release_ref, base);
-        if (rc == 1) base = SW_GIT(s->root, "rev-parse", "--verify", s->release_ref);
-        else if (rc) base = NULL;
-    }
-    return base &&
-        !SW_RUN(s->root, "git", "worktree", "add", "--no-checkout", "-b", j->branch, j->tree, base) &&
-        sw_owned(s, j->ticket, j->tree, "workspace", NULL, NULL) &&
-        sw_sparse_checkout(j->tree);
-}
-
-static bool sw_work(Swarm *s, SwAssignment *j, const SwWorker *w) {
-    int lock = sw_repo_lock(s, j->ticket);
-    if (lock < 0) return false;
-    bool ready = sw_prepare_tree(s, j);
-    close(lock);
-    if (!ready) return false;
-    fprintf(stderr, "swarm: %s | %s | %s\n", j->ticket->id, w->label, j->tree);
-    int tree_lock = -1;
-    if (!s->supervise) {
-        tree_lock = sw_lock_tree(j->tree);
-        if (tree_lock < 0) return false;
-    }
-    sw_harness(j, w, s);
-    if (tree_lock >= 0) close(tree_lock);
-    return sw_assignment_status(s, j->ticket) == STATUS_DONE;
-}
 
 static void sw_quote(StrBuf *b, const char *s) {
     sb_append(b, " '");
@@ -4880,17 +4756,17 @@ static bool sw_desktop_ready(void) {
     return false;
 }
 
-static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, const char *socket_path,
+static bool sw_open_worker(Swarm *s, const Ticket *t, const SwWorker *w, const char *socket_path,
                            const char **desktop_terminal) {
     StrBuf caption = {0};
-    sw_clip(&caption, j->ticket->title, 26);
-    const char *title = caption.data ? sw_keep(caption.data) : j->ticket->id;
+    sw_clip(&caption, t->title, 26);
+    const char *title = caption.data ? sw_keep(caption.data) : t->id;
     if (s->desktop_space) {
         const char *agent = strchr(w->name, '/') ? "worker" : w->name;
         const char *const *args = SW_ARGS(s->cli, "swarm", "--desktop-worker", socket_path, agent);
         if (sw_desktop_open()) {
             const char *reply = sw_output(NULL, SW_ARGS("herdr-app", "do", "tab.new", "--space", s->desktop_space,
-                    "--focus", "false", "--name", title, "--folder", j->tree, "--argv", sw_json_argv(args)));
+                    "--focus", "false", "--name", title, "--folder", s->root, "--argv", sw_json_argv(args)));
             const char *value = sw_member(reply, "terminal");
             JsonParser jp = {value};
             *desktop_terminal = value ? sw_string(&jp) : NULL;
@@ -4898,7 +4774,7 @@ static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, c
         }
         /* The core keeps dispatching while the desktop window is closed.
          * Its space label makes this terminal visible when the window reopens. */
-        return !SW_RUN(NULL, "hc", "run", "--bg", "--outlive-parent", "--no-notify", "--cwd", j->tree,
+        return !SW_RUN(NULL, "hc", "run", "--bg", "--outlive-parent", "--no-notify", "--cwd", s->root,
                        "--label", sw_fmt("herdr.space=%s", s->desktop_space), "--label", sw_fmt("where=%s", title),
                        "--", args[0], args[1], args[2], args[3], args[4]);
     }
@@ -4907,12 +4783,12 @@ static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, c
         if (!pane) return false;
         char *session = sw_output(NULL, SW_ARGS("tmux", "display-message", "-p", "-t", pane, "#{session_id}"));
         return session && !SW_RUN(NULL, "tmux", "new-window", "-d", "-t", sw_fmt("%s:", session),
-                                  "-n", title, "-c", j->tree, s->cli, "swarm", "--pane-worker", socket_path);
+                                  "-n", title, "-c", s->root, s->cli, "swarm", "--pane-worker", socket_path);
     }
     const char *workspace = getenv("HERDR_WORKSPACE_ID");
     if (!workspace) return false;
     const char *tab = sw_herdr(NULL, SW_ARGS("tab", "create", "--workspace", workspace, "--label", title,
-                                             "--cwd", j->tree, "--no-focus"));
+                                             "--cwd", s->root, "--no-focus"));
     char *pane = sw_herdr_id(tab, "root_pane", "pane_id");
     if (!pane) return false;
     if (!sw_herdr(NULL, SW_ARGS("pane", "run", pane, sw_command(
@@ -4965,7 +4841,7 @@ static int sw_pane_socket(const char *path, bool server) {
     return -1;
 }
 
-static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, const char *const *args) {
+static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const char *const *args) {
     char dir[] = "/tmp/agenticket-pane-XXXXXX";
     if (!mkdtemp(dir)) { perror("swarm pane directory"); return 1; }
     char *path = sw_fmt("%s/control", dir);
@@ -4973,7 +4849,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
     int listener = sw_pane_socket(path, true);
     int fd = -1;
     if (listener >= 0) {
-        if (sw_open_worker(s, j, w, path, &desktop_terminal) && sw_readable(listener, 20000) > 0) {
+        if (sw_open_worker(s, t, w, path, &desktop_terminal) && sw_readable(listener, 20000) > 0) {
             do { fd = accept(listener, NULL, NULL); } while (fd < 0 && errno == EINTR);
         }
         close(listener);
@@ -4987,7 +4863,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
     }
     signal(SIGPIPE, SIG_IGN);
     StrBuf packet = {0};
-    const char *fields[] = {s->store, getenv("PATH"), j->tree, "", j->ticket->claim_token, s->cli};
+    const char *fields[] = {s->store, getenv("PATH"), s->root, "", t->claim_token, s->cli};
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         sb_append(&packet, fields[i]);
         sb_append_char(&packet, 0);
@@ -5010,7 +4886,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
             if (ready > 0 && sw_transfer(fd, &status, 1, false) && status == '0') result = 0;
             break;
         }
-        TicketStatus status = sw_assignment_status(s, j->ticket);
+        TicketStatus status = sw_assignment_status(s, t);
         if (status != STATUS_IN_PROGRESS) {
             /* The project may publish its ticket bookkeeping after done. Give
              * the slot back without interrupting the native terminal. */
@@ -5020,7 +4896,7 @@ static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, co
             break;
         }
         if (time(NULL) >= renew) {
-            if (!sw_owned(s, j->ticket, s->root, "heartbeat", "--ttl", "30m")) break;
+            if (!sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) break;
             renew = time(NULL) + 60;
         }
     }
@@ -5065,8 +4941,6 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
             setenv("AGENTICKET_CLI", fields[5], 1)) { close(fd); return 1; }
         command = 6;
     }
-    /* The pane process stays alive until the harness exits, even after release. */
-    if (sw_lock_tree(fields[2]) < 0) { close(fd); return 1; }
     if (desktop_agent) {
         /* Publish initial sidebar state. The harness can report its own next state. */
         if (strspn(desktop_agent, "abcdefghijklmnopqrstuvwxyz") != strlen(desktop_agent)) desktop_agent = "worker";
@@ -5294,22 +5168,19 @@ static void sw_event(Swarm *s, const char *fmt, ...) {
 
 static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) {
     if (!s->run_dir[0]) {
-        char *root = sw_keep(strdup(s->root));
-        int n = snprintf(s->run_dir, sizeof(s->run_dir), "%s/agenticket-swarm-XXXXXX", dirname(root));
+        const char *tmp = getenv("TMPDIR");
+        int n = snprintf(s->run_dir, sizeof(s->run_dir), "%s/agenticket-swarm-XXXXXX", tmp && *tmp == '/' ? tmp : "/tmp");
         if (n < 0 || (size_t)n >= sizeof(s->run_dir) || !mkdtemp(s->run_dir)) {
             s->run_dir[0] = 0;
             perror("swarm work directory");
             return false;
         }
-        if (!s->dashboard) sw_event(s, "worker logs and worktrees in %s", s->run_dir);
+        if (!s->dashboard) sw_event(s, "worker logs in %s", s->run_dir);
     }
-    SwAssignment j = {t,
-                      sw_fmt("%s/%s", s->run_dir, t->id),
-                      sw_fmt("swarm/%s/%s", sw_basename(s->run_dir), t->id),
-                      sw_fmt("%s/%s.log", s->run_dir, t->id)};
-    int fd = open(j.log, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    const char *log = sw_fmt("%s/%s.log", s->run_dir, t->id);
+    int fd = open(log, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
-        perror(j.log);
+        perror(log);
         return false;
     }
     sigset_t mask, old;
@@ -5333,17 +5204,12 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
-        bool ok = sw_work(s, &j, w);
-        if (!ok && sw_assignment_status(s, t) == STATUS_IN_PROGRESS) {
-            const char *head = NULL;
-            if (is_dir(j.tree) && sw_matches(SW_GIT(j.tree, "symbolic-ref", "--short", "HEAD"), j.branch))
-                head = SW_GIT(j.tree, "rev-parse", "--short", "HEAD");
-            const char *note = head
-                ? sw_fmt("Worker stopped before completion. Branch %s at %s. Inspect the worktree and %s.",
-                         j.branch, head, j.log)
-                : sw_fmt("Worker stopped before completion. See %s.", j.log);
-            sw_owned(s, t, s->root, "release", "--note", note);
-        }
+        fprintf(stderr, "swarm: %s | %s | %s\n", t->id, w->label, s->root);
+        sw_harness(t, w, s);
+        TicketStatus status = sw_assignment_status(s, t);
+        bool ok = status == STATUS_DONE;
+        if (status == STATUS_IN_PROGRESS)
+            sw_owned(s, t, s->root, "release", "--note", sw_fmt("Worker stopped before completion. See %s.", log));
         fprintf(stderr, "swarm: %s %s\n", t->id, ok ? "completed" : "stopped");
         _exit(ok ? 0 : 1);
     }
@@ -5357,7 +5223,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     job->label = w->display;
     copy_str(job->title, sizeof(job->title), t->title);
     job->claimed_at = t->claimed_at;
-    if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
+    if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, log);
     return true;
 }
 
@@ -5554,56 +5420,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
 
 /* Use the launching branch's upstream in ordinary clones as well as when
  * the ticket checkout has a separate integration worktree. */
-static bool sw_select_integration(Swarm *s) {
-    StrBuf setting = {0};
-    int rc = sw_run(s->root, SW_ARGS("git", "config", "--local", "--get",
-                           sw_fmt("branch.%s.agenticketIntegration", s->branch)), &setting);
-    const char *branch = s->branch, *target = s->root;
-    if (rc == 0) {
-        if (setting.len && setting.data[setting.len-1] == '\n') setting.data[--setting.len] = 0;
-        if (!setting.len) {
-            sb_free(&setting);
-            fprintf(stderr, "swarm: the configured integration branch is empty\n");
-            return false;
-        }
-        branch = sw_keep(setting.data);
-        const char *ref = sw_fmt("refs/heads/%s", branch);
-        if (SW_RUN(s->root, "git", "check-ref-format", ref)) return false;
-        target = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
-        if (!target || !*target || !sw_matches(SW_GIT(target, "symbolic-ref", "HEAD"), ref)) {
-            fprintf(stderr, "swarm: check out the configured integration branch '%s' in a linked worktree\n", branch);
-            return false;
-        }
-    } else {
-        sb_free(&setting);
-        if (rc != 1) return false;
-    }
-    const char *source = sw_fmt("refs/heads/%s", s->branch);
-    const char *upstream = SW_GIT(s->root, "for-each-ref", "--format=%(upstream)", source);
-    if (!upstream) return false;
-    if (!*upstream && rc == 1) return true; /* Local-only branch. */
-    s->release_ref = upstream;
-    const char *remote = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remotename)", source);
-    const char *remote_ref = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remoteref)", source);
-    if (!*upstream || !remote || !*remote || !remote_ref || !*remote_ref) {
-        fprintf(stderr, "swarm: configure an upstream for the launch branch '%s'\n", s->branch);
-        return false;
-    }
-    if (strcmp(remote, ".") &&
-        SW_RUN(s->root, "git", "fetch", "--no-tags", "--no-recurse-submodules", "--", remote,
-               sw_fmt("%s:%s", remote_ref, s->release_ref))) return false;
-    fprintf(stderr, "swarm: using %s as the upstream base for workers launched from %s in %s\n",
-            s->release_ref, branch, target);
-    s->root = target;
-    s->branch = branch;
-    return true;
-}
-
 static bool sw_scan(Swarm *s) {
-    if (!sw_matches(SW_GIT(s->root, "symbolic-ref", "--short", "HEAD"), s->branch)) {
-        fprintf(stderr, "swarm: the launching checkout changed branches\n");
-        return false;
-    }
     Ticket *list = NULL;
     size_t count = 0;
     if (!load_all_tickets(s->store, false, &list, &count) && errno != ENOENT) {
@@ -5699,7 +5516,6 @@ static bool sw_scan(Swarm *s) {
 }
 
 static int sw_dispatch(Swarm *s) {
-    if (!sw_select_integration(s)) return 1;
     if (s->supervise && !strcmp(s->supervise, "herdr-desktop")) {
         const char *id = getenv("HC_TERMINAL_ID");
         const char *terminal = id && *id ? sw_output(NULL, SW_ARGS("hc", "get", id, "--json")) : NULL;
@@ -5784,7 +5600,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
             puts("Usage: agenticket swarm N [--codex [MODEL[:LEVEL]]] [--omp [MODEL[:LEVEL]]]\n"
                  "                         [--pi [MODEL[:LEVEL]]] [--claude [MODEL[:LEVEL]]]\n"
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
-                 "                         [--worker PATH[:MODEL]] [--note TEXT] [--dir PATH]\n"
+                 "                         [--worker PATH[:MODEL]] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
@@ -5802,10 +5618,10 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
     s.cli = sw_executable(program);
     s.root = SW_GIT(NULL, "rev-parse", "--show-toplevel");
     if (!s.root || !s.cli) return 1;
-    s.branch = SW_GIT(s.root, "symbolic-ref", "--short", "HEAD");
+    s.branch = SW_GIT(s.root, "branch", "--show-current");
     const char *common = SW_GIT(s.root, "rev-parse", "--path-format=absolute", "--git-common-dir");
-    if (!common || !s.branch || !SW_GIT(s.root, "rev-parse", "--verify", "HEAD")) return 1;
-    s.lock = sw_fmt("%s/agenticket-swarm-integration.lock", common);
+    if (!common || !s.branch) return 1;
+    if (!*s.branch) s.branch = "detached HEAD";
     const char *parent = !strcmp(sw_basename(common), ".git") ? dirname(sw_keep(strdup(common))) : common;
     s.store = sw_fmt("%s/.tickets", parent);
     if (!dir) dir = getenv("AGENTICKET_DIR");
