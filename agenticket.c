@@ -4409,6 +4409,172 @@ static const char *sw_member(const char *object, const char *name) {
     return NULL;
 }
 
+/* Model discovery is metadata-only. Some CLIs initialize a background service,
+ * so bound the wait and capture output privately (it can include account data). */
+static char *sw_catalog_output(const char *const *args, const char *request) {
+    FILE *input = tmpfile(), *output = tmpfile();
+    char *data = NULL;
+    if (!input || !output || (request && fputs(request, input) == EOF) || fseek(input, 0, SEEK_SET)) goto done;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (setpgid(0, 0) || nullfd < 0 || dup2(nullfd, 2) < 0 ||
+            dup2(fileno(input), 0) < 0 || dup2(fileno(output), 1) < 0) _exit(126);
+        close(nullfd);
+        fclose(input);
+        fclose(output);
+        sw_exec(NULL, args);
+    }
+    if (pid < 0) goto done;
+    (void)setpgid(pid, pid);
+    int status;
+    for (int tick = 0;; tick++) {
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) break;
+        if (ended < 0 && errno != EINTR) goto done;
+        if (tick >= 600) {
+            kill(-pid, SIGKILL);
+            sw_wait(pid);
+            goto done;
+        }
+        sw_pause(50);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) || fseek(output, 0, SEEK_END)) goto done;
+    long size = ftell(output);
+    if (size <= 0 || size > 32*1024*1024 || fseek(output, 0, SEEK_SET)) goto done;
+    data = sw_keep(malloc((size_t)size + 1));
+    if (fread(data, 1, (size_t)size, output) != (size_t)size || memchr(data, 0, (size_t)size)) data = NULL;
+    else data[size] = 0;
+done:
+    if (input) fclose(input);
+    if (output) fclose(output);
+    return data;
+}
+
+static void sw_catalog_add(StrBuf *names, const char *value) {
+    if (value && *value) sb_append_mem(names, value, strlen(value) + 1);
+}
+
+static const char *sw_catalog_field(const char *object, const char *key) {
+    JsonParser jp = {sw_member(object, key)};
+    return jp.p ? sw_string(&jp) : NULL;
+}
+
+static bool sw_catalog_array(const char *models, const char *key, const char *alias, StrBuf *names) {
+    JsonParser jp = {models};
+    if (!jp.p || !sw_char(&jp, '[') || sw_char(&jp, ']')) return false;
+    do {
+        jp_skip_ws(&jp);
+        if (*jp.p != '{') return false;
+        sw_catalog_add(names, sw_catalog_field(jp.p, key));
+        if (alias) sw_catalog_add(names, sw_catalog_field(jp.p, alias));
+        if (!jp_skip_value(&jp, 0)) return false;
+    } while (sw_char(&jp, ','));
+    return sw_char(&jp, ']') && names->len;
+}
+
+static bool sw_load_catalog(const SwWorker *w, StrBuf *names) {
+    const char *bin = w->binary;
+    if (!strcmp(w->name, "claude")) {
+        char *data = sw_catalog_output(SW_ARGS(bin, "-p", "--safe-mode", "--no-session-persistence",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", ""),
+            "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n");
+        char *cursor = NULL;
+        for (char *line = data ? strtok_r(data, "\n", &cursor) : NULL; line; line = strtok_r(NULL, "\n", &cursor)) {
+            const char *response = sw_member(line, "response");
+            if (sw_matches(sw_catalog_field(response, "request_id"), "models") &&
+                sw_matches(sw_catalog_field(response, "subtype"), "success"))
+                return sw_catalog_array(sw_member(sw_member(response, "response"), "models"),
+                                        "value", "resolvedModel", names);
+        }
+        return false;
+    }
+    if (!strcmp(w->name, "codex") || !strcmp(w->name, "omp")) {
+        bool codex = !strcmp(w->name, "codex");
+        char *data = sw_catalog_output(codex ? SW_ARGS(bin, "debug", "models") : SW_ARGS(bin, "models", "--json"), NULL);
+        return sw_catalog_array(sw_member(data, "models"), codex ? "slug" : "selector", codex ? NULL : "id", names);
+    }
+    bool pi = !strcmp(w->name, "pi");
+    char *data = sw_catalog_output(pi ? SW_ARGS(bin, "--list-models") : SW_ARGS(bin, "models"), NULL);
+    char *cursor = NULL;
+    bool table = false;
+    for (char *line = data ? strtok_r(data, "\n", &cursor) : NULL; line; line = strtok_r(NULL, "\n", &cursor)) {
+        char *fields = NULL;
+        char *first = strtok_r(line, pi ? " \t\r" : "\t\r", &fields);
+        char *second = strtok_r(NULL, pi ? " \t\r" : "\t\r", &fields);
+        if (!first || !second) continue;
+        if (pi) {
+            if (!strcmp(first, "provider") && !strcmp(second, "model")) { table = true; continue; }
+            if (!table || !strtok_r(NULL, " \t\r", &fields)) continue;
+            sw_catalog_add(names, sw_fmt("%s/%s", first, second));
+        }
+        sw_catalog_add(names, pi ? second : first);
+    }
+    return names->len != 0;
+}
+
+/* Rank nearby names for the error message only. Keep the requested model
+ * exact, including provider prefixes and punctuation, for dispatch. */
+static size_t sw_model_distance(const char *a, const char *b) {
+    size_t n = strlen(a), m = strlen(b);
+    size_t row[MAX_SMALL_LEN];
+    if (n >= MAX_SMALL_LEN || m >= MAX_SMALL_LEN) return SIZE_MAX;
+    for (size_t j = 0; j <= m; j++) row[j] = j;
+    for (size_t i = 1; i <= n; i++) {
+        size_t diagonal = row[0];
+        row[0] = i;
+        for (size_t j = 1; j <= m; j++) {
+            size_t above = row[j];
+            size_t value = diagonal + (tolower((unsigned char)a[i-1]) != tolower((unsigned char)b[j-1]));
+            if (above + 1 < value) value = above + 1;
+            if (row[j-1] + 1 < value) value = row[j-1] + 1;
+            row[j] = value;
+            diagonal = above;
+        }
+    }
+    return row[m];
+}
+
+static bool sw_check_model(const SwWorker *w, const StrBuf *names) {
+    const char *suggestion = NULL;
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < names->len;) {
+        const char *name = names->data + i;
+        i += strlen(name) + 1;
+        if (!strcmp(name, w->model)) return true;
+        const char *compare = name;
+        if (!strcmp(w->name, "claude") && !strncmp(name, "claude-", 6) && strncmp(w->model, "claude-", 6))
+            compare += 6;
+        size_t distance = sw_model_distance(w->model, compare);
+        if (distance < best) { best = distance; suggestion = name; }
+    }
+    fprintf(stderr, "swarm: '%s' is not listed by %s for the current configuration.\n", w->model, w->name);
+    if (suggestion && best <= 1 + strlen(w->model)/3)
+        fprintf(stderr, "swarm: did you mean --%s %s%s%s?\n", w->name, suggestion, *w->level ? ":" : "", w->level);
+    return false;
+}
+
+static bool sw_check_models(const Swarm *s) {
+    for (size_t h = 0; h < sizeof(sw_harnesses)/sizeof(sw_harnesses[0]); h++) {
+        StrBuf names = {0};
+        SwAlloc *mark = sw_allocations;
+        bool ok = true;
+        for (size_t i = 0; ok && i < s->nworkers; i++) {
+            const SwWorker *w = &s->workers[i];
+            if (!*w->model || strcmp(w->name, sw_harnesses[h].name)) continue;
+            if (!names.len && !sw_load_catalog(w, &names)) {
+                fprintf(stderr, "swarm: could not read the %s model catalog to verify '%s'. Check the harness version and sign-in.\n",
+                        w->name, w->model);
+                ok = false;
+            } else ok = sw_check_model(w, &names);
+        }
+        sb_free(&names);
+        sw_clear(mark);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static const char *sw_quoted(const char *s) {
     StrBuf out = {0};
     sb_append_json_str(&out, s);
@@ -5678,6 +5844,9 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
         fprintf(stderr, "swarm: use the shared Git checkout's .tickets store\n");
         return 1;
     }
+    /* A mux re-enters this command with --supervise after the caller has
+     * checked its entire selection, before any window or claim exists. */
+    if (!s.supervise && !sw_check_models(&s)) return 2;
     if (setenv("AGENTICKET_DIR", s.store, 1)) {
         perror("swarm store");
         return 1;

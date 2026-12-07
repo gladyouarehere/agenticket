@@ -38,6 +38,26 @@ from pathlib import Path
 import json, os, re, sys, time
 
 prompt = sys.argv[-1]
+args = sys.argv[1:]
+if "--input-format" in args:
+    request = json.loads(sys.stdin.read())
+    assert request["request"] == {"subtype": "initialize"}
+    models = [{"value": m, "resolvedModel": "claude-" + m + "-5-5"} for m in ("opus", "sonnet", "haiku")]
+    print(json.dumps({"response": {"request_id": request["request_id"], "subtype": "success",
+                                   "response": {"models": models}}}))
+    sys.exit(0)
+if args == ["debug", "models"]:
+    print(json.dumps({"models": [{"slug": "gpt-6.2-sol"}, {"slug": "local"}]}))
+    sys.exit(0)
+if args == ["models", "--json"]:
+    print(json.dumps({"models": [{"selector": "provider/" + m, "id": m} for m in ("model:free", "m2", "m4")]}))
+    sys.exit(0)
+if args == ["--list-models"]:
+    print("provider  model  context\nprovider  model:8b  32k\nprovider  legacy:high  8k")
+    sys.exit(0)
+if args == ["models"]:
+    print("gemini\tGemini")
+    sys.exit(0)
 if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
     directory = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
     assert directory == os.environ["EXPECTED_PROFILE"]
@@ -177,6 +197,34 @@ def test_model_selection(base):
         ("agy", ["--model", "gemini", "--effort", "medium", "-p"]),
         ("pi", ["-p", "--model", "legacy:high"]),
     ])
+
+
+def test_model_preflight(base):
+    repo = repo_at(base, "model preflight")
+    tid = ticket(repo, "never dispatched")
+    stubs = base / "preflight commands"
+    stubs.mkdir()
+    marker = stubs / "desktop called"
+    for binary in ("herdr-app", "hc"):
+        stub = stubs / binary
+        stub.write_text('#!/bin/sh\ntouch "$CALLED"\nexit 1\n')
+        stub.chmod(0o755)
+    env = dict(os.environ, PATH=str(stubs) + os.pathsep + os.environ["PATH"], CALLED=str(marker))
+    args = [BIN, "swarm", "3", "--herdr-desktop", "--codex", "gpt-6.2-sol", "--claude", "opus-5.5:high"]
+    def rejected(message):
+        p = subprocess.run(args, cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+        assert p.returncode == 2 and message in p.stderr, p.stderr
+        assert not marker.exists() and not events() and show(repo, tid)["status"] == "open"
+        assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
+    rejected("did you mean --claude claude-opus-5-5:high?")
+    for harness in ("codex", "omp", "pi", "agy"):
+        args = [BIN, "swarm", "3", "--herdr-desktop", "--" + harness, "no-such-model"]
+        rejected("'no-such-model' is not listed by " + harness)
+    args = [BIN, "swarm", "3", "--herdr-desktop", "--claude", "opus"]
+    stub = stubs / "claude"
+    stub.write_text("#!/bin/sh\necho 'unreadable catalog'\n")
+    stub.chmod(0o755)
+    rejected("could not read the claude model catalog")
 
 
 def test_failures(base):
@@ -702,7 +750,7 @@ if __name__ == "__main__":
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
-                     test_model_selection, test_failures, test_merge_conflict, test_completion_reports,
+                     test_model_selection, test_model_preflight, test_failures, test_merge_conflict, test_completion_reports,
                      test_store_and_wait_states, test_release_worktree, test_default_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
