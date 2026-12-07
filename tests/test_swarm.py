@@ -49,11 +49,14 @@ def emit(kind):
 
 assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
-if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") + 1] == "stream-json":
-    print(json.dumps({"type":"assistant", "message":{"content":[
-        {"type":"thinking", "thinking":"internal-fixture"},
-        {"type":"text", "text":"Checking the input."},
-        {"type":"tool_use", "name":"Read", "input":{"file_path":"trails.csv"}}]}}), flush=True)
+reply = title
+if os.isatty(0):
+    assert os.isatty(1) and os.isatty(2) and os.tcgetpgrp(0) == os.getpgrp()
+    assert "-p" not in sys.argv and "exec" not in sys.argv and "--output-format" not in sys.argv
+    print("Waiting for your instruction", flush=True)
+    reply = input()
+    assert reply == "Use the revised title"
+    if title == "leave the session": sys.exit(0)
 if title.startswith("hang"):
     deadline = time.monotonic() + 15
     while not (events.parent / "finish-worker").exists():
@@ -89,13 +92,15 @@ if title.startswith("report "):
     Path(report).write_text(json.dumps(data))
     sys.exit(0)
 name = "shared" if title.startswith("conflict") else title
-Path(name).write_text(title)
+Path(name).write_text(reply)
 time.sleep(0.35)
 emit("end")
 if title == "crash":
     sys.exit(7)
 if title != "no report":
     Path(report).write_text(json.dumps({"summary": "checked " + title, "files": [name]}))
+if os.isatty(0):
+    time.sleep(20)  # Interactive TUIs remain open after finishing their turn.
 '''
 
 
@@ -249,6 +254,63 @@ def test_store_and_wait_states(base):
     run(other, BIN, "swarm", "1", "--once", status=1)
 
 
+def install_pane_fixture(base):
+    # A multiplexer window has a controlling terminal, receives keyboard input
+    # and outlives the short CLI call that opened it.
+    mux = base / "tmux"
+    mux.write_text(r"""#!/usr/bin/env python3
+import os, pty, select, subprocess, sys, time
+args = sys.argv[1:]
+if args[0] == "display-message":
+    print("$0")
+elif args[0] == "new-window":
+    start = args.index("-c") + 2
+    subprocess.Popen([sys.executable, __file__, "pane", *args[start:]],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+elif args[0] == "pane":
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(args[1], args[1:])
+    data = b""
+    sent = False
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not os.waitpid(pid, os.WNOHANG)[0]:
+        if not select.select([fd], [], [], .1)[0]: continue
+        try: chunk = os.read(fd, 65536)
+        except OSError: break
+        if not chunk: break
+        data += chunk
+        if b"Waiting for your instruction" in data and not sent:
+            os.write(fd, b"Use the revised title\n")
+            sent = True
+else:
+    sys.exit(2)
+""")
+    mux.chmod(0o755)
+
+
+def test_native_sessions(base):
+    repo = repo_at(base, "interactive sessions")
+    ids = [ticket(repo, f"interactive {i}") for i in range(4)]
+    env = dict(os.environ, TMUX_PANE="%1")
+    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--codex", "local:high",
+            "--omp", "provider/m4", "--claude", "haiku", "--pi"]
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    starts = {e[2]: e[3] for e in events() if e[0] == "start"}
+    assert starts == {"codex": ["--sandbox", "workspace-write", "--model", "local", "-c",
+                                'model_reasoning_effort="high"'], "claude": ["--model", "haiku"],
+                      "omp": ["--model", "provider/m4"], "pi": []}, starts
+    for i, tid in enumerate(ids):
+        assert show(repo, tid)["status"] == "done"
+        assert (repo / f"interactive {i}").read_text() == "Use the revised title"
+    left = ticket(repo, "leave the session")
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 1
+    assert show(repo, left)["status"] == "open" and show(repo, left)["workspace_branch"]
+
+
 def test_terminal_helpers(base):
     repo = repo_at(base, "terminal with 'quotes'")
     tid = ticket(repo, "terminal job")
@@ -262,8 +324,13 @@ case "$1 $2" in
     fi ;;
  'pane report-agent'|'pane report-metadata'|'pane release-agent') echo "$*" >> "$SIDEBAR_CALLS" ;;
 'tab rename') test "$3" = tab ;;
-'pane run') test "$3" = supervisor && /bin/sh -c "$4" ;;
-'tab create') exit 1 ;; # Even a failed log tab must leave the assignment running.
+'pane run')
+    if test "$3" = supervisor; then /bin/sh -c "$4"; else
+        tmux new-window -c "$PWD" /bin/sh -c "$4"
+    fi ;;
+'tab create')
+    if test -f "$MOCK_HERDR_BAD.tab"; then exit 1; fi
+    echo '{"result":{"root_pane":{"pane_id":"demo:worker"}}}' ;;
 *) exit 7 ;;
 esac
 """)
@@ -273,40 +340,21 @@ esac
     env = dict(os.environ, HERDR_ENV="1", HERDR_WORKSPACE_ID="workspace", MOCK_HERDR_BAD=str(bad))
     env["expected hint"] = note
     args = [BIN, "swarm", "1", "--herdr", "--once", "--note", note]
-    # The log pane registers itself and releases its entry on completion.
-    env["HERDR_PANE_ID"] = "demo:worker"
     calls = base / "sidebar-calls"
     env["SIDEBAR_CALLS"] = str(calls)
-    finished_log = base / "finished.log"
-    finished_log.write_text("worker activity")
-    finished_log.with_suffix(".finished").touch()
-    sidebar = [BIN, "swarm", "--herdr-worker", str(finished_log), str(os.getpid()),
-               "claude", "Haiku 5.5", "Count the trails"]
-    p = subprocess.run(sidebar, env=env, capture_output=True, text=True, timeout=5)
-    assert p.returncode == 0 and p.stdout == "worker activity"
-    actions = calls.read_text().splitlines()
-    assert len(actions) == 3 and "report-agent demo:worker" in actions[0]
-    assert "--state working" in actions[0] and "--title Count the trails" in actions[1]
-    assert "--display-agent Haiku 5.5" in actions[1] and "release-agent demo:worker" in actions[2]
     bad.touch()
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
     assert p.returncode == 1 and show(repo, tid)["status"] == "open"
     bad.unlink()
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
-    assert p.returncode == 0 and b"could not open log window" in p.stderr, p.stderr
-    assert show(repo, tid)["status"] == "done"
-
-    log = base / "ticket.log"
-    log.write_bytes(b"first\n")
-    follower = subprocess.Popen([BIN, "swarm", "--follow-log", str(log), str(os.getpid())],
-                                stdout=subprocess.PIPE)
-    assert follower.stdout.readline() == b"first\n"
-    with log.open("ab") as f:
-        f.write(b"final bytes")
-    log.with_suffix(".finished").touch()
-    assert follower.communicate(timeout=5)[0] == b"final bytes" and follower.returncode == 0
-    log.with_suffix(".finished").unlink()
-    assert run(repo, BIN, "swarm", "--follow-log", str(log), str(follower.pid)) == "first\nfinal bytes"
+    assert p.returncode == 0 and show(repo, tid)["status"] == "done", p.stderr
+    actions = calls.read_text()
+    assert "report-agent demo:worker" in actions and "--state working" in actions
+    assert "--title terminal job" in actions
+    no_pane = ticket(repo, "pane unavailable")
+    Path(str(bad) + ".tab").touch()
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
+    assert p.returncode == 1 and show(repo, no_pane)["status"] == "open"
 
 
 def test_live_dashboard(base):
@@ -321,7 +369,7 @@ def test_live_dashboard(base):
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     resize(20, 100)
     env = dict(os.environ, TERM="xterm-256color")
-    env.pop("TMUX_PANE", None)
+    env["TMUX_PANE"] = "%1"
     p = subprocess.Popen([BIN, "swarm", "2", "--supervise", "tmux", "--claude", "claude-haiku-5-5"],
                          cwd=repo, env=env, stdin=subprocess.DEVNULL, stderr=slave)
     def frame(*markers):
@@ -342,13 +390,6 @@ def test_live_dashboard(base):
         assert local not in rows and queued not in rows and "0 failed" not in view
         assert re.search(r"hang dashboard +\d+s +Haiku 5\.5", view), view
         assert "/tmp/" not in view and "assigned to" not in view
-        logfile = next(base.glob("agenticket-swarm-*/" + local + ".log"))
-        deadline = time.monotonic() + 5
-        while "Read  trails.csv" not in logfile.read_text() and time.monotonic() < deadline:
-            time.sleep(.05)
-        activity = logfile.read_text()
-        assert "Checking the input." in activity and "Read  trails.csv" in activity
-        assert "internal-fixture" not in activity
         resize(9, 32)
         view = frame("Running  2/2", "Blocked", "Ctrl-C")
         assert local not in view and queued not in view
@@ -456,7 +497,8 @@ if __name__ == "__main__":
             path.write_text(FAKE)
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
-        for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict,
+        install_pane_fixture(base)
+        for test in (test_native_sessions, test_rotation, test_model_selection, test_failures, test_merge_conflict,
                      test_completion_reports, test_store_and_wait_states, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))

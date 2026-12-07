@@ -50,6 +50,7 @@ add 'Summarize the trail network' 'Read the integrated count.txt and distance.tx
 
 printf 'Demo checkout: %s\n' "$PWD"
 echo 'Two real Claude Haiku workers will process four tickets using your configured account.'
+echo 'Open a worker tab to type a follow-up or answer a Claude permission prompt.'
 echo 'Watch the two running tickets, a ready ticket and a blocked summary.'
 echo 'When all four finish, summary.txt should contain "3 trails, 19 km".'
 echo 'Ctrl-C in Supervisor stops dispatch. Assigned workers can finish in this checkout.'

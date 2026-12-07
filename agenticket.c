@@ -22,6 +22,9 @@
 #include <libgen.h>
 #include <locale.h>
 #include <sys/ioctl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <wchar.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -4391,78 +4394,6 @@ static const char *sw_member(const char *object, const char *name) {
     return NULL;
 }
 
-static const char *sw_json_string(const char *object, const char *key) {
-    const char *value = sw_member(object, key);
-    if (!value) return "";
-    JsonParser jp = {value};
-    const char *str = sw_string(&jp);
-    return str ? str : "";
-}
-
-/* Render public Claude messages and tool calls as they arrive. Keep protocol
- * metadata and private reasoning out of the human-readable worker log. */
-static void sw_activity_line(const char *label, const char *value) {
-    fputs(label, stdout);
-    for (const unsigned char *p = (const unsigned char *)value; *p; p++)
-        putchar((*p < 32 && *p != '\n' && *p != '\t') || *p == 127 ? ' ' : *p);
-    putchar('\n');
-}
-
-static void sw_claude_event(const char *line) {
-    const char *type = sw_json_string(line, "type");
-    if (!*type) {
-        if (line[strspn(line, " \t")] == '{') return;
-        sw_activity_line("", line);
-        return;
-    }
-    if (!strcmp(type, "result")) {
-        const char *error = sw_member(line, "is_error");
-        if (error && !strncmp(error, "true", 4))
-            sw_activity_line("Claude error: ", sw_json_string(line, "result"));
-        return;
-    }
-    if (strcmp(type, "assistant")) return;
-    const char *content = sw_member(sw_member(line, "message"), "content");
-    if (!content) return;
-    JsonParser jp = {content};
-    if (!sw_char(&jp, '[')) return;
-    do {
-        const char *block = jp.p;
-        if (!jp_skip_value(&jp, 0)) break;
-        const char *kind = sw_json_string(block, "type");
-        if (!strcmp(kind, "text")) {
-            sw_activity_line("", sw_json_string(block, "text"));
-        } else if (!strcmp(kind, "tool_use")) {
-            const char *name = sw_json_string(block, "name");
-            const char *input = sw_member(block, "input");
-            const char *detail = sw_json_string(input, "description");
-            if (!*detail) detail = sw_json_string(input, "file_path");
-            if (!*detail) detail = sw_json_string(input, "command");
-            if (!*detail) detail = sw_json_string(input, "pattern");
-            sw_activity_line(sw_fmt("%s%s", name, *detail ? "  " : ""), detail);
-        }
-    } while (sw_char(&jp, ','));
-}
-
-static int sw_stream_claude(int fd) {
-    FILE *stream = fdopen(fd, "r");
-    if (!stream) return 1;
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t len;
-    while ((len = getline(&line, &cap, stream)) >= 0) {
-        SwAlloc *mark = sw_allocations;
-        if (len && line[len-1] == '\n') line[len-1] = 0;
-        sw_claude_event(line);
-        fflush(stdout);
-        sw_clear(mark);
-    }
-    free(line);
-    bool ok = !ferror(stream) && !ferror(stdout);
-    fclose(stream);
-    return ok ? 0 : 1;
-}
-
 static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     time_t renew = time(NULL) + 60;
     for (;;) {
@@ -4488,6 +4419,8 @@ static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     }
 }
 
+static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, const char *const *args);
+
 static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     const Ticket *t = j->ticket;
     StrBuf note = {0};
@@ -4505,14 +4438,17 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
         note.len ? "\n\nPrevious handoff: " : "", note.len ? note.data : "",
         s->note ? "\n\nAdditional user instruction: " : "", s->note ? s->note : "");
     sb_free(&note);
+    if (s->supervise)
+        prompt = sw_fmt("%s\n\nPublishing the completion report closes this terminal session. "
+                        "Finish all work and user follow-ups before writing it.", prompt);
     const char *args[16] = {w->binary};
     int n = 1;
     bool codex = !strcmp(w->name, "codex");
     if (codex) {
-        args[n++] = "exec";
+        if (!s->supervise) args[n++] = "exec";
         args[n++] = "--sandbox";
         args[n++] = "workspace-write";
-    } else if (!strchr(w->name, '/'))
+    } else if (!s->supervise && !strchr(w->name, '/'))
         args[n++] = "-p";
     if (*w->model) {
         args[n++] = "--model";
@@ -4522,56 +4458,16 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
         args[n++] = codex ? "-c" : !strcmp(w->name, "claude") ? "--effort" : "--thinking";
         args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
     }
-    bool stream = s->supervise && !strcmp(w->name, "claude");
-    int channel[2];
-    pid_t formatter = -1;
-    if (stream) {
-        args[n++] = "--verbose";
-        args[n++] = "--output-format";
-        args[n++] = "stream-json";
-        if (pipe(channel)) { perror("swarm activity pipe"); return 1; }
-        formatter = fork();
-        if (!formatter) {
-            close(channel[1]);
-            _exit(sw_stream_claude(channel[0]));
-        }
-        close(channel[0]);
-        if (formatter < 0) { close(channel[1]); perror("swarm activity fork"); return 1; }
-    }
     args[n] = prompt;
+    if (s->supervise) return sw_interactive(j, w, s, args);
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
-        if (stream) {
-            if (dup2(channel[1], STDOUT_FILENO) < 0) _exit(126);
-            close(channel[1]);
-        }
         sw_exec(j->tree, args);
     }
-    if (stream) close(channel[1]);
-    if (pid < 0) {
-        if (formatter > 0) sw_wait(formatter);
-        perror("swarm fork");
-        return 1;
-    }
+    if (pid < 0) { perror("swarm fork"); return 1; }
     (void)setpgid(pid, pid);
-    int result = sw_monitor_harness(pid, t, s);
-    if (formatter > 0) {
-        /* A background tool can inherit stdout beyond the harness lifetime. */
-        for (int i = 0; i < 50; i++) {
-            int status;
-            pid_t ended = waitpid(formatter, &status, WNOHANG);
-            if (ended == formatter) {
-                if (status) fprintf(stderr, "swarm: activity log ended early\n");
-                return result;
-            }
-            if (ended < 0 && errno != EINTR) return result;
-            sw_pause(100);
-        }
-        kill(formatter, SIGTERM);
-        sw_wait(formatter);
-    }
-    return result;
+    return sw_monitor_harness(pid, t, s);
 }
 
 static int sw_repo_lock(Swarm *s, const Ticket *t) {
@@ -4658,87 +4554,209 @@ static const char *sw_herdr(const char *session, const char *const *params) {
 
 static int sw_clip(StrBuf *out, const char *text, int width);
 
-static bool sw_view(Swarm *s, const SwAssignment *j, const SwWorker *w, pid_t pid) {
+static bool sw_open_worker(Swarm *s, const SwAssignment *j, const SwWorker *w, const char *socket_path) {
     StrBuf caption = {0};
     sw_clip(&caption, j->ticket->title, 26);
     const char *title = caption.data ? sw_keep(caption.data) : j->ticket->id;
-    char *number = sw_fmt("%ld", (long)pid);
     if (!strcmp(s->supervise, "tmux")) {
         const char *pane = getenv("TMUX_PANE");
         if (!pane) return false;
-        char *session =
-            sw_output(NULL, SW_ARGS("tmux", "display-message", "-p", "-t", pane, "#{session_id}"));
-        return session && !SW_RUN(NULL, "tmux", "new-window", "-d", "-t", sw_fmt("%s:", session), "-n", title,
-                                  "-c", s->run_dir, s->cli, "swarm", "--follow-log", j->log, number);
+        char *session = sw_output(NULL, SW_ARGS("tmux", "display-message", "-p", "-t", pane, "#{session_id}"));
+        return session && !SW_RUN(NULL, "tmux", "new-window", "-d", "-t", sw_fmt("%s:", session),
+                                  "-n", title, "-c", j->tree, s->cli, "swarm", "--pane-worker", socket_path);
     }
     const char *workspace = getenv("HERDR_WORKSPACE_ID");
     if (!workspace) return false;
     const char *tab = sw_herdr(NULL, SW_ARGS("tab", "create", "--workspace", workspace, "--label", title,
-                                             "--cwd", s->run_dir, "--no-focus"));
+                                             "--cwd", j->tree, "--no-focus"));
     char *pane = sw_herdr_id(tab, "root_pane", "pane_id");
-    return pane &&
-           sw_herdr(NULL,
-                    SW_ARGS("pane", "run", pane,
-                            sw_command(SW_ARGS("exec", s->cli, "swarm", "--herdr-worker", j->log, number,
-                                               sw_basename(w->name), w->display, title))));
+    if (!pane) return false;
+    if (!sw_herdr(NULL, SW_ARGS("pane", "run", pane, sw_command(
+            SW_ARGS("exec", s->cli, "swarm", "--pane-worker", socket_path))))) {
+        sw_herdr(NULL, SW_ARGS("pane", "close", pane));
+        return false;
+    }
+    /* Native integrations can supply their own lifecycle events too. */
+    const char *agent = sw_basename(w->name);
+    if (sw_herdr(NULL, SW_ARGS("pane", "report-agent", pane, "--source", "agenticket",
+                               "--agent", agent, "--state", "working", "--message", title)))
+        sw_herdr(NULL, SW_ARGS("pane", "report-metadata", pane, "--source", "agenticket", "--agent", agent,
+                               "--display-agent", w->display, "--title", title));
+    return true;
 }
 
-static int sw_follow(const char *path, const char *number) {
-    size_t len = strlen(path);
-    int pid;
-    if (len < 4 || strcmp(path + len - 4, ".log") || !sw_number(number, &pid)) return 2;
-    char *marker = sw_fmt("%.*s.finished", (int)(len - 4), path);
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        perror(path);
+/* Each pane owns a real controlling terminal. Its connection to the detached
+ * lease keeper carries argv and lifecycle signals only, never terminal I/O. */
+static bool sw_transfer(int fd, void *data, size_t size, bool sending) {
+    char *p = data;
+    while (size) {
+        ssize_t n = sending ? write(fd, p, size) : read(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+static int sw_readable(int fd, int milliseconds) {
+    struct pollfd p = {fd, POLLIN, 0};
+    int ready;
+    do { ready = poll(&p, 1, milliseconds); } while (ready < 0 && errno == EINTR);
+    return ready;
+}
+
+static int sw_pane_socket(const char *path, bool server) {
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) return -1;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) { perror("swarm pane socket"); return -1; }
+    bool ok = server ? !bind(fd, (struct sockaddr *)&addr, sizeof(addr)) && !listen(fd, 1)
+                     : !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (ok && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) return fd;
+    perror("swarm pane connection");
+    close(fd);
+    return -1;
+}
+
+static int sw_interactive(const SwAssignment *j, const SwWorker *w, Swarm *s, const char *const *args) {
+    char dir[] = "/tmp/agenticket-pane-XXXXXX";
+    if (!mkdtemp(dir)) { perror("swarm pane directory"); return 1; }
+    char *path = sw_fmt("%s/control", dir);
+    int listener = sw_pane_socket(path, true);
+    int fd = -1;
+    if (listener >= 0) {
+        if (sw_open_worker(s, j, w, path) && sw_readable(listener, 20000) > 0) {
+            do { fd = accept(listener, NULL, NULL); } while (fd < 0 && errno == EINTR);
+        }
+        close(listener);
+    }
+    unlink(path);
+    rmdir(dir);
+    if (fd < 0) {
+        fprintf(stderr, "swarm: could not start the interactive worker pane\n");
         return 1;
     }
-    char buf[8192];
-    bool complete = false;
-    for (;;) {
-        size_t n = fread(buf, 1, sizeof(buf), f);
-        if (n && (fwrite(buf, 1, n, stdout) != n || fflush(stdout))) {
-            fclose(f);
-            return 1;
-        }
-        if (ferror(f)) {
-            fclose(f);
-            return 1;
-        }
-        if (n) continue;
-        if (complete) break;
-        complete = !access(marker, F_OK) || (kill(pid, 0) < 0 && errno == ESRCH);
-        if (!complete) sw_pause(200);
-        clearerr(f);
+    signal(SIGPIPE, SIG_IGN);
+    StrBuf packet = {0};
+    const char *fields[] = {s->store, getenv("PATH"), j->tree};
+    for (size_t i = 0; i < 3; i++) {
+        sb_append(&packet, fields[i]);
+        sb_append_char(&packet, 0);
     }
-    return fclose(f) != 0;
+    for (size_t i = 0; args[i]; i++) {
+        sb_append(&packet, args[i]);
+        sb_append_char(&packet, 0);
+    }
+    uint32_t length = (uint32_t)packet.len;
+    bool ok = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && length == packet.len &&
+              sw_transfer(fd, &length, sizeof(length), true) && sw_transfer(fd, packet.data, length, true);
+    sb_free(&packet);
+    const char *report = sw_fmt("%s/%s", j->tree, j->result);
+    time_t renew = time(NULL) + 60;
+    bool stopping = false;
+    int result = 1;
+    while (ok) {
+        int ready = sw_readable(fd, 200);
+        if (ready != 0) {
+            char status;
+            if (ready > 0 && sw_transfer(fd, &status, 1, false) && status == '0') result = 0;
+            break;
+        }
+        if (time(NULL) >= renew) {
+            if (!sw_owned(s, j->ticket, s->root, "heartbeat", "--ttl", "30m")) break;
+            renew = time(NULL) + 60;
+        }
+        if (!stopping && !access(report, F_OK)) {
+            SwAlloc *mark = sw_allocations;
+            SwReport completion = {0};
+            stopping = sw_report(j, report, &completion);
+            sw_clear(mark);
+            char stop = 'D';
+            if (stopping && !sw_transfer(fd, &stop, 1, true) && errno != EPIPE) break;
+        }
+    }
+    close(fd);
+    if (result) fprintf(stderr, "swarm: interactive worker disconnected or exited unsuccessfully\n");
+    return result;
 }
 
-/* The log viewer owns its own sidebar entry for as long as its pane exists.
- * This also works when an assigned worker outlives the supervisor. */
-static int sw_herdr_worker(char **args) {
-    const char *pane = getenv("HERDR_PANE_ID");
-    const char *agent = args[2], *display = args[3], *title = args[4];
-    if (isatty(STDOUT_FILENO) && getenv("TERM") && strcmp(getenv("TERM"), "dumb")) {
-        fputs("\033[H\033[2J", stdout);
-        sw_activity_line("", title);
-        sw_activity_line("", display);
-        putchar('\n');
-        fflush(stdout);
+static volatile sig_atomic_t sw_pane_stopped;
+static void sw_pane_stop(int sig) { sw_pane_stopped = sig; }
+
+static int sw_pane_worker(const char *path) {
+    if (!isatty(0) || !isatty(1) || !isatty(2)) {
+        fprintf(stderr, "swarm: worker requires an interactive terminal\n");
+        return 1;
     }
-    bool registered = pane && sw_herdr(NULL, SW_ARGS("pane", "report-agent", pane, "--source", "agenticket",
-                                "--agent", agent, "--state", "working", "--message", title));
-    if (registered) {
-        sw_herdr(NULL, SW_ARGS("pane", "report-metadata", pane, "--source", "agenticket", "--agent", agent,
-                              "--display-agent", display, "--title", title));
-    } else {
-        fprintf(stderr, "swarm: Herdr sidebar registration failed; showing the worker log here\n");
+    int fd = sw_pane_socket(path, false);
+    if (fd < 0) return 1;
+    uint32_t length;
+    long limit = sysconf(_SC_ARG_MAX);
+    if (!sw_transfer(fd, &length, sizeof(length), false) || !length ||
+        length > (limit > 0 ? limit : 2097152L)) { close(fd); return 1; }
+    char *packet = sw_keep(malloc(length));
+    if (!sw_transfer(fd, packet, length, false) || packet[length-1]) { close(fd); return 1; }
+    const char *fields[20] = {0};
+    size_t n = 0;
+    for (size_t pos = 0; pos < length; pos += strlen(packet + pos) + 1) {
+        if (n + 1 == sizeof(fields)/sizeof(fields[0])) { close(fd); return 1; }
+        fields[n++] = packet + pos;
     }
-    int rc = sw_follow(args[0], args[1]);
-    if (registered)
-        sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent", agent));
-    return rc;
+    if (n < 4 || setenv("AGENTICKET_DIR", fields[0], 1) || setenv("PATH", fields[1], 1)) {
+        close(fd);
+        return 1;
+    }
+
+    struct sigaction action = {0};
+    action.sa_handler = sw_pane_stop;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGHUP, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    /* Put the harness (including its tools) in the foreground. Keystrokes,
+     * resizes and Ctrl-C then have their normal native-terminal semantics. */
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fd);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGTTOU, SIG_IGN);
+        if (setpgid(0, 0) || tcsetpgrp(STDIN_FILENO, getpid())) { perror("swarm foreground"); _exit(1); }
+        signal(SIGTTOU, SIG_DFL);
+        sw_exec(fields[2], fields + 3);
+    }
+    if (pid < 0) { close(fd); return 1; }
+    (void)setpgid(pid, pid);
+    signal(SIGPIPE, SIG_IGN);
+    int status;
+    char result = '1';
+    for (;;) {
+        pid_t ended = waitpid(pid, &status, WNOHANG);
+        if (ended == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) result = '0';
+            break;
+        }
+        if (ended < 0 && errno != EINTR) break;
+        int ready = sw_readable(fd, 200);
+        if (!ready && !sw_pane_stopped) continue;
+        char stop;
+        if (ready > 0 && sw_transfer(fd, &stop, 1, false) && stop == 'D') result = '0';
+        kill(-pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(pid, &status, WNOHANG) == pid) break;
+            sw_pause(100);
+        }
+        break;
+    }
+    kill(-pid, SIGKILL);
+    (void)sw_wait(pid);
+    sw_transfer(fd, &result, 1, true);
+    close(fd);
+    return result == '0' ? 0 : 1;
 }
+
 
 static int sw_terminal(Swarm *s, int argc, char **argv) {
     bool tmux = !strcmp(s->backend, "tmux");
@@ -4918,8 +4936,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         fprintf(stderr, "swarm: %s | %s | %s\n", t->id, w->label, j.tree);
         bool ok = sw_work(s, &j, w);
         if (!ok) sw_release(s, t);
-        int marker = open(sw_fmt("%s/%s.finished", s->run_dir, t->id), O_WRONLY | O_CREAT, 0600);
-        if (marker >= 0) close(marker);
+        fprintf(stderr, "swarm: %s %s\n", t->id, ok ? "completed" : "stopped");
         _exit(ok ? 0 : 1);
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
@@ -4931,8 +4948,6 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     job->pid = pid;
     job->label = w->display;
     if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, j.log);
-    if (s->supervise && !sw_view(s, &j, w, pid))
-        sw_event(s, "could not open log window; %s continues", t->id);
     return true;
 }
 
@@ -5311,7 +5326,7 @@ static char *sw_resolve_store(const char *path) {
 }
 
 static int cmd_swarm(const char *program, const char *dir, int argc, char **argv) {
-    if (argc == 6 && !strcmp(argv[0], "--herdr-worker")) return sw_herdr_worker(argv + 1);
+    if (argc == 2 && !strcmp(argv[0], "--pane-worker")) return sw_pane_worker(argv[1]);
     for (int i = 0; i < argc; i++)
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             puts("Usage: agenticket swarm N [--codex [MODEL[:LEVEL]]] [--omp [MODEL[:LEVEL]]]\n"
@@ -5324,7 +5339,6 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.");
             return 0;
         }
-    if (argc == 3 && !strcmp(argv[0], "--follow-log")) return sw_follow(argv[1], argv[2]);
     Swarm s = {0};
     s.busy = -1;
     if (!sw_parse(&s, argc, argv, &dir)) {
