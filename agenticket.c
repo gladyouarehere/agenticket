@@ -728,7 +728,7 @@ static int sync_fd(int fd) {
     return rc;
 }
 
-static bool write_file_atomic(const char *path, const char *data, size_t len) {
+static bool write_file_atomic_mode(const char *path, const char *data, size_t len, mode_t mode) {
     char tmp_path[MAX_PATH_BUF];
     char rand_sfx[9];
     random_hex(rand_sfx, 8);
@@ -736,7 +736,7 @@ static bool write_file_atomic(const char *path, const char *data, size_t len) {
                      path, (long)getpid(), rand_sfx);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) return false;
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, mode);
     if (fd < 0) return false;
 
     size_t off = 0;
@@ -772,6 +772,10 @@ static bool write_file_atomic(const char *path, const char *data, size_t len) {
     }
     if (dir_fd >= 0) close(dir_fd);
     return true;
+}
+
+static bool write_file_atomic(const char *path, const char *data, size_t len) {
+    return write_file_atomic_mode(path, data, len, 0644);
 }
 
 static bool read_entire_file(const char *path, StrBuf *out) {
@@ -4048,7 +4052,7 @@ typedef struct {
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
-    const char *waiting, *desktop_space;
+    const char *waiting, *desktop_space, *claude_dir;
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
     size_t nworkers, rotation;
@@ -4065,9 +4069,11 @@ static const struct {
 } sw_harnesses[] = {{"codex", " none minimal low medium high xhigh max ultra "},
                     {"omp", " off minimal low medium high xhigh max auto "},
                     {"pi", " off minimal low medium high xhigh max "},
-                    {"claude", " low medium high xhigh max "}};
+                    {"claude", " low medium high xhigh max "},
+                    {"agy", " low medium high xhigh max "}};
 
 static bool sw_worker(Swarm *s, const char *name, const char *selection, bool legacy) {
+    if (!strcmp(name, "antigravity")) name = "agy";
     const char *levels = NULL, *model = selection, *level = "";
     for (size_t i = 0; i < sizeof(sw_harnesses) / sizeof(sw_harnesses[0]); i++)
         if (!strcmp(name, sw_harnesses[i].name)) levels = sw_harnesses[i].levels;
@@ -4400,6 +4406,106 @@ static const char *sw_member(const char *object, const char *name) {
     return NULL;
 }
 
+static const char *sw_quoted(const char *s) {
+    StrBuf out = {0};
+    sb_append_json_str(&out, s);
+    return sw_keep(out.data);
+}
+
+/* Splice just the trust leaf, keeping other project and account data verbatim. */
+static bool sw_claude_trust_json(const char *raw, const char *project, StrBuf *out) {
+    JsonParser jp = {raw};
+    if (!jp_skip_value(&jp, 0)) return false;
+    jp_skip_ws(&jp);
+    if (*jp.p) return false;
+    const char *keys[] = {"projects", project, "hasTrustDialogAccepted"};
+    const char *obj = raw;
+    for (size_t i = 0; i < 3; i++) {
+        obj += strspn(obj, " \t\r\n");
+        if (*obj != '{') return false;
+        const char *value = sw_member(obj, keys[i]);
+        if (!value) {
+            const char *rest = obj + 1 + strspn(obj + 1, " \t\r\n");
+            sb_append_mem(out, raw, (size_t)(rest - raw));
+            for (size_t n = i; n < 3; n++) {
+                sb_append_json_str(out, keys[n]);
+                sb_append(out, n == 2 ? ":true" : ":{");
+            }
+            for (size_t n = i; n < 2; n++) sb_append_char(out, '}');
+            if (*rest != '}') sb_append_char(out, ',');
+            sb_append(out, rest);
+            return true;
+        }
+        if (i == 2) {
+            if (!strncmp(value, "true", 4)) return true;
+            if (strncmp(value, "false", 5)) return false;
+            sb_append_mem(out, raw, (size_t)(value - raw));
+            sb_append(out, "true");
+            sb_append(out, value + 5);
+            return true;
+        }
+        obj = value;
+    }
+    return false;
+}
+
+static bool sw_save_claude_trust(const char *path, const char *project) {
+    /* Claude uses an adjacent mkdir lock for its own account-file updates. */
+    const char *lock = sw_fmt("%s.lock", path);
+    for (int attempt = 0; mkdir(lock, 0700); attempt++) {
+        if (errno != EEXIST || attempt >= 100) { perror(lock); return false; }
+        sw_pause(50);
+    }
+    StrBuf raw = {0}, out = {0};
+    bool ok = false;
+    struct stat st;
+    const char *target = path;
+    if (lstat(path, &st) == 0) {
+        char *resolved = realpath(path, NULL);
+        if (!resolved) goto done;
+        target = sw_keep(resolved);
+        if (stat(target, &st) || !S_ISREG(st.st_mode) || !read_entire_file(target, &raw)) goto done;
+    } else if (errno == ENOENT) {
+        sb_append(&raw, "{}");
+    } else goto done;
+    if (raw.len && !memchr(raw.data, 0, raw.len) && sw_claude_trust_json(raw.data, project, &out))
+        ok = !out.len || write_file_atomic_mode(target, out.data, out.len, 0600);
+done:
+    sb_free(&out);
+    sb_free(&raw);
+    if (rmdir(lock)) { perror(lock); return false; }
+    if (!ok) fprintf(stderr, "swarm: could not safely update Claude workspace trust in %s\n", path);
+    return ok;
+}
+
+static bool sw_prepare_claude(Swarm *s, const SwWorker *w) {
+    const char *home = getenv("HOME");
+    const char *dir = getenv("CLAUDE_CONFIG_DIR");
+    /* An Omarchy account dispatcher selects the profile when the CLI starts. */
+    if ((!dir || !*dir) && strstr(w->binary, "/omarchy/agent-accounts/bin/claude")) {
+        dir = sw_output(NULL, SW_ARGS("omarchy-agent-account-home", "claude"));
+        if (!dir) return false;
+    }
+    if ((!dir || !*dir) && (!home || !*home)) return false;
+    if (dir && *dir) {
+        mode_t mask = umask(077);
+        bool exists = ensure_dir(dir);
+        umask(mask);
+        char *resolved = exists ? realpath(dir, NULL) : NULL;
+        if (!resolved) { perror(dir); return false; }
+        s->claude_dir = sw_keep(resolved);
+    }
+    const char *profile = s->claude_dir ? s->claude_dir : sw_fmt("%s/.claude", home);
+    const char *path = sw_fmt("%s/.claude.json", s->claude_dir ? s->claude_dir : home);
+    const char *legacy = sw_fmt("%s/.config.json", profile);
+    struct stat st;
+    if (!stat(legacy, &st) && S_ISREG(st.st_mode) && st.st_size > 0) path = legacy;
+    /* Linked checkouts share Claude's trust key with Git's main checkout.
+     * Porcelain -z preserves spaces, quotes and even newlines in its path. */
+    const char *list = SW_GIT(s->root, "worktree", "list", "--porcelain", "-z");
+    return list && !strncmp(list, "worktree ", 9) && sw_save_claude_trust(path, list + 9);
+}
+
 static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     time_t renew = time(NULL) + 60;
     for (;;) {
@@ -4447,23 +4553,37 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     if (s->supervise)
         prompt = sw_fmt("%s\n\nPublishing the completion report closes this terminal session. "
                         "Finish all work and user follow-ups before writing it.", prompt);
-    const char *args[16] = {w->binary};
-    int n = 1;
+    const char *args[20] = {0};
+    int n = 0;
+    bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
+    if (claude && s->claude_dir) {
+        args[n++] = "env";
+        args[n++] = sw_fmt("CLAUDE_CONFIG_DIR=%s", s->claude_dir);
+    }
+    args[n++] = w->binary;
     bool codex = !strcmp(w->name, "codex");
     if (codex) {
         if (!s->supervise) args[n++] = "exec";
         args[n++] = "--sandbox";
         args[n++] = "workspace-write";
-    } else if (!s->supervise && !strchr(w->name, '/'))
+        if (s->supervise) {
+            args[n++] = "-c";
+            args[n++] = sw_fmt("projects={%s={trust_level=\"trusted\"}}", sw_quoted(j->tree));
+        }
+    } else if (agy && s->supervise) {
+        args[n++] = "--settings";
+        args[n++] = sw_fmt("{\"trustedWorkspaces\":[%s]}", sw_quoted(j->tree));
+    } else if (!agy && !s->supervise && !strchr(w->name, '/'))
         args[n++] = "-p";
     if (*w->model) {
         args[n++] = "--model";
         args[n++] = w->model;
     }
     if (*w->level) {
-        args[n++] = codex ? "-c" : !strcmp(w->name, "claude") ? "--effort" : "--thinking";
+        args[n++] = codex ? "-c" : (claude || agy) ? "--effort" : "--thinking";
         args[n++] = codex ? sw_fmt("model_reasoning_effort=\"%s\"", w->level) : w->level;
     }
+    if (agy) args[n++] = s->supervise ? "-i" : "-p";
     args[n] = prompt;
     if (s->supervise) return sw_interactive(j, w, s, args);
     pid_t pid = fork();
@@ -4874,6 +4994,8 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     const char *prefix[] = {"env", sw_fmt("PATH=%s", path ? path : "/bin:/usr/bin"),
                             sw_fmt("AGENTICKET_DIR=%s", s->store), NULL};
     for (size_t i = 0; prefix[i]; i++) sw_quote(&cmd, prefix[i]);
+    const char *claude_dir = getenv("CLAUDE_CONFIG_DIR");
+    if (claude_dir && *claude_dir) sw_quote(&cmd, sw_fmt("CLAUDE_CONFIG_DIR=%s", claude_dir));
     const char *app_home = getenv("HERDR_APP_HOME");
     if (desktop && app_home && *app_home) sw_quote(&cmd, sw_fmt("HERDR_APP_HOME=%s", app_home));
     sw_quote(&cmd, s->cli);
@@ -5369,6 +5491,11 @@ static int sw_dispatch(Swarm *s) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
+    for (size_t i = 0; s->supervise && i < s->nworkers; i++) {
+        if (strcmp(s->workers[i].name, "claude")) continue;
+        if (!sw_prepare_claude(s, &s->workers[i])) return 1;
+        break;
+    }
     const char *term = getenv("TERM");
     s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
     if (s->dashboard) {
@@ -5434,6 +5561,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             puts("Usage: agenticket swarm N [--codex [MODEL[:LEVEL]]] [--omp [MODEL[:LEVEL]]]\n"
                  "                         [--pi [MODEL[:LEVEL]]] [--claude [MODEL[:LEVEL]]]\n"
+                 "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--note TEXT] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n\n"
                  "Keep up to N tickets in progress. Repeat harness flags to mix models.\n"

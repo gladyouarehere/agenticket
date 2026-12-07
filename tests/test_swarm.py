@@ -152,7 +152,7 @@ def test_rotation(base):
 def test_model_selection(base):
     repo = repo_at(base, "model selection")
     custom = str(base / "launcher")
-    for n in range(7):
+    for n in range(8):
         ticket(repo, f"selection {n}")
     for invalid in (["--claude", "opus:ultra"], ["--codex", "m:"], ["--omp", ":high"],
                     ["--unknown"], ["--worker", "./missing"]):
@@ -160,7 +160,7 @@ def test_model_selection(base):
     assert not events()
     run(repo, BIN, "swarm", "1", "--once", "--codex", "--omp", "provider/model:free",
         "--pi=provider/model:8b:high", "--claude", "sonnet:medium", "--claude", "opus",
-        "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
+        "--agy", "gemini:medium", "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
         ("codex", ["exec", "--sandbox", "workspace-write"]),
@@ -169,6 +169,7 @@ def test_model_selection(base):
         ("claude", ["-p", "--model", "sonnet", "--effort", "medium"]),
         ("claude", ["-p", "--model", "opus"]),
         ("launcher", ["--model", "custom:model"]),
+        ("agy", ["--model", "gemini", "--effort", "medium", "-p"]),
         ("pi", ["-p", "--model", "legacy:high"]),
     ])
 
@@ -291,17 +292,25 @@ else:
 
 
 def test_native_sessions(base):
-    repo = repo_at(base, "interactive sessions")
-    ids = [ticket(repo, f"interactive {i}") for i in range(4)]
+    repo = repo_at(base, 'interactive "sessions".v2')
+    ids = [ticket(repo, f"interactive {i}") for i in range(5)]
     env = dict(os.environ, TMUX_PANE="%1")
     args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--codex", "local:high",
-            "--omp", "provider/m4", "--claude", "haiku", "--pi"]
+            "--omp", "provider/m4", "--claude", "haiku", "--pi", "--antigravity", "gemini:high"]
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 0, p.stderr
-    starts = {e[2]: e[3] for e in events() if e[0] == "start"}
-    assert starts == {"codex": ["--sandbox", "workspace-write", "--model", "local", "-c",
-                                'model_reasoning_effort="high"'], "claude": ["--model", "haiku"],
-                      "omp": ["--model", "provider/m4"], "pi": []}, starts
+    starts = {name: (args, tree) for kind, _, name, args, tree, _ in events() if kind == "start"}
+    codex_args, tree = starts.pop("codex")
+    assert codex_args == ["--sandbox", "workspace-write", "-c",
+                          'projects={' + json.dumps(tree) + '={trust_level="trusted"}}',
+                          "--model", "local", "-c", 'model_reasoning_effort="high"']
+    agy_args, tree = starts.pop("agy")
+    assert agy_args == ["--settings", json.dumps({"trustedWorkspaces": [tree]}, separators=(",", ":")),
+                        "--model", "gemini", "--effort", "high", "-i"]
+    assert {name: args for name, (args, _) in starts.items()} == {
+        "claude": ["--model", "haiku"], "omp": ["--model", "provider/m4"], "pi": []}
+    profile = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+    assert json.loads(profile.read_text())["projects"][str(repo)]["hasTrustDialogAccepted"] is True
     for i, tid in enumerate(ids):
         assert show(repo, tid)["status"] == "done"
         assert (repo / f"interactive {i}").read_text() == "Use the revised title"
@@ -309,6 +318,45 @@ def test_native_sessions(base):
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 1
     assert show(repo, left)["status"] == "open" and show(repo, left)["workspace_branch"]
+
+
+def test_claude_trust(base):
+    repo = repo_at(base, "trust primary")
+    linked = base / "trust linked checkout"
+    run(repo, "git", "worktree", "add", "-qb", "linked", str(linked))
+    profile_dir = base / "trust profile"
+    profile_dir.mkdir()
+    path = profile_dir / ".claude.json"
+    other = {"hasTrustDialogAccepted": False, "tools": ["one"]}
+    project = {"state": 1, "hasTrustDialogAccepted": False}
+    seed = {"account": "preserved", "projects": {"/other": other, str(repo): project}}
+    path.write_text(json.dumps(seed))
+    args = [BIN, "swarm", "5", "--supervise", "tmux", "--once", "--claude"]
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile_dir))
+    # Concurrent launches from linked worktrees update the main repo entry only.
+    children = [subprocess.Popen(args, cwd=linked, env=env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE) for _ in range(5)]
+    for child in children:
+        _, err = child.communicate(timeout=10)
+        assert child.returncode == 0, err
+    seed["projects"][str(repo)]["hasTrustDialogAccepted"] = True
+    assert json.loads(path.read_text()) == seed and path.stat().st_mode & 0o777 == 0o600
+    before = path.stat().st_ino
+    subprocess.run(args, cwd=repo, env=env, capture_output=True, check=True)
+    assert path.stat().st_ino == before
+    # Default profile when CLAUDE_CONFIG_DIR is unset, also on first launch.
+    fresh = base / "first home"
+    fresh.mkdir()
+    implicit = dict(env, HOME=str(fresh))
+    del implicit["CLAUDE_CONFIG_DIR"]
+    subprocess.run(args, cwd=repo, env=implicit, capture_output=True, check=True)
+    assert json.loads((fresh / ".claude.json").read_text()) == {
+        "projects": {str(repo): {"hasTrustDialogAccepted": True}}}
+    path.write_text("{truncated")
+    tid = ticket(repo, "keep unclaimed")
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
+    assert p.returncode == 1 and b"Claude workspace trust" in p.stderr
+    assert path.read_text() == "{truncated" and show(repo, tid)["status"] == "open"
 
 
 def test_desktop_sessions(base):
@@ -554,14 +602,16 @@ if __name__ == "__main__":
         for role in ("AUTHOR", "COMMITTER"):
             os.environ.setdefault(f"GIT_{role}_NAME", "Joe Schmoe")
             os.environ.setdefault(f"GIT_{role}_EMAIL", "joe.schmoe@example.invalid")
-        for harness in ("codex", "omp", "pi", "claude", "launcher"):
+        os.environ["CLAUDE_CONFIG_DIR"] = str(base / "Claude profile")
+        for harness in ("codex", "omp", "pi", "claude", "agy", "launcher"):
             path = base / harness
             path.write_text(FAKE)
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
-        for test in (test_native_sessions, test_desktop_sessions, test_rotation, test_model_selection, test_failures, test_merge_conflict,
-                     test_completion_reports, test_store_and_wait_states, test_terminal_helpers,
+        for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
+                     test_model_selection, test_failures, test_merge_conflict, test_completion_reports,
+                     test_store_and_wait_states, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
