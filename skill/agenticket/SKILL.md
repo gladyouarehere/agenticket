@@ -1,6 +1,6 @@
 ---
 name: agenticket
-description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then prepare a dedicated linked worktree. Also use it to record out-of-scope bugs and concrete follow-up tasks.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then enter a dedicated linked worktree before any build, test or edit, including baseline checks. Also use it to record out-of-scope bugs and concrete follow-up tasks.
 ---
 
 # agenticket
@@ -40,9 +40,13 @@ git worktree add --no-checkout -b agent/worker-a ../work-worker-a HEAD &&
 
 This checks out the project without local copies of the ticket store or overview. For an existing clean, full **linked** worktree, run only the `git sparse-checkout set` command inside it. Do not replace custom sparse rules, discard local ticket changes or apply these exclusions to the main checkout.
 
-Before the first edit or test, run `git rev-parse --show-toplevel` to verify the checkout, then **register it from inside that worktree**: `agenticket workspace <id> --token <claim_token> --json`. Do this for each claimed ticket, even when reusing an existing worktree. Registration records its branch; it does not save files or lock Git. Ticket administration alone does not require a worktree.
+Before the first edit, build, or test, run `git rev-parse --show-toplevel` and confirm the path is your assigned worktree. To check that it is linked, run `git rev-parse --absolute-git-dir` and `git rev-parse --path-format=absolute --git-common-dir` and verify that the two paths differ. **Register it from inside that worktree** with `agenticket workspace <id> --token <claim_token> --json`. Do this for each ticket you implement, even when reusing an existing worktree. Registration records its branch; it does not save files or lock Git. Ticket administration alone does not require a worktree.
 
 For delegated work, the coordinator must first secure the claim for the worker. Only then assign the worker its own linked worktree and start it there (or use the agent runner's worktree isolation). Have each worker verify its working directory before starting. Never send parallel workers into the main checkout or the same worktree, even if they own different files.
+
+In Claude Code, after claiming, move the coordinator into its worktree with `EnterWorktree`, or reuse a verified worktree already assigned to the session. If the tool is unavailable, create the worktree with Git and give absolute paths in every file and shell tool call; a shell `cd` does not always carry over to the next call. Claude Code branches new worktrees from the remote's default branch unless the `worktree.baseRef` setting is `"head"`, so check the base before starting. While the session is in that worktree, Claude Code refuses git commands aimed at the main checkout: after `EnterWorktree`, leave with `ExitWorktree` (`keep`) before integrating there. In a session started with `claude --worktree`, report integration and the ticket-record commit as remaining work for the main checkout.
+
+For a fresh delegated assignment, set `isolation: "worktree"` on the Agent tool call or use a custom subagent with `isolation: worktree` in its frontmatter. Send the ticket ID, claim token, expected base and the instructions to verify and register the worktree before any edit, build or test. If the worker cannot verify isolation, have it stop. To resume a handoff, start a separate worker session in the existing verified worktree. If an isolated worker cannot be started, implement in your own verified worktree.
 
 You may claim several tickets you intend to work on together. Each needs its own claim token and lease: keep each lease current and finish or release each ticket separately. Leave unrelated future work available for other agents.
 

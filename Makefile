@@ -15,6 +15,7 @@ test: agenticket
 	python3 ./tests/test_handoff.py ./agenticket
 	python3 ./tests/test_swarm.py ./agenticket
 	./tests/test_swarm_install.sh
+	./tests/test_skill_install.sh
 
 test-san: agenticket.c
 	$(CC) -std=c99 -g -O1 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -o agenticket-san $<

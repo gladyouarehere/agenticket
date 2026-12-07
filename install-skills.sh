@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # Supported harnesses:
 #   - Universal / Shared (~/.agents/skills)
-#   - Claude Code        (~/.claude/skills)
+#   - Claude Code        ($CLAUDE_CONFIG_DIR/skills or ~/.claude/skills)
 #   - Codex              (~/.codex/skills)
 #   - Antigravity        (~/.gemini/config/skills)
 #   - Oh My Pi           (~/.omp/agent/skills)
@@ -118,9 +118,15 @@ if check_and_run "Shared (~/.agents)" "$HOME/.agents/skills" true; then
 fi
 
 # 2. Claude Code
+claude_dir=${CLAUDE_CONFIG_DIR:-}
+if [[ -z "$claude_dir" && "$(command -v claude)" == */omarchy/agent-accounts/bin/claude ]] &&
+   has_cmd omarchy-agent-account-home; then
+  if ! claude_dir=$(omarchy-agent-account-home claude); then claude_dir=; fi
+fi
+claude_dir=${claude_dir:-"$HOME/.claude"}
 detected=false
-if has_cmd claude || [[ -d "$HOME/.claude" ]]; then detected=true; fi
-if check_and_run "Claude Code" "$HOME/.claude/skills" "$detected"; then
+if has_cmd claude || [[ -n ${CLAUDE_CONFIG_DIR:-} || -d "$claude_dir" ]]; then detected=true; fi
+if check_and_run "Claude Code" "$claude_dir/skills" "$detected"; then
   INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
 fi
 
