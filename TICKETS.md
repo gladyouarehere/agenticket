@@ -20,3 +20,4 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | [tk-af3053](.tickets/tk-af3053.md) | done | medium | improvement | Hand off interrupted claims with progress and a recoverable worktree |  |
 | [tk-4e85d8](.tickets/tk-4e85d8.md) | done | medium | improvement | Run a bounded swarm of ticket workers from the CLI |  |
 | [tk-88fde6](.tickets/tk-88fde6.md) | done | medium | improvement | Simplify swarm harness, model and reasoning selection |  |
+| [tk-d35a5d](.tickets/tk-d35a5d.md) | done | medium | improvement | Show swarm dispatch in Herdr or tmux and drain assigned work on stop |  |
