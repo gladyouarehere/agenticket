@@ -40,7 +40,12 @@ Creek,4
 Summit,9
 Ridge,6
 DATA
-git add trails.csv
+cat > AGENTS.md <<'RULES'
+Commit each verified result on its ticket branch and merge that commit into
+the local demo/swarm checkout before closing the ticket. Resolve concurrent
+updates there so dependent tickets can read their prerequisites.
+RULES
+git add trails.csv AGENTS.md
 git -c user.name='Joe Schmoe' -c user.email='joe.schmoe@example.invalid' commit -qm 'Add sample trail distances'
 
 add() {

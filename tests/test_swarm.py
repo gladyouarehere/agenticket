@@ -35,7 +35,7 @@ def show(repo, tid):
 
 FAKE = r'''#!/usr/bin/env python3
 from pathlib import Path
-import json, os, re, sys, time
+import json, os, re, subprocess, sys, time
 
 prompt = sys.argv[-1]
 args = sys.argv[1:]
@@ -65,8 +65,11 @@ if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
     assert directory == os.environ["EXPECTED_PROFILE"]
     config = json.loads((Path(directory) / ".claude.json").read_text())
     assert config["projects"][os.environ["EXPECTED_PROJECT"]]["hasTrustDialogAccepted"]
-tid = re.search(r"Implement only ticket (tk-[a-f0-9]+)", prompt)[1]
-report = re.search(r"write (\.agenticket-result-\w+\.json)", prompt)[1]
+tid = re.search(r"Ticket (tk-[a-f0-9]+) has already been claimed", prompt)[1]
+cli = os.environ["AGENTICKET_CLI"]
+token = os.environ["AGENTICKET_CLAIM_TOKEN"]
+assert token not in prompt
+project = Path(os.environ["AGENTICKET_DIR"]).parent
 title = prompt.split("Title: ", 1)[1].splitlines()[0]
 events = Path(os.environ["EVENTS"])
 def emit(kind):
@@ -74,6 +77,9 @@ def emit(kind):
         print(json.dumps([kind, tid, Path(sys.argv[0]).name, sys.argv[1:-1],
                           str(Path.cwd()), os.getpid()]), file=f)
 
+if "Inspect the previous handoff" in prompt:
+    subprocess.run([cli, "release", tid, "--token", token, "--note", "Handoff requires coordination"], check=True)
+    sys.exit(0)
 assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
 reply = title
@@ -93,41 +99,36 @@ if title == "needs predecessor":
     assert Path("first").read_text() == "first"
 if "expected hint" in os.environ:
     assert os.environ["expected hint"] in prompt
-if title.startswith("report "):
-    if title == "report empty":
-        data = {"summary": "Verified no change", "files": []}
-    elif title == "report delete":
-        Path("delete me").unlink()
-        name = 'quoted "path" 🐝'
-        Path(name).write_text("ok")
-        data = {"summary": "Verified paths", "files": ["delete me", name]}
-    elif title == "report malformed":
-        Path(report).write_text('{"files":[]')
-        sys.exit(0)
-    elif title == "report symlink":
-        Path(report).symlink_to("tracked.json")
-        sys.exit(0)
-    elif title == "report undeclared":
-        Path("undeclared").write_text("keep for handoff")
-        data = {"summary":"Unexpected change", "files":[]}
-    elif title == "report branch":
-        import subprocess
-        subprocess.run(["git", "switch", "-qc", "unexpected"], check=True)
-        data = {"summary":"Unexpected branch", "files":[]}
-    else:
-        data = {"summary":"Invalid path", "files":[title[len("report "):]]}
-    Path(report).write_text(json.dumps(data))
-    sys.exit(0)
 name = "shared" if title.startswith("conflict") else title
 Path(name).write_text(reply)
 time.sleep(0.35)
 emit("end")
 if title == "crash":
     sys.exit(7)
-if title != "no report":
-    Path(report).write_text(json.dumps({"summary": "checked " + title, "files": [name]}))
+if title == "no completion":
+    sys.exit(0)
+if title == "release":
+    subprocess.run([cli, "release", tid, "--token", token, "--note", "Project handoff"], check=True)
+    sys.exit(0)
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+if Path("AGENTS.md").exists():
+    policy = Path("AGENTS.md").read_text().strip()
+    if policy == "Publish the ticket branch before closing.":
+        git("add", "--", name)
+        git("commit", "-qm", "Complete " + tid)
+        git("push", "-u", "origin", "HEAD")
+    elif policy == "Integrate first on main before closing." and title == "first":
+        git("add", "--", name)
+        git("commit", "-qm", "Complete " + tid)
+        git("-C", str(project), "merge", "--ff-only", git("rev-parse", "HEAD"))
+subprocess.run([cli, "done", tid, "--token", token, "--note", "Checked " + title], check=True)
 if os.isatty(0):
-    time.sleep(20)  # Interactive TUIs remain open after finishing their turn.
+    time.sleep(.5)
+    Path("after done").write_text("Project follow-up completed")
+
 '''
 
 
@@ -146,6 +147,9 @@ def repo_at(base, name):
 
 def test_rotation(base):
     repo = repo_at(base, "with spaces")
+    (repo / "AGENTS.md").write_text("Integrate first on main before closing.")
+    run(repo, "git", "add", "AGENTS.md")
+    run(repo, "git", "commit", "-qm", "Set project policy")
     first = ticket(repo, "first")
     ids = {first, ticket(repo, "another"), ticket(repo, "third"),
            ticket(repo, "needs predecessor", first)}
@@ -166,12 +170,13 @@ def test_rotation(base):
         peak = max(peak, len(active))
     assert peak == 2 and not active and len(starts) == len(ids)
     assert sorted(starts) == sorted([
-        ("codex", ["exec", "--sandbox", "workspace-write", "--model", "gpt-6.2-sol",
+        ("codex", ["exec", "--model", "gpt-6.2-sol",
                    "-c", 'model_reasoning_effort="high"']),
         ("omp", ["-p", "--model", "provider/m2", "--thinking", "max"])] * 2)
     assert all(show(repo, tid)["status"] == "done" for tid in ids)
-    assert (repo / "needs predecessor").is_file()
-    assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert (repo / "first").is_file()
+    assert not (repo / "needs predecessor").exists()
+    assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 5
     run(repo, BIN, "swarm", "1", "--once")
     assert len(events()) == 8
 
@@ -190,7 +195,7 @@ def test_model_selection(base):
         "--agy", "gemini:medium", "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
-        ("codex", ["exec", "--sandbox", "workspace-write"]),
+        ("codex", ["exec"]),
         ("omp", ["-p", "--model", "provider/model:free"]),
         ("pi", ["-p", "--model", "provider/model:8b", "--thinking", "high"]),
         ("claude", ["-p", "--model", "sonnet", "--effort", "medium"]),
@@ -253,7 +258,7 @@ def test_model_preflight(base):
 
 def test_failures(base):
     repo = repo_at(base, "failures")
-    bad = [ticket(repo, "crash"), ticket(repo, "no report")]
+    bad = [ticket(repo, "crash"), ticket(repo, "no completion")]
     good = ticket(repo, "healthy")
     held = ticket(repo, "held")
     run(repo, BIN, "claim", held, "--by", "another")
@@ -267,38 +272,35 @@ def test_failures(base):
         assert not (repo / info["title"]).exists()
     previous = events()
     run(repo, BIN, "swarm", "2", "--once", status=1)
-    assert events() == previous  # Interrupted worktrees need a handoff.
+    assert events() == previous  # The worker released the old handoffs without editing them.
     run(repo, BIN, "swarm", "0", status=2)
     run(repo, BIN, "swarm", "1", "--worker", "unknown", status=2)
 
 
-def test_merge_conflict(base):
-    repo = repo_at(base, "conflict")
+def test_project_git_policy(base):
+    repo = repo_at(base, "project policy")
+    remote = base / "topic remote.git"
+    run(base, "git", "init", "--bare", "-q", str(remote))
+    run(repo, "git", "remote", "add", "origin", str(remote))
+    (repo / "AGENTS.md").write_text("Publish the ticket branch before closing.")
+    run(repo, "git", "add", "AGENTS.md")
+    run(repo, "git", "commit", "-qm", "Set project policy")
+    before = run(repo, "git", "rev-parse", "HEAD")
     ids = [ticket(repo, "conflict A"), ticket(repo, "conflict B")]
-    run(repo, BIN, "swarm", "2", "--once", status=1)
-    info = [show(repo, tid) for tid in ids]
-    assert sorted(t["status"] for t in info) == ["done", "open"]
-    assert run(repo, "git", "ls-files", "-u") == ""
-    assert (repo / "shared").read_text() == next(t["title"] for t in info if t["status"] == "done")
-    assert next(t["workspace_branch"] for t in info if t["status"] == "open")
+    run(repo, BIN, "swarm", "2", "--once")
+    assert run(repo, "git", "rev-parse", "HEAD") == before
+    for tid, suffix in zip(ids, ("A", "B")):
+        assert show(repo, tid)["status"] == "done"
+        tree = worker_tree(tid)
+        branch = run(tree, "git", "branch", "--show-current").strip()
+        assert run(remote, "git", "show", branch + ":shared") == "conflict " + suffix
+    tid = ticket(repo, "release")
+    run(repo, BIN, "swarm", "1", "--once", status=1)
+    assert show(repo, tid)["status"] == "open" and "Project handoff" in run(repo, BIN, "show", tid)
 
 
-def test_completion_reports(base):
-    repo = repo_at(base, "reports")
-    (repo / "delete me").touch()
-    (repo / "local").write_text("original")
-    (repo / "tracked.json").write_text('{"summary":"linked", "files":[]}')
-    run(repo, "git", "add", ".")
-    run(repo, "git", "commit", "-qm", "Prepare report fixtures")
-    (repo / "local").write_text("local edits")
-    good = [ticket(repo, "report " + t) for t in ("empty", "delete")]
-    bad = [ticket(repo, "report " + t) for t in
-           ("symlink", "undeclared", "malformed", "../escape", ".tickets/entry", "branch")]
-    run(repo, BIN, "swarm", "2", "--once", status=1)
-    assert all(show(repo, tid)["status"] == "done" for tid in good)
-    assert all(show(repo, tid)["status"] == "open" for tid in bad)
-    assert (repo / 'quoted "path" 🐝').read_text() == "ok" and not (repo / "delete me").exists()
-    assert (repo / "local").read_text() == "local edits"
+def worker_tree(tid):
+    return next(Path(e[4]) for e in events() if e[:2] == ["start", tid])
 
 
 def test_store_and_wait_states(base):
@@ -327,7 +329,7 @@ def test_store_and_wait_states(base):
     assert show(repo, dependent)["status"] == "open"
     run(repo, BIN, "done", held, "--token", token)
     run(nested, BIN, "swarm", "1", "--once")
-    assert (other / "dependent").is_file() and not (repo / "dependent").exists()
+    assert (worker_tree(dependent) / "dependent").is_file() and not (repo / "dependent").exists()
     run(other, "git", "switch", "--detach")
     run(other, BIN, "swarm", "1", "--once", status=1)
 
@@ -347,29 +349,11 @@ def test_release_worktree(base):
     run(remote, "git", "commit", "-qm", "Publish prerequisite")
     tid = ticket(repo, "needs predecessor")
     run(repo, BIN, "swarm", "1", "--once")
-    assert show(repo, tid)["status"] == "done" and (integration / "needs predecessor").is_file()
-    assert (repo / "local edits").read_text() == "keep" and not (repo / "first").exists()
-    assert run(repo, "git", "rev-parse", "HEAD") == launch_head
-
-    # Both the release and the integration branch have advanced since launch.
-    (remote / "second").write_text("second")
-    run(remote, "git", "add", "second")
-    run(remote, "git", "commit", "-qm", "Publish another prerequisite")
-    tid = ticket(repo, "later job")
-    run(repo, BIN, "swarm", "1", "--once")
     assert show(repo, tid)["status"] == "done"
-    assert all((integration / f).is_file() for f in ("needs predecessor", "second", "later job"))
-    run(integration, "git", "merge-base", "--is-ancestor", "origin/main", "HEAD")
-
-    (remote / "later job").write_text("conflicting upstream change")
-    run(remote, "git", "add", "later job")
-    run(remote, "git", "commit", "-qm", "Conflicting release")
-    before = run(integration, "git", "rev-parse", "HEAD")
-    tid = ticket(repo, "stay available")
-    run(repo, BIN, "swarm", "1", "--once", status=1)
-    assert show(repo, tid)["status"] == "open" and not show(repo, tid)["workspace_branch"]
-    assert run(integration, "git", "rev-parse", "HEAD") == before
-    assert not run(integration, "git", "status", "--porcelain")
+    assert (worker_tree(tid) / "first").is_file()
+    assert (repo / "local edits").read_text() == "keep"
+    assert not (integration / "first").exists()
+    assert run(repo, "git", "rev-parse", "HEAD") == launch_head
 
 
 def test_default_upstream(base):
@@ -377,26 +361,16 @@ def test_default_upstream(base):
     run(remote, "git", "switch", "-c", "release")
     repo = base / "ordinary clone"
     run(base, "git", "clone", "-qo", "team", str(remote), str(repo))
-    # The clone predates the ticket and its required source file.
     (remote / "first").write_text("first")
-    tid = ticket(remote, "needs predecessor")
-    run(remote, "git", "add", ".tickets", "TICKETS.md", "first")
-    run(remote, "git", "commit", "-qm", "Publish ticket and prerequisite")
+    run(remote, "git", "add", "first")
+    run(remote, "git", "commit", "-qm", "Publish prerequisite")
+    run(repo, "git", "commit", "--allow-empty", "-qm", "Local work")
+    before = run(repo, "git", "rev-parse", "HEAD")
+    tid = ticket(repo, "needs predecessor")
     run(repo, BIN, "swarm", "1", "--once")
-    assert show(repo, tid)["status"] == "done" and (repo / "needs predecessor").is_file()
-    run(repo, "git", "merge-base", "--is-ancestor", "team/release", "HEAD")
-
-    local = run(repo, "git", "rev-parse", "HEAD").strip()
-    (repo / "local edits").write_text("keep")
-    (remote / "second").write_text("second")
-    run(remote, "git", "add", "second")
-    run(remote, "git", "commit", "-qm", "Update the tracked release")
-    tid = ticket(repo, "another")
-    run(repo, BIN, "swarm", "1", "--once")
-    assert show(repo, tid)["status"] == "done" and (repo / "second").is_file()
-    assert (repo / "local edits").read_text() == "keep"
-    for ref in (local, "team/release"):
-        run(repo, "git", "merge-base", "--is-ancestor", ref, "HEAD")
+    assert show(repo, tid)["status"] == "done"
+    assert run(worker_tree(tid), "git", "rev-parse", "HEAD") == run(remote, "git", "rev-parse", "HEAD")
+    assert run(repo, "git", "rev-parse", "HEAD") == before
 
 
 def install_pane_fixture(base):
@@ -445,7 +419,7 @@ def test_native_sessions(base):
     assert p.returncode == 0, p.stderr
     starts = {name: (args, tree) for kind, _, name, args, tree, _ in events() if kind == "start"}
     codex_args, tree = starts.pop("codex")
-    assert codex_args == ["--sandbox", "workspace-write", "-c",
+    assert codex_args == ["-c",
                           'projects={' + json.dumps(tree) + '={trust_level="trusted"}}',
                           "--model", "local", "-c", 'model_reasoning_effort="high"']
     agy_args, tree = starts.pop("agy")
@@ -457,7 +431,11 @@ def test_native_sessions(base):
     assert json.loads(profile.read_text())["projects"][str(repo)]["hasTrustDialogAccepted"] is True
     for i, tid in enumerate(ids):
         assert show(repo, tid)["status"] == "done"
-        assert (repo / f"interactive {i}").read_text() == "Use the revised title"
+        assert (worker_tree(tid) / f"interactive {i}").read_text() == "Use the revised title"
+    deadline = time.monotonic() + 5
+    while not all((worker_tree(tid) / "after done").exists() for tid in ids):
+        assert time.monotonic() < deadline, "Completing a ticket interrupted project follow-up"
+        time.sleep(.05)
     left = ticket(repo, "leave the session")
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 1
@@ -572,7 +550,7 @@ else:
         p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
         assert p.returncode == 0, p.stderr
         assert show(repo, tid)["status"] == "done"
-        assert (repo / name).read_text() == "Use the revised title"
+        assert (worker_tree(tid) / name).read_text() == "Use the revised title"
     assert not (base / "desktop profile" / ".claude.json").exists()
     p = subprocess.run([BIN, "swarm", "4", "--herdr-desktop", "--once", "--codex", "--claude",
                         "--omp", "--claude"], cwd=repo, env=env, capture_output=True, timeout=30)
@@ -761,7 +739,7 @@ def test_watch_interrupt(base):
         deadline = time.monotonic() + 10
         while show(repo, tid)["status"] != "done" and time.monotonic() < deadline:
             time.sleep(0.1)
-        assert show(repo, tid)["status"] == "done" and (repo / "hang").is_file()
+        assert show(repo, tid)["status"] == "done" and (worker_tree(tid) / "hang").is_file()
         assert show(repo, queued)["status"] == "done"
     finally:
         if p.poll() is None:
@@ -785,7 +763,7 @@ if __name__ == "__main__":
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
-                     test_model_selection, test_model_preflight, test_failures, test_merge_conflict, test_completion_reports,
+                     test_model_selection, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_release_worktree, test_default_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))

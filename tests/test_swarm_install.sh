@@ -32,7 +32,9 @@ git commit -qm Initial --allow-empty
 id=$("$cli" add --title 'Native installation test' --depends-on '')
 "$cli" swarm 1 --plain --once --worker "$src/tests/swarm-fixture.sh"
 "$cli" show "$id" --json | grep -q '"status":"done"'
-test "$(git show 'HEAD:proof file')" = verified
+branch=$(git for-each-ref --format='%(refname)' "refs/heads/swarm/*/$id")
+test "$(git show "$branch:proof file")" = verified
+test ! -e "proof file"
 cd "$tmp/source"
 make uninstall BINDIR="$tmp/bin"
 test ! -e "$cli"
