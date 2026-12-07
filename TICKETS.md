@@ -6,10 +6,7 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 
 ## Active tickets
 
-| Ticket | Status | Priority | Type | Title | Claim |
-| --- | --- | --- | --- | --- | --- |
-| [tk-ed38c2](.tickets/tk-ed38c2.md) | open | high | bug | Publish ticket records onto the upstream branch without committing in the shared checkout |  |
-| [tk-784271](.tickets/tk-784271.md) | open | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
+No active tickets.
 
 ## Closed tickets
 
@@ -17,7 +14,9 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 | --- | --- | --- | --- | --- | --- |
 | [tk-f03779](.tickets/tk-f03779.md) | done | high | improvement | Enforce repo-relative paths and prevent OS username/hostname leaks in tickets |  |
 | [tk-26d7f3](.tickets/tk-26d7f3.md) | done | high | improvement | Close finished interactive swarm sessions and verify that ticket records are published |  |
+| [tk-ed38c2](.tickets/tk-ed38c2.md) | done | high | bug | Publish ticket records onto the upstream branch without committing in the shared checkout |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
+| [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
 | [tk-af3053](.tickets/tk-af3053.md) | done | medium | improvement | Hand off interrupted claims with progress and a recoverable worktree |  |
 | [tk-4e85d8](.tickets/tk-4e85d8.md) | done | medium | improvement | Run a bounded swarm of ticket workers from the CLI |  |

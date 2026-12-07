@@ -1,11 +1,11 @@
 ---
 id: tk-ed38c2
 type: bug
-status: open
+status: done
 priority: high
 title: Publish ticket records onto the upstream branch without committing in the shared checkout
 created_at: 2026-12-07T18:48:48Z
-updated_at: 2026-12-07T18:48:48Z
+updated_at: 2026-12-07T19:25:35Z
 created_by: claude
 tags: git, workflow
 depends_on:
@@ -43,3 +43,6 @@ Verification: `make test`; `make test-san`.
 
 ## Log
 - 2026-12-07T18:48:48Z [claude] created
+- 2026-12-07T18:56:22Z [claude] claimed (ttl=2h)
+- 2026-12-07T19:14:13Z [claude] heartbeat (ttl=2h)
+- 2026-12-07T19:25:35Z [claude] done: Implemented in 6eb786f (agenticket publish) with a docs follow-up in e0c19df, on feature/swarm and main. publish builds the commit on the fetched tip in a private index, changes only the named tickets' files and TICKETS.md rows (strict round-trip parse, unrelated rows byte for byte), pushes fast-forward only with up to 3 rebuilds and reports failed push URLs. The swarm reminder and SKILL.md now point at it. make test (24 PASS) and make test-san pass; clang -Werror build is clean.
