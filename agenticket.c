@@ -4054,7 +4054,7 @@ typedef struct {
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
-    const char *waiting, *desktop_space, *claude_dir;
+    const char *waiting, *desktop_space, *claude_dir, *release_ref;
     const char *claude_env[6];
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
@@ -4616,6 +4616,8 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     return sw_monitor_harness(pid, t, s);
 }
 
+static volatile sig_atomic_t sw_stop;
+
 static int sw_repo_lock(Swarm *s, const Ticket *t) {
     int lock = open(s->lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock < 0) {
@@ -4624,13 +4626,14 @@ static int sw_repo_lock(Swarm *s, const Ticket *t) {
     }
     time_t renew = time(NULL) + 60;
     while (flock(lock, LOCK_EX | LOCK_NB) < 0) {
+        if (!t && sw_stop) { close(lock); return -1; }
         if (errno == EINTR) continue;
         if (errno != EWOULDBLOCK) {
             perror("swarm integration lock");
             close(lock);
             return -1;
         }
-        if (time(NULL) >= renew) {
+        if (t && time(NULL) >= renew) {
             if (!sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) {
                 close(lock);
                 return -1;
@@ -5106,7 +5109,6 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     return 1;
 }
 
-static volatile sig_atomic_t sw_stop;
 static void sw_interrupt(int sig) { sw_stop = sig; }
 
 static void sw_event(Swarm *s, const char *fmt, ...) {
@@ -5377,6 +5379,63 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     sb_free(&screen.output);
 }
 
+/* A repository may publish its release from a different checkout. In that
+ * workflow the launching branch supplies the upstream, while one shared
+ * local branch accumulates completed work for dependent tickets. */
+static bool sw_select_integration(Swarm *s) {
+    StrBuf setting = {0};
+    int rc = sw_run(s->root, SW_ARGS("git", "config", "--local", "--get",
+                           sw_fmt("branch.%s.agenticketIntegration", s->branch)), &setting);
+    if (rc) { sb_free(&setting); return rc == 1; }
+    char *branch = sw_keep(setting.data);
+    if (!branch) return false;
+    if (setting.len && branch[setting.len-1] == '\n') branch[setting.len-1] = 0;
+    const char *ref = sw_fmt("refs/heads/%s", branch);
+    if (!*branch || SW_RUN(s->root, "git", "check-ref-format", ref)) return false;
+    const char *target = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
+    if (!target || !*target || !sw_matches(SW_GIT(target, "symbolic-ref", "HEAD"), ref)) {
+        fprintf(stderr, "swarm: check out the configured integration branch '%s' in a linked worktree\n", branch);
+        return false;
+    }
+    const char *source = sw_fmt("refs/heads/%s", s->branch);
+    s->release_ref = SW_GIT(s->root, "for-each-ref", "--format=%(upstream)", source);
+    const char *remote = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remotename)", source);
+    const char *remote_ref = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remoteref)", source);
+    if (!s->release_ref || !*s->release_ref || !remote || !*remote || !remote_ref || !*remote_ref) {
+        fprintf(stderr, "swarm: configure an upstream for the launch branch '%s'\n", s->branch);
+        return false;
+    }
+    if (strcmp(remote, ".") &&
+        SW_RUN(s->root, "git", "fetch", "--no-tags", "--no-recurse-submodules", "--", remote,
+               sw_fmt("%s:%s", remote_ref, s->release_ref))) return false;
+    fprintf(stderr, "swarm: using %s as the release base and integrating into %s in %s\n",
+            s->release_ref, branch, target);
+    s->root = target;
+    s->branch = branch;
+    return true;
+}
+
+static bool sw_sync_integration(Swarm *s) {
+    const char *head = SW_GIT(s->root, "rev-parse", "HEAD");
+    const char *release = SW_GIT(s->root, "rev-parse", "--verify", s->release_ref);
+    if (!head || !release || !sw_matches(SW_GIT(s->root, "symbolic-ref", "--short", "HEAD"), s->branch))
+        return false;
+    int rc = SW_RUN(s->root, "git", "merge-base", "--is-ancestor", release, head);
+    if (rc != 1) return rc == 0;
+    const char *next = release;
+    rc = SW_RUN(s->root, "git", "merge-base", "--is-ancestor", head, release);
+    if (rc == 1) {
+        /* Compute the merge off-checkout. A conflict must not leave the
+         * integration worktree half-merged while other workers finish. */
+        const char *tree = SW_GIT(s->root, "merge-tree", "--write-tree", head, release);
+        if (!tree) return false;
+        next = SW_GIT(s->root, "commit-tree", tree, "-p", head, "-p", release, "-m",
+                      sw_fmt("Merge %s into %s", s->release_ref, s->branch));
+    } else if (rc) return false;
+    return next && !SW_RUN(s->root, "git", "-c", "merge.autoStash=false", "merge",
+                           "--ff-only", "--no-overwrite-ignore", next);
+}
+
 static bool sw_scan(Swarm *s) {
     if (!sw_matches(SW_GIT(s->root, "symbolic-ref", "--short", "HEAD"), s->branch)) {
         fprintf(stderr, "swarm: the launching checkout changed branches\n");
@@ -5400,6 +5459,7 @@ static bool sw_scan(Swarm *s) {
     }
     sw_capacity(s);
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
+    bool sync_needed = s->release_ref != NULL;
     for (size_t i = 0; i < count && s->active < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
         resolve_dependencies(s->store, t, now, list, count);
@@ -5415,6 +5475,19 @@ static bool sw_scan(Swarm *s) {
             sw_event(s, "%s needs handoff review before reuse (branch %s)", t->id,
                     t->workspace_branch);
         } else {
+            if (sync_needed) {
+                int lock = sw_repo_lock(s, NULL);
+                bool synced = lock >= 0 && sw_sync_integration(s);
+                if (lock >= 0) close(lock);
+                if (!synced) {
+                    fprintf(stderr, "swarm: could not integrate %s into %s in %s before dispatch\n",
+                            s->release_ref, s->branch, s->root);
+                    free(job);
+                    ok = false;
+                    break;
+                }
+                sync_needed = false;
+            }
             SwWorker *w = sw_next(s);
             char *opts[] = {t->id,
                             "--by",
@@ -5482,6 +5555,7 @@ static bool sw_scan(Swarm *s) {
 }
 
 static int sw_dispatch(Swarm *s) {
+    if (!sw_select_integration(s)) return 1;
     if (s->supervise && !strcmp(s->supervise, "herdr-desktop")) {
         const char *id = getenv("HC_TERMINAL_ID");
         const char *terminal = id && *id ? sw_output(NULL, SW_ARGS("hc", "get", id, "--json")) : NULL;

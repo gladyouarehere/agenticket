@@ -260,6 +260,46 @@ def test_store_and_wait_states(base):
     run(other, BIN, "swarm", "1", "--once", status=1)
 
 
+def test_release_worktree(base):
+    remote = repo_at(base, "published release")
+    repo = base / "stale main"
+    run(base, "git", "clone", "-q", str(remote), str(repo))
+    run(repo, "git", "commit", "-qm", "Local tickets", "--allow-empty")
+    launch_head = run(repo, "git", "rev-parse", "HEAD")
+    (repo / "local edits").write_text("keep")
+    integration = base / "release integration"
+    run(repo, "git", "worktree", "add", "--no-track", "-qb", "swarm/release", str(integration), "origin/main")
+    run(repo, "git", "config", "branch.main.agenticketIntegration", "swarm/release")
+    (remote / "first").write_text("first")
+    run(remote, "git", "add", "first")
+    run(remote, "git", "commit", "-qm", "Publish prerequisite")
+    tid = ticket(repo, "needs predecessor")
+    run(repo, BIN, "swarm", "1", "--once")
+    assert show(repo, tid)["status"] == "done" and (integration / "needs predecessor").is_file()
+    assert (repo / "local edits").read_text() == "keep" and not (repo / "first").exists()
+    assert run(repo, "git", "rev-parse", "HEAD") == launch_head
+
+    # Both the release and the integration branch have advanced since launch.
+    (remote / "second").write_text("second")
+    run(remote, "git", "add", "second")
+    run(remote, "git", "commit", "-qm", "Publish another prerequisite")
+    tid = ticket(repo, "later job")
+    run(repo, BIN, "swarm", "1", "--once")
+    assert show(repo, tid)["status"] == "done"
+    assert all((integration / f).is_file() for f in ("needs predecessor", "second", "later job"))
+    run(integration, "git", "merge-base", "--is-ancestor", "origin/main", "HEAD")
+
+    (remote / "later job").write_text("conflicting upstream change")
+    run(remote, "git", "add", "later job")
+    run(remote, "git", "commit", "-qm", "Conflicting release")
+    before = run(integration, "git", "rev-parse", "HEAD")
+    tid = ticket(repo, "stay available")
+    run(repo, BIN, "swarm", "1", "--once", status=1)
+    assert show(repo, tid)["status"] == "open" and not show(repo, tid)["workspace_branch"]
+    assert run(integration, "git", "rev-parse", "HEAD") == before
+    assert not run(integration, "git", "status", "--porcelain")
+
+
 def install_pane_fixture(base):
     # A multiplexer window has a controlling terminal, receives keyboard input
     # and outlives the short CLI call that opened it.
@@ -636,7 +676,7 @@ if __name__ == "__main__":
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
                      test_model_selection, test_failures, test_merge_conflict, test_completion_reports,
-                     test_store_and_wait_states, test_terminal_helpers,
+                     test_store_and_wait_states, test_release_worktree, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

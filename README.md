@@ -62,6 +62,15 @@ To try the dashboard, run `./tests/test_ui_swarm.sh` from the repository root, o
 
 Each swarm has its own worker limit. Two instances of `agenticket swarm 4` in the same checkout can work on eight distinct tickets at once. They share the queue and claim each ticket atomically. Each assignment runs in its own linked Git worktree, renews its lease, commits the files reported by the harness using your Git identity and integrates them locally into the starting branch before marking the ticket done. Keep the launching checkout on that branch. Swarms require an existing Git commit and the checkout's shared `.tickets/` store.
 
+If your ticket checkout and published release advance independently, designate a local integration worktree for the launch branch. For example, with `main` tracking `origin/main`, run this setup once:
+
+```sh
+git worktree add --no-track -b swarm/release ../swarm-release origin/main
+git config --local branch.main.agenticketIntegration swarm/release
+```
+
+You can then run the usual `agenticket swarm` command from `main`. The supervisor fetches its upstream on startup. Before claiming new work, it brings the integration branch up to the locally known upstream revision, retaining completed tickets. Workers start from that combined history and integrate locally into `swarm/release`. A conflict stops new assignments before a ticket is claimed. Publishing the integration branch is a separate Git operation.
+
 **Press Ctrl-C in Supervisor to stop dispatching.** The supervisor exits immediately. Already assigned workers finish their tickets independently, including lease renewal and integration. Detaching from the multiplexer leaves dispatch running. An idle supervisor waits for new work. Use `--once` to drain the ready queue and exit.
 
 The supervisor prints a run directory next to the checkout with a persistent log for each ticket. A worker error, missing completion report or merge conflict releases the claim and preserves the worktree and branch for inspection. Use `git worktree list` to locate interrupted work for the recovery workflow below. Completed workers' worktrees are removed after integration.
