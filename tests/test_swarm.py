@@ -38,6 +38,11 @@ from pathlib import Path
 import json, os, re, sys, time
 
 prompt = sys.argv[-1]
+if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
+    directory = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
+    assert directory == os.environ["EXPECTED_PROFILE"]
+    config = json.loads((Path(directory) / ".claude.json").read_text())
+    assert config["projects"][os.environ["EXPECTED_PROJECT"]]["hasTrustDialogAccepted"]
 tid = re.search(r"Implement only ticket (tk-[a-f0-9]+)", prompt)[1]
 report = re.search(r"write (\.agenticket-result-\w+\.json)", prompt)[1]
 title = prompt.split("Title: ", 1)[1].splitlines()[0]
@@ -370,6 +375,10 @@ import json, os, subprocess, sys
 from pathlib import Path
 window = Path(os.environ["DESKTOP_WINDOW"])
 args = sys.argv[1:]
+if args[:1] == ["do"]:
+    # A running desktop can have a different account environment from its client.
+    os.environ["CLAUDE_CONFIG_DIR"] = str(window.parent / "desktop profile")
+    os.environ["OMARCHY_AGENT_CLAUDE_HOME"] = os.environ["CLAUDE_CONFIG_DIR"]
 if not args:
     window.touch()
 elif args == ["ls"]:
@@ -408,16 +417,22 @@ else:
 """)
     for exe in (app, core):
         exe.chmod(0o755)
-    env = dict(os.environ, DESKTOP_WINDOW=str(screen))
+    home = base / "launch home"
+    home.mkdir()
+    env = dict(os.environ, DESKTOP_WINDOW=str(screen), HOME=str(home),
+               EXPECTED_PROJECT=str(repo), EXPECTED_PROFILE=str(home))
+    env.pop("CLAUDE_CONFIG_DIR")
     args = [BIN, "swarm", "1", "--herdr-desktop", "--once", "--claude", "haiku"]
     for name in (title, "Window closed"):
         if name != title:
             tid = ticket(repo, name)
             env["CLOSE_WINDOW"] = "1"
+            env["CLAUDE_CONFIG_DIR"] = env["EXPECTED_PROFILE"] = os.environ["CLAUDE_CONFIG_DIR"]
         p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
         assert p.returncode == 0, p.stderr
         assert show(repo, tid)["status"] == "done"
         assert (repo / name).read_text() == "Use the revised title"
+    assert not (base / "desktop profile" / ".claude.json").exists()
     run(repo, BIN, "swarm", "1", "--herdr-desktop", "--tmux", status=2)
 
 

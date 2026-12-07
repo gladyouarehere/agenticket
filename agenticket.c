@@ -4055,6 +4055,7 @@ typedef struct {
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     const char *cli, *root, *branch, *store, *lock, *note, *backend, *supervise;
     const char *waiting, *desktop_space, *claude_dir;
+    const char *claude_env[6];
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
     size_t nworkers, rotation;
@@ -4480,7 +4481,7 @@ done:
     return ok;
 }
 
-static bool sw_prepare_claude(Swarm *s, const SwWorker *w) {
+static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
     const char *home = getenv("HOME");
     const char *dir = getenv("CLAUDE_CONFIG_DIR");
     /* An Omarchy account dispatcher selects the profile when the CLI starts. */
@@ -4497,6 +4498,23 @@ static bool sw_prepare_claude(Swarm *s, const SwWorker *w) {
         if (!resolved) { perror(dir); return false; }
         s->claude_dir = sw_keep(resolved);
     }
+    /* A persistent mux may have another account selected. Pin the caller's
+     * profile across both the Supervisor and worker terminal boundaries.
+     * Claude's implicit main profile stores its JSON directly under HOME. */
+    int n = 0;
+    if (s->claude_dir) {
+        s->claude_env[n++] = sw_fmt("CLAUDE_CONFIG_DIR=%s", s->claude_dir);
+    } else {
+        s->claude_env[n++] = "-u";
+        s->claude_env[n++] = "CLAUDE_CONFIG_DIR";
+        s->claude_env[n++] = "OMARCHY_AGENT_CLAUDE_HOME=";
+    }
+    if (home && *home) s->claude_env[n++] = sw_fmt("HOME=%s", home);
+    return true;
+}
+
+static bool sw_prepare_claude(Swarm *s) {
+    const char *home = getenv("HOME");
     const char *profile = s->claude_dir ? s->claude_dir : sw_fmt("%s/.claude", home);
     const char *path = sw_fmt("%s/.claude.json", s->claude_dir ? s->claude_dir : home);
     const char *legacy = sw_fmt("%s/.config.json", profile);
@@ -4558,9 +4576,9 @@ static int sw_harness(const SwAssignment *j, const SwWorker *w, Swarm *s) {
     const char *args[20] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
-    if (claude && s->claude_dir) {
+    if (claude && s->claude_env[0]) {
         args[n++] = "env";
-        args[n++] = sw_fmt("CLAUDE_CONFIG_DIR=%s", s->claude_dir);
+        for (size_t i = 0; s->claude_env[i]; i++) args[n++] = s->claude_env[i];
     }
     args[n++] = w->binary;
     bool codex = !strcmp(w->name, "codex");
@@ -4993,11 +5011,11 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     sb_append(&cmd, "rm -f -- \"$0\"\ncd");
     sw_quote(&cmd, cwd);
     sb_append(&cmd, " || exit 1\nexec");
-    const char *prefix[] = {"env", sw_fmt("PATH=%s", path ? path : "/bin:/usr/bin"),
+    sw_quote(&cmd, "env");
+    for (size_t i = 0; s->claude_env[i]; i++) sw_quote(&cmd, s->claude_env[i]);
+    const char *prefix[] = {sw_fmt("PATH=%s", path ? path : "/bin:/usr/bin"),
                             sw_fmt("AGENTICKET_DIR=%s", s->store), NULL};
     for (size_t i = 0; prefix[i]; i++) sw_quote(&cmd, prefix[i]);
-    const char *claude_dir = getenv("CLAUDE_CONFIG_DIR");
-    if (claude_dir && *claude_dir) sw_quote(&cmd, sw_fmt("CLAUDE_CONFIG_DIR=%s", claude_dir));
     const char *app_home = getenv("HERDR_APP_HOME");
     if (desktop && app_home && *app_home) sw_quote(&cmd, sw_fmt("HERDR_APP_HOME=%s", app_home));
     sw_quote(&cmd, s->cli);
@@ -5481,11 +5499,7 @@ static int sw_dispatch(Swarm *s) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
-    for (size_t i = 0; s->supervise && i < s->nworkers; i++) {
-        if (strcmp(s->workers[i].name, "claude")) continue;
-        if (!sw_prepare_claude(s, &s->workers[i])) return 1;
-        break;
-    }
+    if (s->claude_env[0] && !sw_prepare_claude(s)) return 1;
     const char *term = getenv("TERM");
     s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
     if (s->dashboard) {
@@ -5590,6 +5604,13 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
     random_hex(seed, 8);
     srand((unsigned)strtoul(seed, NULL, 16));
     if (!s.backend) s.backend = isatty(0) && isatty(1) ? "herdr" : "plain";
+    if (s.supervise || strcmp(s.backend, "plain")) {
+        for (size_t i = 0; i < s.nworkers; i++) {
+            if (strcmp(s.workers[i].name, "claude")) continue;
+            if (!sw_claude_profile(&s, &s.workers[i])) return 1;
+            break;
+        }
+    }
     return s.supervise || !strcmp(s.backend, "plain") ? sw_dispatch(&s) : sw_terminal(&s, argc, argv);
 }
 
