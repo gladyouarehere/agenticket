@@ -300,6 +300,33 @@ def test_release_worktree(base):
     assert not run(integration, "git", "status", "--porcelain")
 
 
+def test_default_upstream(base):
+    remote = repo_at(base, "ordinary upstream")
+    run(remote, "git", "switch", "-c", "release")
+    repo = base / "ordinary clone"
+    run(base, "git", "clone", "-qo", "team", str(remote), str(repo))
+    # The clone predates the ticket and its required source file.
+    (remote / "first").write_text("first")
+    tid = ticket(remote, "needs predecessor")
+    run(remote, "git", "add", ".tickets", "TICKETS.md", "first")
+    run(remote, "git", "commit", "-qm", "Publish ticket and prerequisite")
+    run(repo, BIN, "swarm", "1", "--once")
+    assert show(repo, tid)["status"] == "done" and (repo / "needs predecessor").is_file()
+    run(repo, "git", "merge-base", "--is-ancestor", "team/release", "HEAD")
+
+    local = run(repo, "git", "rev-parse", "HEAD").strip()
+    (repo / "local edits").write_text("keep")
+    (remote / "second").write_text("second")
+    run(remote, "git", "add", "second")
+    run(remote, "git", "commit", "-qm", "Update the tracked release")
+    tid = ticket(repo, "another")
+    run(repo, BIN, "swarm", "1", "--once")
+    assert show(repo, tid)["status"] == "done" and (repo / "second").is_file()
+    assert (repo / "local edits").read_text() == "keep"
+    for ref in (local, "team/release"):
+        run(repo, "git", "merge-base", "--is-ancestor", ref, "HEAD")
+
+
 def install_pane_fixture(base):
     # A multiplexer window has a controlling terminal, receives keyboard input
     # and outlives the short CLI call that opened it.
@@ -676,7 +703,7 @@ if __name__ == "__main__":
         install_pane_fixture(base)
         for test in (test_native_sessions, test_claude_trust, test_desktop_sessions, test_rotation,
                      test_model_selection, test_failures, test_merge_conflict, test_completion_reports,
-                     test_store_and_wait_states, test_release_worktree, test_terminal_helpers,
+                     test_store_and_wait_states, test_release_worktree, test_default_upstream, test_terminal_helpers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

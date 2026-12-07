@@ -62,14 +62,16 @@ To try the dashboard, run `./tests/test_ui_swarm.sh` from the repository root, o
 
 Each swarm has its own worker limit. Two instances of `agenticket swarm 4` in the same checkout can work on eight distinct tickets at once. They share the queue and claim each ticket atomically. Each assignment runs in its own linked Git worktree, renews its lease, commits the files reported by the harness using your Git identity and integrates them locally into the starting branch before marking the ticket done. Keep the launching checkout on that branch. Swarms require an existing Git commit and the checkout's shared `.tickets/` store.
 
-If your ticket checkout and published release advance independently, designate a local integration worktree for the launch branch. For example, with `main` tracking `origin/main`, run this setup once:
+By default, the supervisor fetches the launching branch's configured upstream at startup. Before reading the queue for new assignments, it incorporates the locally known upstream revision into the launching branch. Workers see published changes and local commits. A branch without an upstream uses its local commit. If Git cannot combine the histories or update the checkout safely, dispatch stops before claiming new work.
+
+If you prefer to keep the launch checkout at its current revision, you can designate a separate integration worktree. For example, with `main` tracking `origin/main`, run this optional setup once:
 
 ```sh
 git worktree add --no-track -b swarm/release ../swarm-release origin/main
 git config --local branch.main.agenticketIntegration swarm/release
 ```
 
-You can then run the usual `agenticket swarm` command from `main`. The supervisor fetches its upstream on startup. Before claiming new work, it brings the integration branch up to the locally known upstream revision, retaining completed tickets. Workers start from that combined history and integrate locally into `swarm/release`. A conflict stops new assignments before a ticket is claimed. Publishing the integration branch is a separate Git operation.
+You can then run the usual `agenticket swarm` command from `main`. The supervisor combines the upstream revision with local commits on `swarm/release` and integrates completed tickets there. Publishing the integration branch is a separate Git operation.
 
 **Press Ctrl-C in Supervisor to stop dispatching.** The supervisor exits immediately. Already assigned workers finish their tickets independently, including lease renewal and integration. Detaching from the multiplexer leaves dispatch running. An idle supervisor waits for new work. Use `--once` to drain the ready queue and exit.
 

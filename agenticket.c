@@ -5379,29 +5379,40 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     sb_free(&screen.output);
 }
 
-/* A repository may publish its release from a different checkout. In that
- * workflow the launching branch supplies the upstream, while one shared
- * local branch accumulates completed work for dependent tickets. */
+/* Use the launching branch's upstream in ordinary clones as well as when
+ * the ticket checkout has a separate integration worktree. */
 static bool sw_select_integration(Swarm *s) {
     StrBuf setting = {0};
     int rc = sw_run(s->root, SW_ARGS("git", "config", "--local", "--get",
                            sw_fmt("branch.%s.agenticketIntegration", s->branch)), &setting);
-    if (rc) { sb_free(&setting); return rc == 1; }
-    char *branch = sw_keep(setting.data);
-    if (!branch) return false;
-    if (setting.len && branch[setting.len-1] == '\n') branch[setting.len-1] = 0;
-    const char *ref = sw_fmt("refs/heads/%s", branch);
-    if (!*branch || SW_RUN(s->root, "git", "check-ref-format", ref)) return false;
-    const char *target = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
-    if (!target || !*target || !sw_matches(SW_GIT(target, "symbolic-ref", "HEAD"), ref)) {
-        fprintf(stderr, "swarm: check out the configured integration branch '%s' in a linked worktree\n", branch);
-        return false;
+    const char *branch = s->branch, *target = s->root;
+    if (rc == 0) {
+        if (setting.len && setting.data[setting.len-1] == '\n') setting.data[--setting.len] = 0;
+        if (!setting.len) {
+            sb_free(&setting);
+            fprintf(stderr, "swarm: the configured integration branch is empty\n");
+            return false;
+        }
+        branch = sw_keep(setting.data);
+        const char *ref = sw_fmt("refs/heads/%s", branch);
+        if (SW_RUN(s->root, "git", "check-ref-format", ref)) return false;
+        target = SW_GIT(s->root, "for-each-ref", "--format=%(worktreepath)", ref);
+        if (!target || !*target || !sw_matches(SW_GIT(target, "symbolic-ref", "HEAD"), ref)) {
+            fprintf(stderr, "swarm: check out the configured integration branch '%s' in a linked worktree\n", branch);
+            return false;
+        }
+    } else {
+        sb_free(&setting);
+        if (rc != 1) return false;
     }
     const char *source = sw_fmt("refs/heads/%s", s->branch);
-    s->release_ref = SW_GIT(s->root, "for-each-ref", "--format=%(upstream)", source);
+    const char *upstream = SW_GIT(s->root, "for-each-ref", "--format=%(upstream)", source);
+    if (!upstream) return false;
+    if (!*upstream && rc == 1) return true; /* Local-only branch. */
+    s->release_ref = upstream;
     const char *remote = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remotename)", source);
     const char *remote_ref = SW_GIT(s->root, "for-each-ref", "--format=%(upstream:remoteref)", source);
-    if (!s->release_ref || !*s->release_ref || !remote || !*remote || !remote_ref || !*remote_ref) {
+    if (!*upstream || !remote || !*remote || !remote_ref || !*remote_ref) {
         fprintf(stderr, "swarm: configure an upstream for the launch branch '%s'\n", s->branch);
         return false;
     }
@@ -5441,6 +5452,18 @@ static bool sw_scan(Swarm *s) {
         fprintf(stderr, "swarm: the launching checkout changed branches\n");
         return false;
     }
+    /* A fast-forward can introduce the first tickets, or close existing
+     * ones. Read the queue only after the checkout is synchronized. */
+    if (s->release_ref && s->active < s->limit) {
+        int lock = sw_repo_lock(s, NULL);
+        bool synced = lock >= 0 && sw_sync_integration(s);
+        if (lock >= 0) close(lock);
+        if (!synced) {
+            fprintf(stderr, "swarm: could not integrate %s into %s in %s before dispatch\n",
+                    s->release_ref, s->branch, s->root);
+            return false;
+        }
+    }
     Ticket *list = NULL;
     size_t count = 0;
     if (!load_all_tickets(s->store, false, &list, &count) && errno != ENOENT) {
@@ -5459,7 +5482,6 @@ static bool sw_scan(Swarm *s) {
     }
     sw_capacity(s);
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
-    bool sync_needed = s->release_ref != NULL;
     for (size_t i = 0; i < count && s->active < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
         resolve_dependencies(s->store, t, now, list, count);
@@ -5475,19 +5497,6 @@ static bool sw_scan(Swarm *s) {
             sw_event(s, "%s needs handoff review before reuse (branch %s)", t->id,
                     t->workspace_branch);
         } else {
-            if (sync_needed) {
-                int lock = sw_repo_lock(s, NULL);
-                bool synced = lock >= 0 && sw_sync_integration(s);
-                if (lock >= 0) close(lock);
-                if (!synced) {
-                    fprintf(stderr, "swarm: could not integrate %s into %s in %s before dispatch\n",
-                            s->release_ref, s->branch, s->root);
-                    free(job);
-                    ok = false;
-                    break;
-                }
-                sync_needed = false;
-            }
             SwWorker *w = sw_next(s);
             char *opts[] = {t->id,
                             "--by",
