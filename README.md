@@ -1,6 +1,6 @@
 # agenticket
 
-Dependency-aware Markdown tickets for parallel coding agents · C99 ticket CLI · Optional Python swarm runner · No third-party libraries or server
+Dependency-aware Markdown tickets for parallel coding agents · C99 CLI with built-in swarm dispatch · No third-party libraries or server
 
 ```console
 $ codex "Please turn DESIGN.md into tickets."
@@ -61,7 +61,7 @@ The supervisor prints a run directory next to the checkout with a persistent log
 
 ## Install
 
-From the repository root, install the CLI, swarm runner and bundled skill for your detected harnesses. Building requires Make and a C99 compiler. The skill installer uses Bash. Running a swarm also requires Python 3.7+, Git and the selected harness executables. The interactive views require Herdr or tmux.
+From the repository root, install the CLI and bundled skill for your detected harnesses. Building requires Make and a C99 compiler. The skill installer uses Bash. Running a swarm also requires Git and the selected harness executables. The interactive views require Herdr or tmux.
 
 ```sh
 make install

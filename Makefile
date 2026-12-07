@@ -14,6 +14,7 @@ test: agenticket
 	./tests/test_agenticket.sh ./agenticket
 	python3 ./tests/test_handoff.py ./agenticket
 	python3 ./tests/test_swarm.py ./agenticket
+	./tests/test_swarm_install.sh
 
 test-san: agenticket.c
 	$(CC) -std=c99 -g -O1 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -o agenticket-san $<
@@ -24,7 +25,8 @@ test-san: agenticket.c
 
 install: agenticket
 	install -d "$(BINDIR)"
-	install -m 0755 agenticket agenticket-swarm "$(BINDIR)/"
+	install -m 0755 agenticket "$(BINDIR)/"
+	@if test -f "$(BINDIR)/agenticket-swarm" && grep -Fq 'Run ticket workers against a shared Git checkout and ticket store.' "$(BINDIR)/agenticket-swarm"; then rm -f "$(BINDIR)/agenticket-swarm"; fi
 
 install-skills:
 	./install-skills.sh

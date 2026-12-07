@@ -43,7 +43,7 @@ def emit(kind):
 
 assert Path.cwd().name == tid and not Path(".tickets").exists()
 emit("start")
-if title == "hang":
+if title.startswith("hang"):
     deadline = time.monotonic() + 15
     while not (events.parent / "finish-worker").exists():
         assert time.monotonic() < deadline
@@ -52,6 +52,31 @@ if title == "needs predecessor":
     assert Path("first").read_text() == "first"
 if "expected hint" in os.environ:
     assert os.environ["expected hint"] in prompt
+if title.startswith("report "):
+    if title == "report empty":
+        data = {"summary": "Verified no change", "files": []}
+    elif title == "report delete":
+        Path("delete me").unlink()
+        name = 'quoted "path" 🐝'
+        Path(name).write_text("ok")
+        data = {"summary": "Verified paths", "files": ["delete me", name]}
+    elif title == "report malformed":
+        Path(report).write_text('{"files":[]')
+        sys.exit(0)
+    elif title == "report symlink":
+        Path(report).symlink_to("tracked.json")
+        sys.exit(0)
+    elif title == "report undeclared":
+        Path("undeclared").write_text("keep for handoff")
+        data = {"summary":"Unexpected change", "files":[]}
+    elif title == "report branch":
+        import subprocess
+        subprocess.run(["git", "switch", "-qc", "unexpected"], check=True)
+        data = {"summary":"Unexpected branch", "files":[]}
+    else:
+        data = {"summary":"Invalid path", "files":[title[len("report "):]]}
+    Path(report).write_text(json.dumps(data))
+    sys.exit(0)
 name = "shared" if title.startswith("conflict") else title
 Path(name).write_text(title)
 time.sleep(0.35)
@@ -118,7 +143,7 @@ def test_model_selection(base):
         run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
     assert not events()
     run(repo, BIN, "swarm", "1", "--once", "--codex", "--omp", "provider/model:free",
-        "--pi", "provider/model:8b:high", "--claude", "sonnet:medium", "--claude", "opus",
+        "--pi=provider/model:8b:high", "--claude", "sonnet:medium", "--claude", "opus",
         "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
@@ -164,6 +189,99 @@ def test_merge_conflict(base):
     assert next(t["workspace_branch"] for t in info if t["status"] == "open")
 
 
+def test_completion_reports(base):
+    repo = repo_at(base, "reports")
+    (repo / "delete me").touch()
+    (repo / "local").write_text("original")
+    (repo / "tracked.json").write_text('{"summary":"linked", "files":[]}')
+    run(repo, "git", "add", ".")
+    run(repo, "git", "commit", "-qm", "Prepare report fixtures")
+    (repo / "local").write_text("local edits")
+    good = [ticket(repo, "report " + t) for t in ("empty", "delete")]
+    bad = [ticket(repo, "report " + t) for t in
+           ("symlink", "undeclared", "malformed", "../escape", ".tickets/entry", "branch")]
+    run(repo, BIN, "swarm", "2", "--once", status=1)
+    assert all(show(repo, tid)["status"] == "done" for tid in good)
+    assert all(show(repo, tid)["status"] == "open" for tid in bad)
+    assert (repo / 'quoted "path" 🐝').read_text() == "ok" and not (repo / "delete me").exists()
+    assert (repo / "local").read_text() == "local edits"
+
+
+def test_store_and_wait_states(base):
+    repo = repo_at(base, "shared store")
+    other = base / "linked checkout"
+    run(repo, "git", "worktree", "add", "-qb", "linked", str(other))
+    nested = other / "nested"
+    nested.mkdir()
+    run(nested, BIN, "swarm", "1", "--once")
+    store = os.path.relpath(repo / ".tickets", nested)
+    run(nested, BIN, "--dir", store, "swarm", "1", "--once")
+    run(nested, BIN, "swarm", "1", "--once", "--dir", ".", status=1)
+    held = ticket(repo, "held")
+    token = json.loads(run(repo, BIN, "claim", held, "--json"))["claim_token"]
+    dependent = ticket(repo, "dependent", held)
+    def watch(limit, sig):
+        p = subprocess.Popen([BIN, "swarm", limit, "--plain"], cwd=nested,
+                             stderr=subprocess.PIPE, text=True)
+        time.sleep(2.4)
+        p.send_signal(sig)
+        _, err = p.communicate(timeout=10)
+        assert p.returncode == 128 + sig, err
+        return err
+    assert "All slots are in use. Waiting..." in watch("1", signal.SIGHUP)
+    assert "waiting for prerequisites" in watch("2", signal.SIGTERM)
+    assert show(repo, dependent)["status"] == "open"
+    run(repo, BIN, "done", held, "--token", token)
+    run(nested, BIN, "swarm", "1", "--once")
+    assert (other / "dependent").is_file() and not (repo / "dependent").exists()
+    run(other, "git", "switch", "--detach")
+    run(other, BIN, "swarm", "1", "--once", status=1)
+
+
+def test_terminal_helpers(base):
+    repo = repo_at(base, "terminal with 'quotes'")
+    tid = ticket(repo, "terminal job")
+    herdr = base / "herdr"
+    herdr.write_text("""#!/bin/sh
+set -eu
+case "$1 $2" in
+'workspace create')
+    if test -f "$MOCK_HERDR_BAD"; then echo '{}'; else
+        echo '{"result":{"tab":{"tab_id":"tab"},"root_pane":{"pane_id":"supervisor"}}}'
+    fi ;;
+'tab rename') test "$3" = tab ;;
+'pane run') test "$3" = supervisor && /bin/sh -c "$4" ;;
+'tab create') exit 1 ;; # Even a failed log tab must leave the assignment running.
+*) exit 7 ;;
+esac
+""")
+    herdr.chmod(0o755)
+    bad = base / "malformed"
+    note = "keep 'quotes', $HOME and\nthis second line verbatim"
+    env = dict(os.environ, HERDR_ENV="1", HERDR_WORKSPACE_ID="workspace", MOCK_HERDR_BAD=str(bad))
+    env["expected hint"] = note
+    args = [BIN, "swarm", "1", "--herdr", "--once", "--note", note]
+    bad.touch()
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
+    assert p.returncode == 1 and show(repo, tid)["status"] == "open"
+    bad.unlink()
+    p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
+    assert p.returncode == 0 and b"could not open log window" in p.stderr, p.stderr
+    assert show(repo, tid)["status"] == "done"
+
+    log = base / "ticket.log"
+    log.write_bytes(b"first\n")
+    follower = subprocess.Popen([BIN, "swarm", "--follow-log", str(log), str(os.getpid())],
+                                stdout=subprocess.PIPE)
+    assert follower.stdout.readline() == b"first\n"
+    with log.open("ab") as f:
+        f.write(b"final bytes")
+    log.with_suffix(".finished").touch()
+    assert follower.communicate(timeout=5)[0] == b"final bytes" and follower.returncode == 0
+    log.with_suffix(".finished").unlink()
+    assert run(repo, BIN, "swarm", "--follow-log", str(log), str(follower.pid)) == "first\nfinal bytes"
+
+
 def test_shared_capacity(base):
     repo = repo_at(base, "shared capacity")
     ids = [ticket(repo, f"contender {i}") for i in range(8)]
@@ -175,11 +293,41 @@ def test_shared_capacity(base):
     assert json.loads(run(repo, BIN, "stats", "--json"))["in_progress"] == 2
 
 
+def test_competing_supervisors(base):
+    repo = repo_at(base, "two supervisors")
+    ids = [ticket(repo, "hang " + str(i)) for i in range(3)]
+    gate = base / "finish-worker"
+    workers = [subprocess.Popen([BIN, "swarm", "2", "--plain"], cwd=repo,
+                                stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    try:
+        until = time.monotonic() + 10
+        while len(events()) < 2 and time.monotonic() < until:
+            time.sleep(.1)
+        assert len(events()) == 2 and len({e[1] for e in events()}) == 2
+        for p in workers:
+            p.send_signal(signal.SIGINT)
+        for p in workers:
+            _, err = p.communicate(timeout=10)
+            assert p.returncode == 130, err
+        gate.touch()
+        until = time.monotonic() + 10
+        while sum(show(repo, tid)["status"] == "done" for tid in ids) < 2 and time.monotonic() < until:
+            time.sleep(.1)
+        assert sorted(show(repo, tid)["status"] for tid in ids) == ["done", "done", "open"]
+    finally:
+        for p in workers:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        if gate.exists():
+            gate.unlink()
+
+
 def test_watch_interrupt(base):
     repo = repo_at(base, "watch")
     p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stderr=subprocess.PIPE, text=True)
     try:
-        time.sleep(0.4)
+        time.sleep(2.4)
         assert p.poll() is None
         tid = ticket(repo, "hang")
         deadline = time.monotonic() + 10
@@ -190,6 +338,7 @@ def test_watch_interrupt(base):
         p.send_signal(signal.SIGINT)
         _, err = p.communicate(timeout=10)
         assert p.returncode == 130 and "dispatch stopped" in err, err
+        assert err.count("No open tickets. Waiting...") == 1, err
         assert show(repo, tid)["status"] == "in_progress"
         os.kill(pid, 0)
         # Restarting dispatch respects the previous supervisor's live lease.
@@ -221,7 +370,8 @@ if __name__ == "__main__":
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict,
-                     test_shared_capacity, test_watch_interrupt):
+                     test_completion_reports, test_store_and_wait_states, test_terminal_helpers,
+                     test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")
