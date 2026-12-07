@@ -79,7 +79,7 @@ def test_rotation(base):
     ids = {first, ticket(repo, "another"), ticket(repo, "third"),
            ticket(repo, "needs predecessor", first)}
     os.environ["expected hint"] = "keep $HOME literal; (check)"
-    run(repo, BIN, "swarm", "2", "--worker", "codex:m1", "--worker", "omp:provider/m2",
+    run(repo, BIN, "swarm", "2", "--once", "--codex", "gpt-6.2-sol:high", "--omp", "provider/m2:max",
         "--note", os.environ["expected hint"])
     del os.environ["expected hint"]
     active = set()
@@ -95,13 +95,38 @@ def test_rotation(base):
         peak = max(peak, len(active))
     assert peak == 2 and not active and len(starts) == len(ids)
     assert sorted(starts) == sorted([
-        ("codex", ["exec", "--sandbox", "workspace-write", "--model", "m1"]),
-        ("omp", ["-p", "--model", "provider/m2"])] * 2)
+        ("codex", ["exec", "--sandbox", "workspace-write", "--model", "gpt-6.2-sol",
+                   "-c", 'model_reasoning_effort="high"']),
+        ("omp", ["-p", "--model", "provider/m2", "--thinking", "max"])] * 2)
     assert all(show(repo, tid)["status"] == "done" for tid in ids)
     assert (repo / "needs predecessor").is_file()
     assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
-    run(repo, BIN, "swarm", "1")
+    run(repo, BIN, "swarm", "1", "--once")
     assert len(events()) == 8
+
+
+def test_model_selection(base):
+    repo = repo_at(base, "model selection")
+    custom = str(base / "launcher")
+    for n in range(7):
+        ticket(repo, f"selection {n}")
+    for invalid in (["--claude", "opus:ultra"], ["--codex", "m:"], ["--omp", ":high"],
+                    ["--unknown"], ["--worker", "./missing"]):
+        run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
+    assert not events()
+    run(repo, BIN, "swarm", "1", "--once", "--codex", "--omp", "provider/model:free",
+        "--pi", "provider/model:8b:high", "--claude", "sonnet:medium", "--claude", "opus",
+        "--worker", custom + ":custom:model", "--worker", "pi:legacy:high", "--shuffle")
+    started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
+    assert sorted(started) == sorted([
+        ("codex", ["exec", "--sandbox", "workspace-write"]),
+        ("omp", ["-p", "--model", "provider/model:free"]),
+        ("pi", ["-p", "--model", "provider/model:8b", "--thinking", "high"]),
+        ("claude", ["-p", "--model", "sonnet", "--effort", "medium"]),
+        ("claude", ["-p", "--model", "opus"]),
+        ("launcher", ["--model", "custom:model"]),
+        ("pi", ["-p", "--model", "legacy:high"]),
+    ])
 
 
 def test_failures(base):
@@ -111,7 +136,7 @@ def test_failures(base):
     held = ticket(repo, "held")
     run(repo, BIN, "claim", held, "--by", "another")
     blocked = ticket(repo, "blocked", bad[0])
-    run(repo, BIN, "swarm", "2", "--worker", "pi", "--worker", "claude", "--shuffle", status=1)
+    run(repo, BIN, "swarm", "2", "--once", "--pi", "--claude", status=1)
     assert show(repo, good)["status"] == "done"
     assert show(repo, held)["claimed_by"] == "another" and not show(repo, blocked)["available"]
     for tid in bad:
@@ -119,7 +144,7 @@ def test_failures(base):
         assert info["status"] == "open" and info["workspace_branch"]
         assert not (repo / info["title"]).exists()
     previous = events()
-    run(repo, BIN, "swarm", "2", status=1)
+    run(repo, BIN, "swarm", "2", "--once", status=1)
     assert events() == previous  # Interrupted worktrees need a handoff.
     run(repo, BIN, "swarm", "0", status=2)
     run(repo, BIN, "swarm", "1", "--worker", "unknown", status=2)
@@ -128,7 +153,7 @@ def test_failures(base):
 def test_merge_conflict(base):
     repo = repo_at(base, "conflict")
     ids = [ticket(repo, "conflict A"), ticket(repo, "conflict B")]
-    run(repo, BIN, "swarm", "2", status=1)
+    run(repo, BIN, "swarm", "2", "--once", status=1)
     info = [show(repo, tid) for tid in ids]
     assert sorted(t["status"] for t in info) == ["done", "open"]
     assert run(repo, "git", "ls-files", "-u") == ""
@@ -138,7 +163,7 @@ def test_merge_conflict(base):
 
 def test_watch_interrupt(base):
     repo = repo_at(base, "watch")
-    p = subprocess.Popen([BIN, "swarm", "1", "--watch"], cwd=repo, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stderr=subprocess.PIPE, text=True)
     try:
         time.sleep(0.4)
         assert p.poll() is None
@@ -171,12 +196,12 @@ if __name__ == "__main__":
         for role in ("AUTHOR", "COMMITTER"):
             os.environ.setdefault(f"GIT_{role}_NAME", "Joe Schmoe")
             os.environ.setdefault(f"GIT_{role}_EMAIL", "joe.schmoe@example.invalid")
-        for harness in ("codex", "omp", "pi", "claude"):
+        for harness in ("codex", "omp", "pi", "claude", "launcher"):
             path = base / harness
             path.write_text(FAKE)
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
-        for test in (test_rotation, test_failures, test_merge_conflict, test_watch_interrupt):
+        for test in (test_rotation, test_model_selection, test_failures, test_merge_conflict, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import partial
 
 
 def message(text):
@@ -41,28 +42,62 @@ def ticket(cli, cwd, *args):
     return json.loads(result.stdout)
 
 
-def worker_spec(spec):
-    name, separator, model = spec.partition(":")
-    if not name or (separator and not model):
-        raise argparse.ArgumentTypeError("expected HARNESS or HARNESS:MODEL")
-    commands = {"codex": ["exec", "--sandbox", "workspace-write"],
-                "omp": ["-p"], "pi": ["-p"], "claude": ["-p"]}
-    if name not in commands and "/" not in name:
-        raise argparse.ArgumentTypeError(f"unknown harness {name!r}; use a path for a custom launcher")
+# Only known effort suffixes have special meaning. Model tags such as
+# "provider/model:free" or "llama:8b" belong to the harness.
+HARNESSES = {
+    "codex": (["exec", "--sandbox", "workspace-write"], "none minimal low medium high xhigh max ultra"),
+    "omp": (["-p"], "off minimal low medium high xhigh max auto"),
+    "pi": (["-p"], "off minimal low medium high xhigh max"),
+    "claude": (["-p"], "low medium high xhigh max"),
+}
+EFFORTS = {level for _, levels in HARNESSES.values() for level in levels.split()}
+
+
+def worker_command(name, model, effort=""):
     binary = shutil.which(name)
     if not binary:
         raise argparse.ArgumentTypeError(f"worker executable {name!r} is missing or not executable")
-    argv = [os.path.abspath(binary), *commands.get(name, [])]
+    command = HARNESSES[name][0] if name in HARNESSES else []
+    argv = [os.path.abspath(binary), *command]
     if model:
         argv.extend(["--model", model])
-    return spec, argv
+    if effort:
+        if name == "codex":
+            argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        elif name == "claude":
+            argv.extend(["--effort", effort])
+        else:
+            argv.extend(["--thinking", effort])
+    label = ":".join(part for part in (name, model, effort) if part)
+    return label, argv
 
 
-def rotation(workers, shuffle):
+def harness_worker(name, selection):
+    model, colon, effort = selection.rpartition(":")
+    if colon and (not model or not effort):
+        raise argparse.ArgumentTypeError("expected MODEL or MODEL:LEVEL")
+    if effort in EFFORTS and colon:
+        levels = HARNESSES[name][1]
+        if effort not in levels.split():
+            raise argparse.ArgumentTypeError(f"{name} reasoning levels: {levels}")
+        return worker_command(name, model, effort)
+    return worker_command(name, selection)
+
+
+def worker_spec(spec):
+    # The original --worker syntax passes its model string through verbatim.
+    name, separator, model = spec.partition(":")
+    if not name or (separator and not model):
+        raise argparse.ArgumentTypeError("expected HARNESS or HARNESS:MODEL")
+    if name not in HARNESSES and "/" not in name:
+        raise argparse.ArgumentTypeError(f"unknown harness {name!r}; use a path for a custom launcher")
+    return worker_command(name, model)
+
+
+def rotation(workers):
     while True:
         batch = list(workers)
-        if shuffle:
-            random.shuffle(batch)
+        random.shuffle(batch)
         yield from batch
 
 
@@ -96,7 +131,7 @@ class Swarm:
         if selected and Path(selected).resolve() != self.store.resolve():
             raise Failure("swarm requires the shared Git checkout's .tickets store")
         os.environ["AGENTICKET_DIR"] = str(self.store)
-        self.workers = rotation(args.worker, args.shuffle)
+        self.workers = rotation(args.worker)
         self.worker = next(self.workers)
         self.run_dir = None
         self.active = {}
@@ -276,6 +311,7 @@ class Swarm:
         signal.signal(signal.SIGTERM, self.stop)
         try:
             next_scan = 0
+            waiting = False
             while not self.signal:
                 before = len(self.active)
                 self.poll()
@@ -284,8 +320,12 @@ class Swarm:
                 ):
                     self.fill()
                     next_scan = time.monotonic() + 2
-                if not self.active and not self.args.watch:
-                    break
+                if not self.active:
+                    if self.args.once:
+                        break
+                    if not waiting:
+                        message("waiting for eligible tickets (Ctrl-C to stop)")
+                waiting = not self.active
                 time.sleep(0.2)
         finally:
             self.shutdown()
@@ -316,20 +356,32 @@ def stop_workers(jobs):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="agenticket swarm", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="agenticket swarm", allow_abbrev=False,
+        description="Keep ticket workers running. Each cycle shuffles the selected models. "
+                    "An idle swarm waits for new tickets until Ctrl-C.",
+        epilog="Example: agenticket swarm 5 --codex gpt-6.2-sol:high --omp --claude sonnet",
+    )
     parser.add_argument("count", type=int, help="maximum number of concurrent workers")
-    parser.add_argument("--worker", type=worker_spec, action="append", metavar="HARNESS[:MODEL]",
-                        help="codex (default), omp, pi, claude or a launcher path; repeat to rotate")
-    parser.add_argument("--shuffle", action="store_true", help="shuffle each cycle of worker choices")
+    for name in HARNESSES:
+        parser.add_argument(f"--{name}", nargs="?", const="", metavar="MODEL[:LEVEL]",
+                            type=partial(harness_worker, name), action="append", dest="worker",
+                            help=f"select {name} with its default or a specific model (repeatable)")
+    parser.add_argument("--worker", type=worker_spec, action="append", metavar="PATH[:MODEL]",
+                        help="select a custom non-interactive launcher")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="exit when the ready queue drains")
+    mode.add_argument("--watch", dest="once", action="store_false", help=argparse.SUPPRESS)
+    parser.set_defaults(once=False)
+    parser.add_argument("--shuffle", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--note", help="additional instruction for each ticket worker")
-    parser.add_argument("--watch", action="store_true", help="keep waiting for newly available tickets")
     parser.add_argument("--dir", help="path to the shared Git checkout's .tickets store")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("count must be a positive integer")
     if not args.worker:
         try:
-            args.worker = [worker_spec("codex")]
+            args.worker = [worker_command("codex", "")]
         except argparse.ArgumentTypeError as error:
             parser.error(str(error))
     try:

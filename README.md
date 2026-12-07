@@ -35,22 +35,22 @@ Commit `.tickets/` and `TICKETS.md` with your code and push them to GitHub.
 
 ## Run a swarm
 
-From a Git checkout with tickets, run `agenticket swarm 5` to keep up to five Codex workers busy until the ready queue drains. You can run the same shell command from any harness. The supervisor starts the installed harness CLIs directly. Select a different harness or mix models by repeating `--worker`:
+Run `agenticket swarm 5` from your Git checkout for up to five Codex workers. Select other harnesses by name. Each flag takes an optional model and reasoning level.
 
 ```sh
-agenticket swarm 5 --worker omp
-agenticket swarm 3 --worker codex --worker omp --worker claude --shuffle
-agenticket swarm 5 --worker "codex:$CODEX_MODEL" --worker "omp:$OMP_MODEL" \
-  --note "Keep the existing command-line flags compatible."
+agenticket swarm 5 --codex --omp --claude
+agenticket swarm 5 --codex gpt-6.2-sol:high --omp openai/gpt-5.2:high --claude sonnet
 ```
 
-Set the model variables in the third example to model IDs accepted by your local harness. Omitting `:MODEL` uses that harness's configured default. Worker choices cycle in the order given. `--shuffle` randomizes each full cycle. Built-in launchers use `codex exec --sandbox workspace-write`, `omp -p`, `pi -p` and `claude -p`. For another non-interactive harness supply `--worker /path/to/launcher[:MODEL]`. The executable receives optional `--model MODEL` and the ticket prompt as its final argument. Configure authentication and permissions in each harness before starting.
+A bare flag uses that harness's configured model and reasoning level. A model alone, such as `--claude sonnet`, changes only the model. Append `:high` or another level supported by your model to set its reasoning effort. Agenticket translates the level into the native harness option. Model names and aliases come from the harness, including provider-qualified names for Oh My Pi and Pi. Tags such as `:free` and `:8b` stay part of the model name.
+
+The supported flags are `--codex`, `--omp`, `--pi` and `--claude`. Repeat a flag to use several models from the same harness. Each cycle uses every selected entry once in shuffled order. Configure authentication and permissions in each selected harness before starting. For another non-interactive harness, pass `--worker /path/to/launcher[:MODEL]`. The launcher receives optional `--model MODEL` and the ticket prompt as its final argument. Use `--note "Keep existing flags compatible"` to send every worker a shared instruction.
 
 Each slot gets one atomically claimed, dependency-ready ticket and a dedicated linked worktree. The supervisor renews the lease while the worker runs. The worker implements, tests and reports its changed files. The supervisor commits those files using your Git identity, merges concurrent changes in the worker's worktree, fast-forwards the branch you launched from and marks the ticket done. Dependent tickets then start from the integrated code. Commits stay local. Keep the launching checkout on the same branch during the run. The ordinary Git checkout's shared `.tickets/` store and an existing commit are required.
 
 The terminal prints assignments, completions and the run directory next to the launching checkout. That directory holds one log per ticket. On a worker error, missing completion report or merge conflict, the supervisor releases its claim and preserves the worktree and branch for inspection. It continues independent work and exits nonzero if any assignment failed or required handoff. Use `git worktree list` to locate interrupted work for the recovery workflow below. Completed workers' worktrees are removed after integration.
 
-Add `--watch` to keep listening when all slots are idle, including when another agent holds a prerequisite or when you plan to add tickets later. Ctrl-C stops the workers, releases their claims and preserves unfinished work.
+When all slots are idle, the swarm waits for new or newly unblocked tickets. Ctrl-C stops the workers, releases their claims and preserves unfinished work. For a finite run, add `--once` to exit when the ready queue drains.
 
 ## Install
 

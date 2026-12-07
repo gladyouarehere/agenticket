@@ -9,7 +9,7 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 
 ## Running a swarm
 
-When asked to keep N workers processing tickets, run `agenticket swarm N` from the intended Git branch. The CLI starts Codex by default. Repeat `--worker HARNESS[:MODEL]` to select or rotate Codex (`codex`), Oh My Pi (`omp`), Pi (`pi`), Claude Code (`claude`) or a custom launcher path. Use `--shuffle` for random order per cycle, `--note '...'` for a shared implementation hint, and `--watch` when the user wants to keep waiting for future tickets. For example, `agenticket swarm 5 --worker codex --worker omp --shuffle` distributes tickets across both harnesses.
+When asked to keep N workers processing tickets, run `agenticket swarm N` from the intended Git branch. Select built-in harnesses with `--codex` (default), `--omp`, `--pi` or `--claude`. Each accepts an optional `MODEL[:LEVEL]` and can be repeated. For example, `agenticket swarm 5 --codex gpt-6.2-sol:high --omp --claude sonnet` mixes three selections. The supervisor shuffles each cycle and waits for new tickets when idle. Use `--once` for a finite run, `--note '...'` for a shared instruction or `--worker /path/to/launcher[:MODEL]` for a custom launcher.
 
 The supervisor handles claims, worktrees, heartbeats, local commits, integration and closing. A worker launched by the supervisor should implement and test the single assigned ticket, then write the completion report specified in its prompt. The supervisor prints a log path and retains interrupted worktrees for handoff.
 
