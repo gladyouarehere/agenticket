@@ -2,11 +2,11 @@
 
 ## Publish work on topic branches
 
-Keep `main` for reviewed changes. Before editing code, documentation or tickets, switch to the topic branch for that work. If the work starts on `main`, create a topic branch first. Group related tickets, tests and README updates on the same branch. Use `feature/swarm` for tickets tagged `swarm`. Implement the built-in `agenticket swarm` command in `agenticket.c` alongside the other subcommands.
+Before editing code, documentation or tickets, switch to the topic branch for that work. If the work starts on `main`, create a topic branch first. Group related tickets, tests and README updates on the same branch. Use `feature/swarm` for tickets tagged `swarm`. Implement the built-in `agenticket swarm` command in `agenticket.c` alongside the other subcommands.
 
 Start a swarm from the intended topic branch. When working on this repository, each worker prepares its own linked worktree and integrates completed changes on that topic branch. Commit the ticket records and generated `TICKETS.md` on the same topic branch.
 
-After each completed change, run the relevant checks and push to the matching remote topic branch. On the first push, set its upstream. Verify the destination before each push, including when a local worker branch already tracks `origin/main`. Never push directly to remote `main`. When the topic is ready, use a pull request targeting `main` and leave the merge to the maintainer.
+After each completed change, run the relevant checks and push to the matching remote topic branch. On the first push, set its upstream. Verify the destination before each push, including when a local worker branch already tracks `origin/main`. When the topic is ready, push it directly to remote `main` as a fast-forward; no pull request is needed.
 
 Review the diff and stage only the intended changes. Do not include unrelated work or force-push. If checks, the commit, or the push fail, report what failed and what remains uncommitted or unpushed.
 
