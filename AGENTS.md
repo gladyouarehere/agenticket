@@ -1,8 +1,12 @@
 # Repository instructions
 
-## Commit and push every change
+## Publish work on topic branches
 
-After each completed change, run the relevant checks, commit the change, and push the commit to the current branch's configured upstream before reporting the work as done. This applies to documentation changes as well as code changes.
+Keep `main` for reviewed changes. Before editing code, documentation or tickets, switch to the topic branch for that work. If the work starts on `main`, create a topic branch first. Group related tickets, tests and README updates on the same branch. The integration branch for the `swarm-c` tickets is `feature/swarm-c`.
+
+Start a swarm from the intended integration branch. Each worker uses its own linked worktree, and completed changes land on the branch that launched the swarm. Commit the ticket records and generated `TICKETS.md` on the same topic branch.
+
+After each completed change, run the relevant checks and push to the matching remote topic branch. On the first push, set its upstream. Verify the destination before each push, including when a local worker branch already tracks `origin/main`. Never push directly to remote `main`. When the topic is ready, use a pull request targeting `main` and leave the merge to the maintainer.
 
 Review the diff and stage only the intended changes. Do not include unrelated work or force-push. If checks, the commit, or the push fail, report what failed and what remains uncommitted or unpushed.
 
