@@ -119,7 +119,7 @@ Run `agenticket init` to build or refresh the overview in an existing project, i
 
 ### Commands
 
-Ticket commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`. `agenticket <command> --help` lists the options. Every ticket command takes `--json`, and `add --json` also reads a ticket object from stdin.
+Ticket commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`, `publish`. `agenticket <command> --help` lists the options. Every ticket command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
 Types are free-form (`bug`, `improvement`, `idea`, `task`). Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
 
@@ -147,7 +147,9 @@ Tickets stay portable. On save, absolute paths inside the project become relativ
 
 `agenticket` looks for `.tickets/` from the current directory up to the Git root, never beyond it. `--dir DIR` or `AGENTICKET_DIR` points it somewhere else.
 
-Linked Git worktrees automatically use the main checkout's `.tickets/`. Claim or finish a ticket in one worktree and `agenticket` sees it immediately in the others, without a merge or an environment variable. Commit ticket files and the updated `TICKETS.md` from the main checkout; tracked copies in linked worktrees are just snapshots. For a bare repository, linked worktrees share `.tickets/` in the bare repository directory. If you keep Git metadata outside the main checkout with `--separate-git-dir`, use `--dir` to select the same store explicitly.
+Linked Git worktrees automatically use the main checkout's `.tickets/`. Claim or finish a ticket in one worktree and `agenticket` sees it immediately in the others, without a merge or an environment variable. Tracked copies in linked worktrees are just snapshots. For a bare repository, linked worktrees share `.tickets/` in the bare repository directory. If you keep Git metadata outside the main checkout with `--separate-git-dir`, use `--dir` to select the same store explicitly.
+
+To share ticket changes, run `agenticket publish <id>[,<id>...] --push` from any checkout of the project. It fetches the upstream of the main checkout's branch (or `--onto origin/main`) and commits on its tip only those tickets' files and their `TICKETS.md` rows; other rows stay as they are upstream. Other agents' unpublished ticket changes stay local, and the main checkout's HEAD, index and files are never touched, even when it is behind. The push is fast-forward only; if the branch moved, `publish` fetches and rebuilds, up to 3 attempts. Without `--push` it prints the commit and the push command. `--author "Name <email>"` sets author and committer. A record already upstream reports `already_published` without a commit. The `--json` result has `ids`, `target`, `tip`, `commit`, `pushed`, `already_published`, `attempts` and `failed_urls`, the push URLs that did not take the commit.
 
 To keep ticket snapshots out of agent worktrees, use the [worktree setup in the skill](skill/agenticket/SKILL.md#use-one-git-worktree-per-working-agent-not-per-ticket). Git leaves `.tickets/` and `TICKETS.md` out of those working directories without untracking either in the repository.
 

@@ -888,9 +888,8 @@ def test_herdr_session_close(base):
         status, err, log = session.finish()
         assert status == 0, err
         reminder = (f"agenticket swarm: ticket {session.tid} is done in the ticket store, but origin/main still "
-                    "records it as missing. Publish the ticket record now as the project instructions require "
-                    f"(commit .tickets/{session.tid}.md and the matching TICKETS.md change, verify, and push), "
-                    "then stop.")
+                    f"records it as missing. Publish the ticket record now with 'agenticket publish {session.tid} "
+                    "--push', adding --author \"Name <email>\" if the project requires a Git identity, then stop.")
         assert session.called("agent", "prompt") == [["agent", "prompt", "w1:p2", reminder]], (session.called("agent"), log)
         assert f"warning: ticket {session.tid} is done in the ticket store, but origin/main still records it " \
                "as missing" in log, log
