@@ -5080,6 +5080,19 @@ static void sw_session_state(const char *pane, SwSession *session) {
     sw_clear(mark);
 }
 
+/* A desktop terminal reports its harness state through Herdr's core; the
+ * window, when open, names the focused terminal. A closed window watches none. */
+static void sw_desktop_state(const char *terminal, SwSession *session) {
+    SwAlloc *mark = sw_allocations;
+    const char *info = sw_capture(NULL, SW_ARGS("hc", "get", terminal, "--json"), true);
+    const char *state = sw_text(sw_member(info, "status"), "state");
+    const char *window = sw_capture(NULL, SW_ARGS("herdr-app", "status"), true);
+    const char *focused = sw_text(window, "agent");
+    session->quiet = state && (!strcmp(state, "idle") || !strcmp(state, "done")) &&
+                     !(focused && !strcmp(focused, terminal));
+    sw_clear(mark);
+}
+
 static void sw_resume_hint(const SwSession *session) {
     if (!session->known) {
         fprintf(stderr, "swarm: Herdr did not report the session identity\n");
@@ -5095,10 +5108,13 @@ static void sw_resume_hint(const SwSession *session) {
         fprintf(stderr, "swarm: session %s %s\n", session->agent, session->session);
 }
 
-static void sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s, const char *pane) {
-    if (!sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent",
-                                sw_basename(w->name))))
+/* Returns true when it freed the slot and left the session open. */
+static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s, const char *pane,
+                      const char *terminal) {
+    if (pane && !sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent",
+                                        sw_basename(w->name))))
         fprintf(stderr, "swarm: could not return pane %s to Herdr's agent detection\n", pane);
+    bool detached = false;
     double grace = sw_setting("AGENTICKET_SWARM_IDLE_GRACE", 60);
     double cap = sw_setting("AGENTICKET_SWARM_CLOSE_CAP", 1800);
     double interval = sw_setting("AGENTICKET_SWARM_POLL_INTERVAL", 2);
@@ -5120,12 +5136,13 @@ static void sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         double now = sw_now();
         if (now >= deadline) {
             char finish = 'F';
-            (void)sw_transfer(fd, &finish, 1, true);
+            detached = sw_transfer(fd, &finish, 1, true);
             fprintf(stderr, "swarm: %s session did not stay idle for %.0fs within %.0fs; freed the slot and left "
                     "the session open\n", t->id, grace, cap);
             break;
         }
-        sw_session_state(pane, &session);
+        if (pane) sw_session_state(pane, &session);
+        else sw_desktop_state(terminal, &session);
         if (!session.quiet) {
             idle = -1;
             continue;
@@ -5142,11 +5159,13 @@ static void sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
                                       "adding --author \"Name <email>\" if the project requires a Git identity, "
                                       "then stop.",
                                       t->id, record.local, record.upstream, record.remote, t->id);
-            if (sw_herdr(NULL, SW_ARGS("agent", "prompt", pane, text)))
+            bool sent = pane ? sw_herdr(NULL, SW_ARGS("agent", "prompt", pane, text)) != NULL
+                             : !sw_run_io(NULL, SW_ARGS("hc", "send", terminal, text), NULL, true);
+            if (sent)
                 fprintf(stderr, "swarm: %s record is %s on %s; asked the session to publish it\n", t->id,
                         record.remote, record.upstream);
             else
-                fprintf(stderr, "swarm: could not send the publication reminder to pane %s\n", pane);
+                fprintf(stderr, "swarm: could not send the publication reminder to %s\n", pane ? pane : terminal);
             sw_clear(mark);
             continue;
         }
@@ -5167,7 +5186,8 @@ static void sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         fprintf(stderr, "swarm: warning: ticket %s is %s in the ticket store, but %s still records it as %s; "
                 "publish %s\n", t->id, record.local, record.upstream, record.remote, record.path);
     }
-    sw_resume_hint(&session);
+    if (pane) sw_resume_hint(&session);
+    return detached;
 }
 
 static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const char *const *args) {
@@ -5218,8 +5238,8 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
         TicketStatus status = sw_assignment_status(s, t);
         if (status != STATUS_IN_PROGRESS) {
             result = status == STATUS_DONE ? 0 : 1;
-            if (pane) {
-                sw_finish(fd, t, w, s, pane);
+            if (pane || desktop_terminal) {
+                detached = sw_finish(fd, t, w, s, pane, desktop_terminal);
                 break;
             }
             /* The project may publish its ticket bookkeeping after done. Give

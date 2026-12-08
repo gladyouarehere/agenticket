@@ -934,6 +934,118 @@ def test_herdr_session_cap(base):
         session.stop()
 
 
+DESKTOP_APP = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["HERDR_CALLS"], "a") as f:
+    print(json.dumps(["herdr-app", *args]), file=f)
+state = json.loads(Path(os.environ["PANE_STATE"]).read_text())
+if args == ["ls"]:
+    pass
+elif args == ["status"]:
+    if not state["window"]: sys.exit(1)
+    print(json.dumps({"space": "swarm-space", "agent": "t-worker" if state["focused"] else "t-other"}))
+elif args[:2] == ["do", "tab.new"]:
+    command = json.loads(args[args.index("--argv") + 1])
+    subprocess.run(["tmux", "new-window", "-c", args[args.index("--folder") + 1], *command], check=True)
+    print('{"terminal":"t-worker"}')
+else:
+    sys.exit(2)
+"""
+
+DESKTOP_CORE = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["HERDR_CALLS"], "a") as f:
+    print(json.dumps(["hc", *args]), file=f)
+if args == ["get", "t-supervisor", "--json"]:
+    print('{"labels":{"herdr.space":"swarm-space"}}')
+elif args == ["get", "t-worker", "--json"]:
+    state = json.loads(Path(os.environ["PANE_STATE"]).read_text())
+    print(json.dumps({"address": "t-worker", "state": "live", "status": {"app": "codex", "state": state["status"]}}))
+elif args[:2] not in (["send", "t-worker"], ["kill", "t-worker"]):
+    sys.exit(2)
+"""
+
+
+class DesktopSession(HerdrSession):
+    """A supervisor in Herdr Desktop mode with one lingering worker session."""
+
+    def __init__(self, base, name, title, **settings):
+        self.repo = repo_at(base, name)
+        remote = base / (name + ".git")
+        run(base, "git", "init", "-q", "--bare", str(remote))
+        run(self.repo, "git", "remote", "add", "origin", str(remote))
+        run(self.repo, "git", "push", "-qu", "origin", "main")
+        stubs = base / (name + " stubs")
+        stubs.mkdir()
+        for exe, text in (("herdr-app", DESKTOP_APP), ("hc", DESKTOP_CORE)):
+            (stubs / exe).write_text(text)
+            (stubs / exe).chmod(0o755)
+        self.calls = base / (name + " herdr calls")
+        self.state = base / (name + " pane state")
+        self.set("working")
+        self.tid = ticket(self.repo, title)
+        env = dict(os.environ, HC_TERMINAL_ID="t-supervisor", HERDR_CALLS=str(self.calls),
+                   PANE_STATE=str(self.state), PATH=str(stubs) + os.pathsep + os.environ["PATH"],
+                   AGENTICKET_SWARM_IDLE_GRACE="1", AGENTICKET_SWARM_POLL_INTERVAL="0.1",
+                   AGENTICKET_SWARM_CLOSE_CAP="60")
+        env.update(settings)
+        self.supervisor = subprocess.Popen([BIN, "swarm", "1", "--supervise", "herdr-desktop", "--once", "--codex"],
+                                           cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
+                                           stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: show(self.repo, self.tid)["status"] == "done" and
+                 any(e[0] == "background" and e[1] == self.tid for e in events()),
+                 "the worker did not complete its ticket")
+        self.harness = next(e[5] for e in events() if e[0] == "start" and e[1] == self.tid)
+        self.background = next(e[5] for e in events() if e[0] == "background" and e[1] == self.tid)
+
+    def set(self, status, focused=False, window=True):
+        self.state.write_text(json.dumps({"status": status, "focused": focused, "window": window}))
+
+
+def test_desktop_session_close(base):
+    session = DesktopSession(base, "desktop close", "linger without a record")
+    try:
+        # A working or focused session is never closed; a closed window watches nothing.
+        for status, focused in (("working", False), ("idle", True), ("unknown", False)):
+            session.set(status, focused)
+            time.sleep(1.6)
+            assert session.supervisor.poll() is None, (status, focused)
+            assert alive(session.harness) and alive(session.background), (status, focused)
+            assert not session.called("hc", "send")
+        session.set("idle", window=False)
+        status, err, log = session.finish()
+        assert status == 0, err
+        sends = session.called("hc", "send")
+        assert len(sends) == 1 and sends[0][2] == "t-worker", sends
+        assert f"Publish the ticket record now with 'agenticket publish {session.tid} --push'" in sends[0][3]
+        assert "session closed" in log, log
+        assert session.called("hc", "kill", "t-worker"), session.called("hc")
+        wait_for(lambda: not alive(session.harness) and not alive(session.background),
+                 "the harness or its background tool survived the close", 5)
+    finally:
+        session.stop()
+
+
+def test_desktop_session_cap(base):
+    session = DesktopSession(base, "desktop cap", "linger past the cap", AGENTICKET_SWARM_CLOSE_CAP="2")
+    try:
+        status, err, log = session.finish()
+        assert status == 0, err
+        assert "freed the slot and left the session open" in log, log
+        # The tab keeps its session: no kill, and the harness keeps running.
+        assert not session.called("hc", "kill") and not session.called("hc", "send")
+        time.sleep(.5)
+        assert alive(session.harness) and alive(session.background)
+        os.kill(session.harness, signal.SIGTERM)
+        wait_for(lambda: not alive(session.background), "the orphaned background tool survived", 5)
+    finally:
+        session.stop()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="agenticket swarm test ") as temp:
         base = Path(temp)
@@ -954,6 +1066,7 @@ if __name__ == "__main__":
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
+                     test_desktop_session_close, test_desktop_session_cap,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
