@@ -2211,6 +2211,7 @@ static void print_usage(void) {
         "  reap       [--dry-run]         Reset expired/dead-PID leases to open on disk\n"
         "  stats      [--json]            Show counts by status and type\n"
         "  publish    <id>[,<id>...]      Commit ticket records onto the upstream branch\n"
+        "  push       <remote> <branch>   Push fast-forward to every push URL under one lock\n"
         "  version                        Show version\n\n"
         "Common options:\n"
         "  --dir DIR                      Override .tickets directory (or AGENTICKET_DIR)\n"
@@ -6169,6 +6170,264 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
 }
 
 /* ============================================================================
+ * Fast-forward pushes to every push URL of a remote
+ * ============================================================================ */
+
+/* git push sends to a remote's push URLs one after the other. Two concurrent
+ * pushes can each win a different URL and leave the servers diverged for good.
+ * Pushes from one repository therefore share a lock in its common Git
+ * directory, held while every URL's tip is read, checked and pushed. A push is
+ * fast-forward only and never forced. */
+#define PUSH_FETCH_SEC 60
+#define PUSH_SEND_SEC  120
+#define PUSH_WAIT_SEC  600
+#define PUSH_MARKER    "# agenticket push guard"
+
+typedef struct {
+    const char *url, *shown;
+    const char *before, *after; /* NULL: unknown; "": the branch is missing */
+    const char *result;
+    bool reachable;
+} PushUrl;
+
+typedef struct {
+    bool quiet, named, diverged;
+    const char *cwd, *remote, *branch, *target, *tip;
+    PushUrl *urls;
+    size_t count;
+    int lock;
+    long lock_wait_ms;
+    char error[MAX_PATH_BUF];
+} Pusher;
+
+static bool push_fail(Pusher *u, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(u->error, sizeof(u->error), fmt, ap);
+    va_end(ap);
+    return false;
+}
+
+/* Git prints push URLs without their user information. */
+static const char *pub_anonymize(const char *url) {
+    const char *at = strchr(url, '@'), *colon = strchr(url, ':'), *slash = strchr(url, '/');
+    if (!at || !colon || (slash && slash < colon)) return url;
+    const char *scheme = strstr(url, "://");
+    if (!scheme) return strchr(at + 1, ':') ? at + 1 : url;
+    const char *path = strchr(scheme + 3, '/');
+    if (path && path < at) return url;
+    return sw_fmt("%.*s%s", (int)(scheme + 3 - url), url, at + 1);
+}
+
+static const char *push_short(const char *sha) {
+    return sha && *sha ? sw_fmt("%.7s", sha) : "none";
+}
+
+/* A configured remote stands for its push URLs in config order and has a
+ * tracking ref; anything else is a single URL. */
+static bool push_setup(Pusher *u, const char *cwd, const char *remote, const char *branch, bool quiet) {
+    u->cwd = cwd;
+    u->remote = remote;
+    u->branch = branch;
+    u->quiet = quiet;
+    u->lock = -1;
+    const char *remotes = sw_capture(cwd, SW_ARGS("git", "remote"), true);
+    for (const char *r = remotes ? remotes : ""; *r && !u->named;) {
+        size_t len = strcspn(r, "\n");
+        u->named = len == strlen(remote) && !strncmp(r, remote, len);
+        r += len + (r[len] == '\n');
+    }
+    u->target = sw_fmt("%s/%s", u->named ? remote : pub_anonymize(remote), branch);
+    const char *urls = u->named ? sw_capture(cwd, SW_ARGS("git", "remote", "get-url", "--push", "--all", remote), true)
+                                : remote;
+    if (!urls || !*urls) return push_fail(u, "remote %s has no push URL", remote);
+    size_t max = 1;
+    for (const char *s = urls; *s; s++) max += *s == '\n';
+    u->urls = sw_keep(calloc(max, sizeof(PushUrl)));
+    for (const char *s = urls; *s;) {
+        size_t len = strcspn(s, "\n");
+        if (len) {
+            PushUrl *x = &u->urls[u->count++];
+            x->url = sw_fmt("%.*s", (int)len, s);
+            x->shown = pub_anonymize(x->url);
+            x->result = "not_pushed";
+            if (*x->url == '-') return push_fail(u, "refusing a push URL that starts with '-': %s", x->shown);
+        }
+        s += len + (s[len] == '\n');
+    }
+    return u->count ? true : push_fail(u, "remote %s has no push URL", remote);
+}
+
+/* One lock per repository: linked worktrees share the common Git directory.
+ * The file is opened once; closing any descriptor of it would drop the lock. */
+static bool push_lock(Pusher *u, double wait) {
+    const char *common = sw_capture(u->cwd, SW_ARGS("git", "rev-parse", "--path-format=absolute",
+                                                    "--git-common-dir"), true);
+    if (!common || !*common) return push_fail(u, "not inside a Git repository");
+    const char *path = sw_fmt("%s/agenticket-push.lock", common);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return push_fail(u, "could not open the push lock %s: %s", path, strerror(errno));
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    double start = sw_now(), deadline = start + wait;
+    while (fcntl(fd, F_SETLK, &fl) == -1) {
+        if (errno != EACCES && errno != EAGAIN && errno != EINTR) {
+            int err = errno;
+            close(fd);
+            return push_fail(u, "could not lock %s: %s", path, strerror(err));
+        }
+        if (sw_now() >= deadline) {
+            struct flock holder = fl;
+            long pid = !fcntl(fd, F_GETLK, &holder) && holder.l_type != F_UNLCK ? (long)holder.l_pid : 0;
+            close(fd);
+            u->lock_wait_ms = (long)((sw_now() - start) * 1000);
+            return push_fail(u, "timed out after %g s waiting for the push lock %s%s", wait, path,
+                             pid ? sw_fmt(", held by pid %ld", pid) : "");
+        }
+        sw_pause(50);
+    }
+    u->lock = fd;
+    u->lock_wait_ms = (long)((sw_now() - start) * 1000);
+    return true;
+}
+
+static void push_unlock(Pusher *u) {
+    release_lock(u->lock);
+    u->lock = -1;
+}
+
+static bool push_ancestor(const Pusher *u, const char *older, const char *newer) {
+    return !sw_run_io(u->cwd, SW_ARGS("git", "merge-base", "--is-ancestor", older, newer), NULL, true);
+}
+
+static void push_track(const Pusher *u, const char *commit) {
+    if (u->named)
+        sw_run_io(u->cwd, SW_ARGS("git", "update-ref", "-m", "agenticket push",
+                                  sw_fmt("refs/remotes/%s/%s", u->remote, u->branch), commit), NULL, true);
+}
+
+/* Read the branch tip of every push URL through a private ref, then find the
+ * newest tip, the one that contains all the others. A missing branch counts
+ * as empty. Fails when no URL answers or when the tips have diverged. */
+static bool push_tips(Pusher *u) {
+    char rnd[9];
+    random_hex(rnd, 8);
+    size_t reachable = 0;
+    u->tip = NULL;
+    u->diverged = false;
+    for (size_t i = 0; i < u->count; i++) {
+        PushUrl *x = &u->urls[i];
+        const char *ref = sw_fmt("refs/agenticket/push-%ld-%s-%lu", (long)getpid(), rnd, (unsigned long)i);
+        int rc = sw_run_bounded(u->cwd, SW_ARGS("git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                                x->url, sw_fmt("+refs/heads/%s:%s", u->branch, ref)),
+                                PUSH_FETCH_SEC, NULL, true);
+        x->before = rc ? NULL : sw_capture(u->cwd, SW_ARGS("git", "rev-parse", "--verify", "--quiet",
+                                                           sw_fmt("%s^{commit}", ref)), true);
+        sw_run_io(u->cwd, SW_ARGS("git", "update-ref", "-d", ref), NULL, true);
+        if (x->before && !*x->before) x->before = NULL;
+        if (!x->before) {
+            StrBuf out = {0};
+            rc = sw_run_bounded(u->cwd, SW_ARGS("git", "ls-remote", x->url, sw_fmt("refs/heads/%s", u->branch)),
+                                PUSH_FETCH_SEC, &out, u->quiet);
+            if (rc == 0 && !out.len) x->before = "";
+            sb_free(&out);
+        }
+        x->reachable = x->before != NULL;
+        x->after = x->before;
+        x->result = x->reachable ? "not_pushed" : "unreachable";
+        reachable += x->reachable;
+    }
+    if (!reachable) return push_fail(u, "could not reach any push URL of %s", u->target);
+    bool known = false;
+    for (size_t i = 0; i < u->count && !u->tip; i++) {
+        const char *tip = u->urls[i].before;
+        if (!tip || !*tip) continue;
+        known = true;
+        bool newest = true;
+        for (size_t k = 0; k < u->count && newest; k++) {
+            const char *other = u->urls[k].before;
+            newest = !other || !*other || !strcmp(other, tip) || push_ancestor(u, other, tip);
+        }
+        if (newest) u->tip = tip;
+    }
+    if (!known || u->tip) return true;
+    u->diverged = true;
+    StrBuf list = {0};
+    for (size_t i = 0; i < u->count; i++) {
+        const PushUrl *x = &u->urls[i];
+        if (i) sb_append(&list, ", ");
+        sb_append(&list, x->shown);
+        sb_append(&list, !x->before ? " (unreachable)" : !*x->before ? " (no branch)"
+                                                                     : sw_fmt(" at %s", push_short(x->before)));
+    }
+    push_fail(u, "%s has diverged across its push URLs: %s; nothing was pushed. Repair the servers by hand "
+                 "so that one tip contains the others, then push again", u->target, list.data);
+    sb_free(&list);
+    return false;
+}
+
+/* Push the commit to every reachable URL that does not hold it, one URL at a
+ * time in config order, stopping at the first refusal so that no later URL
+ * moves past an earlier one. The guard hook lets these pushes through.
+ * Returns 0 when every reachable URL holds the commit, 1 when a URL refused it
+ * because its branch moved, and 2 after any other failure. */
+static int push_send(Pusher *u, const char *commit, const char *result) {
+    const char *saved = getenv("AGENTICKET_PUSH");
+    if (saved) saved = sw_fmt("%s", saved);
+    setenv("AGENTICKET_PUSH", "1", 1);
+    int rc = 0;
+    bool took = false;
+    for (size_t i = 0; i < u->count && !rc; i++) {
+        PushUrl *x = &u->urls[i];
+        if (!x->reachable) continue;
+        if (!strcmp(x->after, commit)) {
+            if (!strcmp(x->result, "not_pushed") && !strcmp(result, "pushed")) x->result = "up_to_date";
+            continue;
+        }
+        StrBuf out = {0};
+        int code = sw_run_bounded(u->cwd, SW_ARGS("git", "push", "--porcelain", x->url,
+                                                  sw_fmt("%s:refs/heads/%s", commit, u->branch)),
+                                  PUSH_SEND_SEC, &out, u->quiet);
+        const char *report = out.data ? out.data : "";
+        if (code == 0 && strncmp(report, "!\t", 2) && !strstr(report, "\n!\t")) {
+            x->after = commit;
+            x->result = result;
+            took = true;
+        } else {
+            x->result = "rejected";
+            rc = strstr(report, "(fetch first)") || strstr(report, "(non-fast-forward)") ? 1 : 2;
+        }
+        sb_free(&out);
+    }
+    if (saved) setenv("AGENTICKET_PUSH", saved, 1);
+    else unsetenv("AGENTICKET_PUSH");
+    if (took) push_track(u, commit);
+    return rc;
+}
+
+/* URLs that do not hold the commit; all of them before any tip was read. */
+static size_t push_missing(const Pusher *u, const char *commit, const char **out) {
+    size_t n = 0;
+    for (size_t i = 0; i < u->count; i++)
+        if (!commit || !u->urls[i].after || strcmp(u->urls[i].after, commit)) out[n++] = u->urls[i].shown;
+    return n;
+}
+
+static void push_list_failures(const Pusher *u, const char *commit, StrBuf *sb) {
+    bool first = true;
+    for (size_t i = 0; i < u->count; i++) {
+        const PushUrl *x = &u->urls[i];
+        if (x->after && !strcmp(x->after, commit)) continue;
+        if (!first) sb_append(sb, ", ");
+        first = false;
+        sb_append(sb, x->shown);
+        sb_append(sb, sw_fmt(" (%s)", x->result));
+    }
+}
+
+/* ============================================================================
  * Publishing ticket records onto an upstream branch
  * ============================================================================ */
 
@@ -6177,7 +6436,6 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
  * are never touched. Unrelated TICKETS.md rows are kept byte for byte. */
 #define PUBLISH_ATTEMPTS  3
 #define PUBLISH_FETCH_SEC 60
-#define PUBLISH_PUSH_SEC  120
 
 typedef struct {
     const char *id, *path, *blob, *status, *title, *row;
@@ -6526,58 +6784,6 @@ static const char *pub_tree(Publish *p, const char *tip) {
     return tree;
 }
 
-/* Git prints push URLs without their user information. */
-static const char *pub_anonymize(const char *url) {
-    const char *at = strchr(url, '@'), *colon = strchr(url, ':'), *slash = strchr(url, '/');
-    if (!at || !colon || (slash && slash < colon)) return url;
-    const char *scheme = strstr(url, "://");
-    if (!scheme) return strchr(at + 1, ':') ? at + 1 : url;
-    const char *path = strchr(scheme + 3, '/');
-    if (path && path < at) return url;
-    return sw_fmt("%.*s%s", (int)(scheme + 3 - url), url, at + 1);
-}
-
-/* Push fast-forward only. Returns 0 when every push URL took the commit,
- * 1 when a URL rejected it because the branch moved, and 2 otherwise. */
-static int pub_push(Publish *p) {
-    StrBuf out = {0};
-    int rc = sw_run_bounded(p->root, SW_ARGS("git", "push", "--porcelain", p->remote,
-                                             sw_fmt("%s:refs/heads/%s", p->commit, p->branch)),
-                            PUBLISH_PUSH_SEC, &out, p->quiet);
-    const char *report = sw_keep(out.data ? out.data : strdup(""));
-    p->nfailed = 0;
-    if (rc == 0) return 0;
-    const char *urls = PUB_PROBE(p, "remote", "get-url", "--push", "--all", p->remote);
-    if (!urls || !*urls) urls = p->remote;
-    size_t nurls = 1;
-    for (const char *u = urls; *u; u++) nurls += *u == '\n';
-    p->failed = sw_keep(calloc(nurls, sizeof(*p->failed)));
-    bool moved = false;
-    for (const char *u = urls; *u;) {
-        size_t ulen = strcspn(u, "\n");
-        const char *url = pub_anonymize(sw_fmt("%.*s", (int)ulen, u));
-        bool mine = false, seen = false, rejected = false;
-        for (const char *line = report; *line;) {
-            size_t llen = strcspn(line, "\n");
-            if (!strncmp(line, "To ", 3)) {
-                mine = llen - 3 == strlen(url) && !strncmp(line + 3, url, llen - 3);
-            } else if (mine && llen > 2 && line[1] == '\t') {
-                const char *entry = sw_fmt("%.*s", (int)llen, line);
-                seen = true;
-                if (line[0] == '!') {
-                    rejected = true;
-                    moved = moved || strstr(entry, "fetch first") || strstr(entry, "non-fast-forward");
-                }
-            }
-            line += llen + (line[llen] == '\n');
-        }
-        if (!seen || rejected) p->failed[p->nfailed++] = url;
-        u += ulen + (u[ulen] == '\n');
-    }
-    if (!p->nfailed) p->failed[p->nfailed++] = p->remote;
-    return moved ? 1 : 2;
-}
-
 static bool pub_commit(Publish *p, const char *tree, const char *subject) {
     StrBuf body = {0};
     for (size_t i = 0; i < p->count; i++) {
@@ -6594,16 +6800,34 @@ static bool pub_commit(Publish *p, const char *tree, const char *subject) {
     return p->commit && *p->commit ? true : pub_fail(p, "could not create the commit on %s", p->target);
 }
 
-static bool pub_run(Publish *p, bool push, const char *subject) {
+/* Report the push URLs that do not hold the commit. */
+static void pub_failures(Publish *p, const Pusher *u) {
+    p->failed = sw_keep(calloc(u->count, sizeof(*p->failed)));
+    p->nfailed = push_missing(u, p->commit, p->failed);
+}
+
+/* With --push the whole fetch, build and push loop holds the push lock, its
+ * base is the newest tip across all push URLs, and the commit goes through
+ * the per-URL push of agenticket push. */
+static bool pub_attempts(Publish *p, Pusher *u, const char *subject) {
     int rc = 0;
     for (p->attempts = 1;; p->attempts++) {
         p->commit = NULL;
-        p->tip = pub_fetch(p);
+        if (u) {
+            if (!push_tips(u)) return pub_fail(p, "%s", u->error);
+            p->tip = u->tip;
+            if (!p->tip) return pub_fail(p, "could not fetch %s", p->target);
+        } else {
+            p->tip = pub_fetch(p);
+        }
         const char *tree = p->tip ? pub_tree(p, p->tip) : NULL;
         if (!tree) return false;
         const char *tip_tree = PUB_PROBE(p, "rev-parse", "--verify", sw_fmt("%s^{tree}", p->tip));
         if (tip_tree && !strcmp(tree, tip_tree)) {
-            if (p->attempts == 1) {
+            bool lagging = false;
+            for (size_t i = 0; u && i < u->count; i++)
+                lagging = lagging || (u->urls[i].reachable && strcmp(u->urls[i].after, p->tip));
+            if (p->attempts == 1 && !lagging) {
                 p->already = true;
                 return true;
             }
@@ -6612,13 +6836,14 @@ static bool pub_run(Publish *p, bool push, const char *subject) {
         } else if (!pub_commit(p, tree, subject)) {
             return false;
         }
-        if (!push) return true;
-        rc = pub_push(p);
-        if (rc == 0) {
+        if (!u) return true;
+        rc = push_send(u, p->commit, "pushed");
+        pub_failures(p, u);
+        if (!p->nfailed) {
             p->pushed = true;
             return true;
         }
-        if (rc == 2 || p->attempts == PUBLISH_ATTEMPTS) break;
+        if (rc != 1 || p->attempts == PUBLISH_ATTEMPTS) break;
     }
     StrBuf urls = {0};
     for (size_t i = 0; i < p->nfailed; i++) {
@@ -6629,6 +6854,17 @@ static bool pub_run(Publish *p, bool push, const char *subject) {
              rc == 1 ? "; the branch kept moving, gave up after 3 attempts" : "");
     sb_free(&urls);
     return false;
+}
+
+static bool pub_run(Publish *p, bool push, const char *subject) {
+    if (!push) return pub_attempts(p, NULL, subject);
+    Pusher u;
+    memset(&u, 0, sizeof(u));
+    if (!push_setup(&u, p->root, p->remote, p->branch, p->quiet) || !push_lock(&u, PUSH_WAIT_SEC))
+        return pub_fail(p, "%s", u.error);
+    bool ok = pub_attempts(p, &u, subject);
+    push_unlock(&u);
+    return ok;
 }
 
 static void pub_json_list(StrBuf *sb, const char *name, const char *const *items, size_t count) {
@@ -6661,7 +6897,7 @@ static const char *pub_word(const char *s) {
 
 static void pub_report(const Publish *p, bool ok, bool push, bool as_json, const char *ids) {
     const char *command = !push && p->commit
-        ? sw_fmt("git -C %s push %s %s:refs/heads/%s", pub_word(p->root), pub_word(p->remote), p->commit,
+        ? sw_fmt("agenticket push -C %s %s %s:refs/heads/%s", pub_word(p->root), pub_word(p->remote), p->commit,
                  pub_word(p->branch))
         : NULL;
     if (!as_json) {
@@ -6801,6 +7037,265 @@ static int cmd_publish(const char *opt_dir, int argc, char **argv) {
 }
 
 /* ============================================================================
+ * Pushing a branch to every push URL under one lock
+ * ============================================================================ */
+
+static void push_report(const Pusher *u, bool ok, bool as_json, const char *commit, bool behind) {
+    bool pushed = false, up_to_date = u->count > 0;
+    for (size_t i = 0; i < u->count; i++) {
+        const PushUrl *x = &u->urls[i];
+        pushed = pushed || (commit && !strcmp(x->result, "pushed"));
+        up_to_date = up_to_date && commit && x->before && !strcmp(x->before, commit);
+    }
+    if (!as_json) {
+        if (!ok) fprintf(stderr, "agenticket: %s\n", u->error);
+        else if (pushed)
+            printf("Pushed %s to %s (%lu push URL%s)\n", push_short(commit), u->target, (unsigned long)u->count,
+                   u->count == 1 ? "" : "s");
+        else if (u->count == 1)
+            printf("%s is already at %s on its push URL\n", u->target, push_short(commit));
+        else
+            printf("%s is already at %s on all %lu push URLs\n", u->target, push_short(commit),
+                   (unsigned long)u->count);
+        return;
+    }
+    StrBuf sb = {0};
+    sb_append(&sb, ok ? "{\"ok\":true" : "{\"ok\":false");
+    if (!ok) pub_json_field(&sb, "error", u->error);
+    pub_json_field(&sb, "target", u->target);
+    pub_json_field(&sb, "commit", commit);
+    pub_json_field(&sb, "tip", u->tip);
+    sb_append(&sb, pushed ? ",\"pushed\":true" : ",\"pushed\":false");
+    sb_append(&sb, up_to_date ? ",\"up_to_date\":true" : ",\"up_to_date\":false");
+    sb_append(&sb, behind ? ",\"behind\":true" : ",\"behind\":false");
+    sb_append(&sb, u->diverged ? ",\"diverged\":true" : ",\"diverged\":false");
+    sb_append(&sb, ",\"urls\":[");
+    for (size_t i = 0; i < u->count; i++) {
+        const PushUrl *x = &u->urls[i];
+        sb_append(&sb, i ? ",{\"url\":" : "{\"url\":");
+        sb_append_json_str(&sb, x->shown);
+        pub_json_field(&sb, "before", x->before && *x->before ? x->before : NULL);
+        pub_json_field(&sb, "after", x->after && *x->after ? x->after : NULL);
+        pub_json_field(&sb, "result", x->result);
+        sb_append_char(&sb, '}');
+    }
+    sb_append_char(&sb, ']');
+    const char **failed = sw_keep(calloc(u->count + 1, sizeof(*failed)));
+    pub_json_list(&sb, "failed_urls", failed, push_missing(u, commit, failed));
+    sb_append(&sb, sw_fmt(",\"lock_wait_ms\":%ld}\n", u->lock_wait_ms));
+    fputs(sb.data, ok ? stdout : stderr);
+    sb_free(&sb);
+}
+
+/* Steps after the lock is held: read every tip, refuse diverged URLs, catch
+ * lagging URLs up and refuse a commit that is behind, else push it. */
+static bool push_run(Pusher *u, const char *commit, bool *behind) {
+    if (!push_tips(u)) return false;
+    const char *tip = u->tip;
+    if (tip && strcmp(tip, commit) && !push_ancestor(u, tip, commit)) {
+        *behind = true;
+        push_send(u, tip, "caught_up");
+        push_track(u, tip);
+        return push_fail(u, "behind: %s is at %s, which %s does not contain; nothing was pushed. %s and push again",
+                         u->target, push_short(tip), push_short(commit),
+                         u->named ? sw_fmt("Rebase onto %s (git rebase %s)", u->target, u->target)
+                                  : sw_fmt("Fetch %s and rebase onto it", push_short(tip)));
+    }
+    push_send(u, commit, "pushed");
+    bool all = true;
+    for (size_t i = 0; i < u->count; i++) all = all && u->urls[i].after && !strcmp(u->urls[i].after, commit);
+    if (all) {
+        push_track(u, commit);
+        return true;
+    }
+    StrBuf list = {0};
+    push_list_failures(u, commit, &list);
+    push_fail(u, "%s did not reach every push URL of %s: %s", push_short(commit), u->target, list.data);
+    sb_free(&list);
+    return false;
+}
+
+/* Guard plain git pushes of the given branches with a pre-push hook in the
+ * repository's hooks directory, shared by its linked worktrees. */
+static int push_install_hook(const char **branches, size_t count, bool as_json) {
+    for (size_t i = 0; i < count; i++) {
+        if (!strncmp(branches[i], "refs/heads/", 11)) branches[i] += 11;
+        if (!*branches[i] || !sw_capture(NULL, SW_ARGS("git", "check-ref-format",
+                                                       sw_fmt("refs/heads/%s", branches[i])), true)) {
+            print_error(as_json, sw_fmt("invalid branch name: %s", branches[i]));
+            return 1;
+        }
+    }
+    const char *hooks = sw_capture(NULL, SW_ARGS("git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"),
+                                   true);
+    if (!hooks || !*hooks) {
+        print_error(as_json, "not inside a Git repository");
+        return 1;
+    }
+    const char *path = sw_fmt("%s/pre-push", hooks);
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        StrBuf old = {0};
+        bool ours = read_entire_file(path, &old) && old.data && strstr(old.data, "\n" PUSH_MARKER "\n");
+        sb_free(&old);
+        if (!ours) {
+            print_error(as_json, sw_fmt("a pre-push hook that agenticket did not write already exists at %s; "
+                                        "it was left unchanged", path));
+            return 1;
+        }
+    }
+    StrBuf script = {0}, patterns = {0};
+    for (size_t i = 0; i < count; i++) {
+        StrBuf word = {0};
+        sw_quote(&word, sw_fmt("refs/heads/%s", branches[i]));
+        if (i) sb_append(&patterns, " |");
+        sb_append(&patterns, word.data);
+        sb_free(&word);
+    }
+    sb_append(&script,
+              "#!/bin/sh\n"
+              PUSH_MARKER "\n"
+              "# Written by agenticket push --install-hook. Guarded branches are pushed with\n"
+              "# agenticket push, which holds one lock across all push URLs and never forces.\n"
+              "if [ -n \"${AGENTICKET_PUSH+set}\" ]; then\n"
+              "    exit 0\n"
+              "fi\n"
+              "status=0\n"
+              "while read -r local_ref local_sha remote_ref remote_sha; do\n"
+              "    case \"$remote_ref\" in\n"
+              "   ");
+    sb_append(&script, patterns.data);
+    sb_append(&script,
+              ")\n"
+              "        branch=${remote_ref#refs/heads/}\n"
+              "        echo \"agenticket: push $branch with: agenticket push $1 HEAD:$branch\" >&2\n"
+              "        echo \"agenticket: it holds one lock across all push URLs and never forces\" >&2\n"
+              "        status=1\n"
+              "        ;;\n"
+              "    esac\n"
+              "done\n"
+              "exit $status\n");
+    sb_free(&patterns);
+    bool ok = ensure_dir(hooks) && write_file_atomic_mode(path, script.data, script.len, 0755) &&
+              chmod(path, 0755) == 0;
+    sb_free(&script);
+    if (!ok) {
+        print_error(as_json, sw_fmt("could not write %s: %s", path, strerror(errno)));
+        return 1;
+    }
+    if (as_json) {
+        StrBuf sb = {0};
+        sb_append(&sb, "{\"ok\":true");
+        pub_json_field(&sb, "hook", path);
+        pub_json_list(&sb, "branches", branches, count);
+        sb_append(&sb, "}\n");
+        fputs(sb.data, stdout);
+        sb_free(&sb);
+    } else {
+        StrBuf names = {0};
+        for (size_t i = 0; i < count; i++) {
+            if (i) sb_append(&names, ", ");
+            sb_append(&names, branches[i]);
+        }
+        printf("Installed the agenticket push guard for %s at %s\n", names.data, path);
+        sb_free(&names);
+    }
+    return 0;
+}
+
+static int cmd_push(int argc, char **argv) {
+    static const char usage_text[] =
+        "usage: agenticket push [-C PATH] <remote> [<src>:]<branch> [--wait SECONDS] [--json] | "
+        "agenticket push [-C PATH] --install-hook [--branch BRANCH]... [--json]";
+    const char *dir = NULL, *remote = NULL, *spec = NULL;
+    const char **branches = sw_keep(calloc((size_t)argc + 1, sizeof(*branches)));
+    size_t nbranches = 0;
+    double wait = PUSH_WAIT_SEC;
+    bool as_json = false, install = false, usage = false;
+    for (int i = 0; i < argc; i++) {
+        char *end = NULL;
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            printf("Usage: agenticket push [-C PATH] <remote> [<src>:]<branch> [--wait SECONDS] [--json]\n"
+                   "       agenticket push [-C PATH] --install-hook [--branch BRANCH]... [--json]\n\n"
+                   "Push a commit (<src>, default the local <branch>) to every push URL of <remote>\n"
+                   "while holding one lock per repository, shared by its linked worktrees (wait up\n"
+                   "to --wait seconds, default 600). It reads every URL's tip first and pushes\n"
+                   "fast-forward only, never forced. A commit that does not contain the newest tip\n"
+                   "is refused as behind after lagging URLs are brought up to that tip; rebase onto\n"
+                   "<remote>/<branch> and push again. Diverged URLs are reported and left alone.\n"
+                   "--install-hook writes a pre-push hook that refuses plain git pushes of the\n"
+                   "--branch branches (default main).\n");
+            return 0;
+        } else if (!strcmp(argv[i], "-C") && i + 1 < argc) {
+            dir = argv[++i];
+        } else if (!strcmp(argv[i], "--wait") && i + 1 < argc) {
+            errno = 0;
+            wait = strtod(argv[++i], &end);
+            if (errno || end == argv[i] || *end || !(wait >= 0) || wait > 604800) usage = true;
+        } else if (!strcmp(argv[i], "--json")) {
+            as_json = true;
+        } else if (!strcmp(argv[i], "--install-hook")) {
+            install = true;
+        } else if (!strcmp(argv[i], "--branch") && i + 1 < argc) {
+            branches[nbranches++] = argv[++i];
+        } else if (argv[i][0] != '-' && !remote) {
+            remote = argv[i];
+        } else if (argv[i][0] != '-' && !spec) {
+            spec = argv[i];
+        } else {
+            usage = true;
+        }
+    }
+    if (usage || (install ? remote != NULL : !remote || !spec || nbranches)) {
+        print_error(as_json, usage_text);
+        return 1;
+    }
+    if (dir && chdir(dir)) {
+        print_error(as_json, sw_fmt("cannot change to %s: %s", dir, strerror(errno)));
+        return 1;
+    }
+    if (install) {
+        if (!nbranches) branches[nbranches++] = "main";
+        return push_install_hook(branches, nbranches, as_json);
+    }
+    if (spec[0] == '+') {
+        print_error(as_json, "agenticket push never forces; drop the leading '+'");
+        return 1;
+    }
+    const char *colon = strchr(spec, ':');
+    const char *src = colon ? sw_fmt("%.*s", (int)(colon - spec), spec) : NULL;
+    const char *branch = colon ? colon + 1 : spec;
+    if (src && !*src) {
+        print_error(as_json, "agenticket push does not delete branches");
+        return 1;
+    }
+    if (!strncmp(branch, "refs/heads/", 11)) branch += 11;
+    else if (!strncmp(branch, "refs/", 5)) {
+        print_error(as_json, "agenticket push only pushes branches; tags and other refs are not supported");
+        return 1;
+    }
+    if (!*branch || !sw_capture(NULL, SW_ARGS("git", "check-ref-format", sw_fmt("refs/heads/%s", branch)), true)) {
+        print_error(as_json, sw_fmt("invalid branch name: %s", branch));
+        return 1;
+    }
+    const char *source = src ? src : sw_fmt("refs/heads/%s", branch);
+    const char *commit = sw_capture(NULL, SW_ARGS("git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+                                                  sw_fmt("%s^{commit}", source)), true);
+    if (!commit || !*commit) {
+        print_error(as_json, sw_fmt("not a commit: %s", src ? src : branch));
+        return 1;
+    }
+
+    Pusher u;
+    memset(&u, 0, sizeof(u));
+    bool behind = false;
+    bool ok = push_setup(&u, NULL, remote, branch, as_json) && push_lock(&u, wait) && push_run(&u, commit, &behind);
+    push_unlock(&u);
+    push_report(&u, ok, as_json, commit, behind);
+    return ok ? 0 : 1;
+}
+
+/* ============================================================================
  * Main Entry Point
  * ============================================================================ */
 
@@ -6858,6 +7353,11 @@ static int run_cli(int argc, char **argv) {
     if (strcmp(cmd, "stats") == 0)     return cmd_stats(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "publish") == 0) {
         int rc = cmd_publish(opt_dir, sub_argc, sub_argv);
+        sw_clear(NULL);
+        return rc;
+    }
+    if (strcmp(cmd, "push") == 0) {
+        int rc = cmd_push(sub_argc, sub_argv);
         sw_clear(NULL);
         return rc;
     }

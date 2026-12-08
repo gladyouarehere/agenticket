@@ -221,10 +221,11 @@ def main():
         tip = git(remote, 'rev-parse', 'main').strip()
         result = publish(store, target)
         assert not result['pushed'] and result['commit'] and result['tip'] == tip, result
-        assert result['push_command'].endswith(f'push origin {result["commit"]}:refs/heads/main'), result
+        assert result['push_command'].startswith('agenticket push -C '), result
+        assert result['push_command'].endswith(f' origin {result["commit"]}:refs/heads/main'), result
         assert git(remote, 'rev-parse', 'main').strip() == tip
         text = run(store, BIN, 'publish', target).stdout
-        assert 'not pushed' in text and 'Push it with: git -C' in text, text
+        assert 'not pushed' in text and 'Push it with: agenticket push -C' in text, text
 
         # A push URL that fails is reported in JSON and text.
         git(store, 'remote', 'set-url', '--add', '--push', 'origin', str(remote))
