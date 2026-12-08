@@ -1,6 +1,6 @@
 ---
 name: agenticket
-description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then enter a dedicated linked worktree before any build, test or edit, including baseline checks. Also use it to record out-of-scope bugs and concrete follow-up tasks.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then enter a dedicated linked worktree before any build, test or edit, including baseline checks. Also use it to record out-of-scope bugs and concrete follow-up tasks, and before pushing to a branch that other agents also push to, such as main: push it with `agenticket push`, not `git push`.
 ---
 
 # agenticket
@@ -64,6 +64,23 @@ git branch -d <branch>
 A branch without an upstream counts as not pushed. If either check fails, keep the worktree: uncommitted or unpushed work would be lost. Never pass `--force`. Leave a branch in place when `git branch -d` refuses it.
 
 Always prefer `--json` when reading or mutating tickets programmatically so output is structured and unambiguous.
+
+## Push shared branches with `agenticket push`
+
+Push every branch that other agents also push to, such as `main`, with `agenticket push`, never with plain `git push`. This applies in every project, with one push URL or several, with or without a guard hook:
+
+```sh
+agenticket push origin HEAD:main --json
+```
+
+A remote with several push URLs (for example Codeberg and GitHub) receives a plain `git push` one URL after the other. When two agents push at the same moment, each can win a different server, and the servers stay diverged. `agenticket push` holds one lock per repository, shared by all its linked worktrees, while it reads the branch on every push URL and pushes. It only fast-forwards and never forces. Act on its result:
+
+- `ok: true`: every push URL holds your commit.
+- `behind: true`: the branch moved and nothing of yours was pushed. `origin/main` now points to the newest tip. Rebase or merge onto it, run the checks the project requires, and push again.
+- `diverged: true`: the push URLs hold different histories, and nothing was pushed. Stop and report it. Do not force-push or repair it unless the user asks.
+- `failed_urls` with `unreachable` or `rejected` results: your commit reached the other URLs. Report the failed ones; the next `agenticket push` brings a lagging URL up to date.
+
+`agenticket publish <id> --push` takes the same lock, so ticket records and code pushes cannot race. A topic branch that only you push to may still be pushed with `git push`. `agenticket push --install-hook` adds a pre-push hook that rejects plain `git push` to `main` (`--branch` names others); without the hook, following this rule is what keeps the servers in sync.
 
 ## Standard Categories & Priorities
 
