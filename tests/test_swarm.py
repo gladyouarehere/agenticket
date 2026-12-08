@@ -873,19 +873,18 @@ class HerdrSession:
 
 
 def test_herdr_session_close(base):
-    session = HerdrSession(base, "herdr close", "linger without a record", "claude",
-                           AGENTICKET_SWARM_WATCHED_GRACE="3")
+    session = HerdrSession(base, "herdr close", "linger without a record", "claude")
     try:
         assert session.called("pane", "release-agent") == [
             ["pane", "release-agent", "w1:p2", "--source", "agenticket", "--agent", "codex"]]
-        # A working or blocked session is never closed, however long it waits; a focused one waits longer.
-        for status, focused in (("working", False), ("blocked", False), ("idle", True), ("unknown", False)):
+        # A working or blocked session is never closed, however long it waits.
+        for status, focused in (("working", False), ("blocked", False), ("unknown", False)):
             session.set(status, focused)
             time.sleep(1.6)
             assert session.supervisor.poll() is None, (status, focused)
             assert alive(session.harness) and alive(session.background), (status, focused)
             assert not session.called("agent", "prompt")
-        # A single worker's tab stays selected; it still closes after the focused idle period.
+        # Focus does not keep a session: with one worker its tab always stays selected.
         session.set("idle", True)
         status, err, log = session.finish()
         assert status == 0, err
@@ -897,7 +896,7 @@ def test_herdr_session_close(base):
                "as missing" in log, log
         assert f"warning: {session.tid} completed, but its ticket record is not published upstream" in err, err
         assert "session claude session-claude | resume with: claude --resume session-claude" in log, log
-        assert "session closed after 3s idle while focused" in log, log
+        assert "session closed after 1s idle" in log, log
         wait_for(lambda: not alive(session.harness) and not alive(session.background),
                  "the harness or its background tool survived the close", 5)
     finally:
@@ -1011,8 +1010,8 @@ class DesktopSession(HerdrSession):
 def test_desktop_session_close(base):
     session = DesktopSession(base, "desktop close", "linger without a record")
     try:
-        # A working session is never closed, a focused one waits longer; a closed window watches nothing.
-        for status, focused in (("working", False), ("idle", True), ("unknown", False)):
+        # A working session is never closed, however long it waits.
+        for status, focused in (("working", False), ("unknown", False)):
             session.set(status, focused)
             time.sleep(1.6)
             assert session.supervisor.poll() is None, (status, focused)
@@ -1034,17 +1033,40 @@ def test_desktop_session_close(base):
 
 def test_desktop_session_focused(base):
     # With one worker the window keeps its tab selected; the session must still close.
-    session = DesktopSession(base, "desktop focused", "linger on screen", AGENTICKET_SWARM_WATCHED_GRACE="2")
+    session = DesktopSession(base, "desktop focused", "linger on screen")
     try:
         session.set("idle", True)
         status, err, log = session.finish()
         assert status == 0, err
-        assert "session closed after 2s idle while focused" in log, log
+        assert "session closed after 1s idle" in log, log
         assert session.called("hc", "kill", "t-worker"), session.called("hc")
         wait_for(lambda: not alive(session.harness) and not alive(session.background),
                  "the harness or its background tool survived the close", 5)
     finally:
         session.stop()
+
+
+def test_desktop_session_slot(base):
+    # A finished worker waits for its session to close without holding the slot.
+    session = DesktopSession(base, "desktop slot", "linger holding no slot", AGENTICKET_SWARM_IDLE_GRACE="60",
+                             AGENTICKET_SWARM_CLOSE_CAP="6")
+    harnesses = []
+    try:
+        session.set("idle", True)
+        tid = ticket(session.repo, "linger next")
+        wait_for(lambda: show(session.repo, tid)["status"] == "done" and
+                 any(e[0] == "background" and e[1] == tid for e in events()),
+                 "the next worker did not start while the first session lingered")
+        harnesses = [e[5] for e in events() if e[0] in ("start", "background") and e[1] == tid]
+        assert alive(session.harness) and alive(session.background)
+        assert not session.called("hc", "kill"), session.called("hc")
+        status, err, _ = session.finish()
+        assert status == 0, err
+    finally:
+        session.stop()
+        for pid in harnesses:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_desktop_session_cap(base):
@@ -1083,7 +1105,8 @@ if __name__ == "__main__":
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
-                     test_desktop_session_close, test_desktop_session_focused, test_desktop_session_cap,
+                     test_desktop_session_close, test_desktop_session_focused, test_desktop_session_slot,
+                     test_desktop_session_cap,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

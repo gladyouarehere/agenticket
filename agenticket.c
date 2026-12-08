@@ -4937,7 +4937,7 @@ static int sw_pane_socket(const char *path, bool server) {
 /* Herdr TUI sessions stay open after their ticket leaves in_progress so that
  * the harness can publish the ticket record. The lease keeper keeps the slot,
  * hands the pane state back to Herdr and asks the pane worker to close the
- * session once it has stayed idle and unfocused for the grace period. */
+ * session once it has stayed idle for the grace period. */
 #define SW_CLOSE 'C'
 static bool sw_unpublished;
 
@@ -5059,7 +5059,7 @@ static int sw_record_published(const Swarm *s, const Ticket *t, SwRecord *r) {
 }
 
 typedef struct {
-    bool known, idle, focused;
+    bool known, idle;
     char agent[64], session[256];
 } SwSession;
 
@@ -5068,9 +5068,7 @@ static void sw_session_state(const char *pane, SwSession *session) {
     const char *reply = sw_herdr_io(NULL, SW_ARGS("pane", "get", pane), true);
     const char *info = sw_member(sw_member(reply, "result"), "pane");
     const char *state = sw_text(info, "agent_status");
-    const char *focused = sw_member(info, "focused");
     session->idle = state && (!strcmp(state, "idle") || !strcmp(state, "done"));
-    session->focused = !(focused && !strncmp(focused, "false", 5));
     const char *identity = sw_member(info, "agent_session");
     const char *agent = sw_text(identity, "agent"), *value = sw_text(identity, "value");
     if (agent && value && *value) {
@@ -5081,16 +5079,12 @@ static void sw_session_state(const char *pane, SwSession *session) {
     sw_clear(mark);
 }
 
-/* A desktop terminal reports its harness state through Herdr's core; the
- * window, when open, names the focused terminal. A closed window watches none. */
+/* A desktop terminal reports its harness state through Herdr's core. */
 static void sw_desktop_state(const char *terminal, SwSession *session) {
     SwAlloc *mark = sw_allocations;
     const char *info = sw_capture(NULL, SW_ARGS("hc", "get", terminal, "--json"), true);
     const char *state = sw_text(sw_member(info, "status"), "state");
-    const char *window = sw_capture(NULL, SW_ARGS("herdr-app", "status"), true);
-    const char *focused = sw_text(window, "agent");
     session->idle = state && (!strcmp(state, "idle") || !strcmp(state, "done"));
-    session->focused = focused && !strcmp(focused, terminal);
     sw_clear(mark);
 }
 
@@ -5116,17 +5110,16 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
                                         sw_basename(w->name))))
         fprintf(stderr, "swarm: could not return pane %s to Herdr's agent detection\n", pane);
     bool detached = false;
-    double grace = sw_setting("AGENTICKET_SWARM_IDLE_GRACE", 60);
-    /* A focused session may only be on screen, not watched: the window keeps
-     * the last tab selected, and with one worker that is always the worker.
-     * Typing a prompt makes it work again, so a longer idle period suffices. */
-    double watched = sw_setting("AGENTICKET_SWARM_WATCHED_GRACE", 300);
+    /* The dispatcher no longer counts this worker, so its slot is already
+     * taken over. The idle period leaves time to read or answer the session;
+     * a prompt makes it work again and restarts the period. Focus is ignored:
+     * a selected tab may only be on screen, as with a single worker. */
+    double grace = sw_setting("AGENTICKET_SWARM_IDLE_GRACE", 600);
     double cap = sw_setting("AGENTICKET_SWARM_CLOSE_CAP", 1800);
     double interval = sw_setting("AGENTICKET_SWARM_POLL_INTERVAL", 2);
-    if (watched < grace) watched = grace;
-    fprintf(stderr, "swarm: %s left in_progress; closing the session after %.0fs idle, %.0fs while focused "
-            "(at most %.0fs)\n", t->id, grace, watched, cap);
-    double deadline = sw_now() + cap, idle = -1, waited = grace;
+    fprintf(stderr, "swarm: %s left in_progress; closing the session after %.0fs idle (at most %.0fs)\n", t->id,
+            grace, cap);
+    double deadline = sw_now() + cap, idle = -1;
     SwSession session = {0};
     SwRecord record;
     int published = 2; /* Not checked yet. */
@@ -5154,8 +5147,7 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
             continue;
         }
         if (idle < 0) idle = now;
-        waited = session.focused ? watched : grace;
-        if (now - idle < waited) continue;
+        if (now - idle < grace) continue;
         SwAlloc *mark = sw_allocations;
         published = sw_record_published(s, t, &record);
         if (!published && !reminded) {
@@ -5182,8 +5174,7 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
             char result;
             (void)sw_transfer(fd, &result, 1, false);
         }
-        fprintf(stderr, "swarm: %s session closed after %.0fs idle%s\n", t->id, waited,
-                session.focused ? " while focused" : "");
+        fprintf(stderr, "swarm: %s session closed after %.0fs idle\n", t->id, grace);
         break;
     }
     if (published == 2) published = sw_record_published(s, t, &record);
@@ -5782,8 +5773,23 @@ static bool sw_reap(Swarm *s) {
     return ended;
 }
 
-static void sw_capacity(Swarm *s) {
-    int busy = s->active;
+/* A worker whose ticket has left in_progress only waits to close its session;
+ * it no longer holds a slot. */
+static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
+    int busy = 0;
+    for (const SwJob *job = s->jobs; job; job = job->next) {
+        bool finishing = false;
+        for (size_t i = 0; i < count; i++)
+            if (!strcmp(list[i].id, job->id)) {
+                finishing = list[i].status != STATUS_IN_PROGRESS;
+                break;
+            }
+        if (!finishing) busy++;
+    }
+    return busy;
+}
+
+static void sw_capacity(Swarm *s, int busy) {
     if (s->busy == busy) return;
     s->busy = busy;
     if (s->dashboard) return;
@@ -5901,7 +5907,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     int queue_rows = space - active_rows;
 
     if (roomy) sw_line(&screen, "", NULL);
-    if (running) sw_line(&screen, sw_fmt("Running  %d/%d%s", running, s->limit, running > active_rows ?
+    if (running) sw_line(&screen, sw_fmt("Running  %d/%d%s", s->busy, s->limit, running > active_rows ?
                         sw_fmt("   +%d more", running - active_rows) : ""), heading);
     for (SwJob *job = s->jobs; job && active_rows; job = job->next, active_rows--) {
         char elapsed[32];
@@ -5958,9 +5964,9 @@ static bool sw_scan(Swarm *s) {
         TicketStatus status = ticket_effective_status(&list[i]);
         if (status == STATUS_OPEN) open++;
     }
-    sw_capacity(s);
+    sw_capacity(s, sw_working(s, list, count));
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
-    for (size_t i = 0; i < count && s->active < s->limit && !sw_stop; i++) {
+    for (size_t i = 0; i < count && s->busy < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
         resolve_dependencies(s->store, t, now, list, count);
         if (!ticket_is_available(t) || sw_seen(s->jobs, t->id) || sw_seen(s->skipped, t->id)) continue;
@@ -6015,7 +6021,7 @@ static bool sw_scan(Swarm *s) {
             job->next = s->jobs;
             s->jobs = job;
             s->active++;
-            sw_capacity(s);
+            sw_capacity(s, s->busy + 1);
             open--;
             continue;
         }
@@ -6023,7 +6029,7 @@ static bool sw_scan(Swarm *s) {
         job->next = s->skipped;
         s->skipped = job;
     }
-    const char *state = s->active >= s->limit ? "All slots are in use. Waiting..."
+    const char *state = s->busy >= s->limit ? "All slots are in use. Waiting..."
                         : !open          ? "No open tickets. Waiting..."
                                          : "Open tickets are waiting for prerequisites.";
     if (!s->dashboard && !s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
@@ -6066,7 +6072,9 @@ static int sw_dispatch(Swarm *s) {
     int ticks = 0;
     while (!sw_stop) {
         bool ended = sw_reap(s);
-        if ((s->dashboard || s->active < s->limit) && (!ticks || ended)) {
+        /* Scan even with every slot taken: a finished ticket frees its slot
+         * before the worker's session closes. */
+        if (!ticks || ended) {
             SwAlloc *mark = sw_allocations;
             bool ok = sw_scan(s);
             sw_clear(mark);
