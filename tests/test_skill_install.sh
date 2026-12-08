@@ -30,10 +30,17 @@ printf '#!/bin/sh\nexit 0\n' > "$launcher_dir/claude"
 chmod +x "$helper_dir/omarchy-agent-account-home" "$plain_dir/claude" "$launcher_dir/claude"
 base_path=$PATH
 
+# Run a copy of the installer from outside any Git repository, so its default
+# mode does not depend on where this test runs: a linked worktree copies.
+export GIT_CEILING_DIRECTORIES=$tmp
+installer_dir="$tmp/plain src"
+mkdir -p "$installer_dir"
+cp -R "$src/install-skills.sh" "$src/skill" "$installer_dir/"
+
 expect_claude_target() {
     local mode=$1 dest=$2 output
     shift 2
-    output=$("$src/install-skills.sh" --dry-run "$@")
+    output=$("$installer_dir/install-skills.sh" --dry-run "$@")
     if ! grep -Fxq "[dry-run] install Claude Code ($mode) -> $dest" <<< "$output"; then
         printf 'expected Claude Code target %s, got:\n%s\n' "$dest" "$output" >&2
         exit 1
@@ -69,10 +76,34 @@ test ! -e "$HOME/.claude"
 
 # A real copy into CLAUDE_CONFIG_DIR, then uninstall from it.
 export PATH="$plain_dir:$base_path"
-CLAUDE_CONFIG_DIR=$explicit "$src/install-skills.sh" --copy > /dev/null
+CLAUDE_CONFIG_DIR=$explicit "$installer_dir/install-skills.sh" --copy > /dev/null
 cmp "$src/skill/agenticket/SKILL.md" "$explicit/skills/agenticket/SKILL.md"
 test ! -e "$HOME/.claude/skills/agenticket"
-CLAUDE_CONFIG_DIR=$explicit "$src/install-skills.sh" --uninstall > /dev/null
+CLAUDE_CONFIG_DIR=$explicit "$installer_dir/install-skills.sh" --uninstall > /dev/null
 test ! -e "$explicit/skills/agenticket"
+
+# From a linked worktree the default is a copy, because a symlink would break
+# once the worktree is removed. --symlink still links; the main checkout links.
+repo="$tmp/repo"
+git -c init.defaultBranch=main init -q "$repo"
+cp -R "$src/install-skills.sh" "$src/skill" "$repo/"
+git -C "$repo" add -A
+git -C "$repo" -c user.name=Test -c user.email=test@example.invalid commit -qm seed
+git -C "$repo" worktree add -q --detach "$tmp/linked" HEAD
+expect_mode() {
+    local mode=$1 output
+    shift
+    output=$("$@" --dry-run)
+    if ! grep -Fxq "[dry-run] install Claude Code ($mode) -> $HOME/.claude/skills/agenticket" <<< "$output"; then
+        printf 'expected a %s install from %s, got:\n%s\n' "$mode" "$1" "$output" >&2
+        exit 1
+    fi
+}
+expect_mode copy "$tmp/linked/install-skills.sh"
+expect_mode symlink "$tmp/linked/install-skills.sh" --symlink
+expect_mode symlink "$repo/install-skills.sh"
+"$tmp/linked/install-skills.sh" > /dev/null
+test -d "$HOME/.claude/skills/agenticket" && test ! -L "$HOME/.claude/skills/agenticket"
+cmp "$src/skill/agenticket/SKILL.md" "$HOME/.claude/skills/agenticket/SKILL.md"
 
 echo 'Claude Code skill installer test passed'

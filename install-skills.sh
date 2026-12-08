@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_NAME="agenticket"
 SKILL_SRC="$SCRIPT_DIR/skill/$SKILL_NAME"
 
-MODE="symlink"
+MODE=""
 INSTALL_ALL=false
 UNINSTALL=false
 DRY_RUN=false
@@ -31,8 +31,10 @@ Usage: $(basename "$0") [options]
 Install the '$SKILL_NAME' skill into all detected AI coding harnesses on this machine.
 
 Options:
-  --symlink      Install via symlinks to $SKILL_SRC (default)
-  --copy         Copy skill files instead of symlinking
+  --symlink      Install via symlinks to $SKILL_SRC
+                 (default, except from a linked Git worktree)
+  --copy         Copy skill files instead of symlinking (default from a linked
+                 Git worktree, whose removal would break the symlinks)
   --all          Install for all known harnesses, even if not detected
   --uninstall    Remove installed '$SKILL_NAME' skills from all harness directories
   --dry-run      Show what would be done without making changes
@@ -56,6 +58,17 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+# A symlink into a linked worktree breaks as soon as that worktree is removed,
+# so an install from one copies the skill unless --symlink is given.
+if [[ -z "$MODE" ]]; then
+  MODE="symlink"
+  if git_dir=$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-dir 2>/dev/null) &&
+     common_dir=$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+     [[ "$git_dir" != "$common_dir" ]]; then
+    MODE="copy"
+  fi
+fi
 
 if [[ "$UNINSTALL" == false && ! -f "$SKILL_SRC/SKILL.md" ]]; then
   echo "Error: skill source not found at $SKILL_SRC/SKILL.md" >&2
