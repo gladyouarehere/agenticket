@@ -873,18 +873,20 @@ class HerdrSession:
 
 
 def test_herdr_session_close(base):
-    session = HerdrSession(base, "herdr close", "linger without a record", "claude")
+    session = HerdrSession(base, "herdr close", "linger without a record", "claude",
+                           AGENTICKET_SWARM_WATCHED_GRACE="3")
     try:
         assert session.called("pane", "release-agent") == [
             ["pane", "release-agent", "w1:p2", "--source", "agenticket", "--agent", "codex"]]
-        # A working, blocked or focused session is never closed, however long it waits.
+        # A working or blocked session is never closed, however long it waits; a focused one waits longer.
         for status, focused in (("working", False), ("blocked", False), ("idle", True), ("unknown", False)):
             session.set(status, focused)
             time.sleep(1.6)
             assert session.supervisor.poll() is None, (status, focused)
             assert alive(session.harness) and alive(session.background), (status, focused)
             assert not session.called("agent", "prompt")
-        session.set("idle")
+        # A single worker's tab stays selected; it still closes after the focused idle period.
+        session.set("idle", True)
         status, err, log = session.finish()
         assert status == 0, err
         reminder = (f"agenticket swarm: ticket {session.tid} is done in the ticket store, but origin/main still "
@@ -895,7 +897,7 @@ def test_herdr_session_close(base):
                "as missing" in log, log
         assert f"warning: {session.tid} completed, but its ticket record is not published upstream" in err, err
         assert "session claude session-claude | resume with: claude --resume session-claude" in log, log
-        assert "session closed" in log, log
+        assert "session closed after 3s idle while focused" in log, log
         wait_for(lambda: not alive(session.harness) and not alive(session.background),
                  "the harness or its background tool survived the close", 5)
     finally:
@@ -1009,7 +1011,7 @@ class DesktopSession(HerdrSession):
 def test_desktop_session_close(base):
     session = DesktopSession(base, "desktop close", "linger without a record")
     try:
-        # A working or focused session is never closed; a closed window watches nothing.
+        # A working session is never closed, a focused one waits longer; a closed window watches nothing.
         for status, focused in (("working", False), ("idle", True), ("unknown", False)):
             session.set(status, focused)
             time.sleep(1.6)
@@ -1023,6 +1025,21 @@ def test_desktop_session_close(base):
         assert len(sends) == 1 and sends[0][2] == "t-worker", sends
         assert f"Publish the ticket record now with 'agenticket publish {session.tid} --push'" in sends[0][3]
         assert "session closed" in log, log
+        assert session.called("hc", "kill", "t-worker"), session.called("hc")
+        wait_for(lambda: not alive(session.harness) and not alive(session.background),
+                 "the harness or its background tool survived the close", 5)
+    finally:
+        session.stop()
+
+
+def test_desktop_session_focused(base):
+    # With one worker the window keeps its tab selected; the session must still close.
+    session = DesktopSession(base, "desktop focused", "linger on screen", AGENTICKET_SWARM_WATCHED_GRACE="2")
+    try:
+        session.set("idle", True)
+        status, err, log = session.finish()
+        assert status == 0, err
+        assert "session closed after 2s idle while focused" in log, log
         assert session.called("hc", "kill", "t-worker"), session.called("hc")
         wait_for(lambda: not alive(session.harness) and not alive(session.background),
                  "the harness or its background tool survived the close", 5)
@@ -1066,7 +1083,7 @@ if __name__ == "__main__":
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
-                     test_desktop_session_close, test_desktop_session_cap,
+                     test_desktop_session_close, test_desktop_session_focused, test_desktop_session_cap,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

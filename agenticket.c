@@ -5059,7 +5059,7 @@ static int sw_record_published(const Swarm *s, const Ticket *t, SwRecord *r) {
 }
 
 typedef struct {
-    bool known, quiet;
+    bool known, idle, focused;
     char agent[64], session[256];
 } SwSession;
 
@@ -5069,8 +5069,8 @@ static void sw_session_state(const char *pane, SwSession *session) {
     const char *info = sw_member(sw_member(reply, "result"), "pane");
     const char *state = sw_text(info, "agent_status");
     const char *focused = sw_member(info, "focused");
-    session->quiet = state && (!strcmp(state, "idle") || !strcmp(state, "done")) && focused &&
-                     !strncmp(focused, "false", 5);
+    session->idle = state && (!strcmp(state, "idle") || !strcmp(state, "done"));
+    session->focused = !(focused && !strncmp(focused, "false", 5));
     const char *identity = sw_member(info, "agent_session");
     const char *agent = sw_text(identity, "agent"), *value = sw_text(identity, "value");
     if (agent && value && *value) {
@@ -5089,8 +5089,8 @@ static void sw_desktop_state(const char *terminal, SwSession *session) {
     const char *state = sw_text(sw_member(info, "status"), "state");
     const char *window = sw_capture(NULL, SW_ARGS("herdr-app", "status"), true);
     const char *focused = sw_text(window, "agent");
-    session->quiet = state && (!strcmp(state, "idle") || !strcmp(state, "done")) &&
-                     !(focused && !strcmp(focused, terminal));
+    session->idle = state && (!strcmp(state, "idle") || !strcmp(state, "done"));
+    session->focused = focused && !strcmp(focused, terminal);
     sw_clear(mark);
 }
 
@@ -5117,11 +5117,16 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         fprintf(stderr, "swarm: could not return pane %s to Herdr's agent detection\n", pane);
     bool detached = false;
     double grace = sw_setting("AGENTICKET_SWARM_IDLE_GRACE", 60);
+    /* A focused session may only be on screen, not watched: the window keeps
+     * the last tab selected, and with one worker that is always the worker.
+     * Typing a prompt makes it work again, so a longer idle period suffices. */
+    double watched = sw_setting("AGENTICKET_SWARM_WATCHED_GRACE", 300);
     double cap = sw_setting("AGENTICKET_SWARM_CLOSE_CAP", 1800);
     double interval = sw_setting("AGENTICKET_SWARM_POLL_INTERVAL", 2);
-    fprintf(stderr, "swarm: %s left in_progress; closing the session after %.0fs idle (at most %.0fs)\n", t->id,
-            grace, cap);
-    double deadline = sw_now() + cap, idle = -1;
+    if (watched < grace) watched = grace;
+    fprintf(stderr, "swarm: %s left in_progress; closing the session after %.0fs idle, %.0fs while focused "
+            "(at most %.0fs)\n", t->id, grace, watched, cap);
+    double deadline = sw_now() + cap, idle = -1, waited = grace;
     SwSession session = {0};
     SwRecord record;
     int published = 2; /* Not checked yet. */
@@ -5144,12 +5149,13 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         }
         if (pane) sw_session_state(pane, &session);
         else sw_desktop_state(terminal, &session);
-        if (!session.quiet) {
+        if (!session.idle) {
             idle = -1;
             continue;
         }
         if (idle < 0) idle = now;
-        if (now - idle < grace) continue;
+        waited = session.focused ? watched : grace;
+        if (now - idle < waited) continue;
         SwAlloc *mark = sw_allocations;
         published = sw_record_published(s, t, &record);
         if (!published && !reminded) {
@@ -5176,7 +5182,8 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
             char result;
             (void)sw_transfer(fd, &result, 1, false);
         }
-        fprintf(stderr, "swarm: %s session closed after %.0fs idle\n", t->id, grace);
+        fprintf(stderr, "swarm: %s session closed after %.0fs idle%s\n", t->id, waited,
+                session.focused ? " while focused" : "");
         break;
     }
     if (published == 2) published = sw_record_published(s, t, &record);
