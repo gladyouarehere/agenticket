@@ -69,7 +69,7 @@ In Herdr (`--herdr`, the default), a worker session closes on its own after its 
 
 For testing, `AGENTICKET_SWARM_IDLE_GRACE`, `AGENTICKET_SWARM_CLOSE_CAP` and `AGENTICKET_SWARM_POLL_INTERVAL` override the idle period (600), the 30-minute limit (1800) and the Herdr poll interval (2), in seconds.
 
-Thanks to [@kmt-anatolijw](https://github.com/kmt-anatolijw) for the idea behind `agenticket swarm`: an agent as orchestrator, with Herdr as the channel to its workers.
+Inspired by [@kmt-anatolijw](https://github.com/kmt-anatolijw).
 
 ## Install
 
