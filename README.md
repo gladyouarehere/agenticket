@@ -82,8 +82,6 @@ Keep `~/.local/bin` on your `PATH`. The ticket CLI is tested on Linux and cross-
 
 Supported harnesses: Claude Code, Codex, OpenCode, Antigravity, Pi, Oh My Pi, Cursor, Windsurf and DeepSeek Harness, plus the shared `~/.agents/skills` directory.
 
-Claude Code loads a skill only when it judges a request relevant to it. To apply the ticket workflow to every ticket prompt, add a `## Tickets` section like the one in this repository's [`CLAUDE.md`](CLAUDE.md) to your project's `CLAUDE.md`. Claude Code creates its worktrees under `.claude/worktrees/`; add that directory to `.gitignore`.
-
 <details>
 <summary>Ticket storage, commands and concurrency details</summary>
 
