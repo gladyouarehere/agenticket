@@ -45,7 +45,7 @@ agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 
 If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
 
-Swarm workers start without approval prompts or sandbox, so they can test, commit and push on their own. This applies only to the worker processes the swarm starts; your normal Codex, Claude Code and Antigravity sessions keep their own settings. Each worker runs with your user account's full rights. Add `--no-full-access` to keep each harness's configured approval policy for the workers instead.
+Each worker runs with your user account's full rights. Add `--no-full-access` to keep each harness's configured approval policy for the workers instead.
 
 ```sh
 agenticket swarm 3 --codex gpt-6.2-sol:high --no-full-access
@@ -66,8 +66,6 @@ swarm: codex model '6.2-sol' not found.
 ```
 
 In Herdr (`--herdr`, the default), a worker session closes on its own after its ticket leaves `in_progress`.
-
-For testing, `AGENTICKET_SWARM_IDLE_GRACE`, `AGENTICKET_SWARM_CLOSE_CAP` and `AGENTICKET_SWARM_POLL_INTERVAL` override the idle period (600), the 30-minute limit (1800) and the Herdr poll interval (2), in seconds.
 
 Inspired by [@kmt-anatolijw](https://github.com/kmt-anatolijw).
 
