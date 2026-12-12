@@ -1,6 +1,6 @@
 ---
 name: agenticket
-description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill whenever asked to file, inspect, claim, implement, delegate or close tickets, including requests to work through several tickets. For ticket implementation in Git, claim first, then enter a dedicated linked worktree before any build, test or edit, including baseline checks. Also use it to record out-of-scope bugs and concrete follow-up tasks, and before pushing to a branch that other agents also push to, such as main: push it with `agenticket push`, not `git push`.
+description: Manage local, git-friendly tickets with the agenticket CLI. Use this skill to plan, group, file, inspect, claim, implement, delegate or close tickets, including batches, out-of-scope bugs and concrete follow-ups. For ticket implementation in Git, claim first, then enter a dedicated linked worktree before any build, test or edit, including baseline checks. Also use this skill before pushing to branches shared by multiple agents, including main. Push them with `agenticket push`.
 ---
 
 # agenticket
@@ -102,15 +102,22 @@ agenticket deps <id> --json
 `list`, `show` and `deps` are read-only. An expired or dead-PID lease makes the ticket effectively `open`, but it is `available` only when every direct prerequisite is `done`.
 
 ### 2. Create tickets (bugs, improvements, tasks)
-**Declare dependencies on every `add`.** Record tickets that must be done first, not merely related tickets. Create predecessors first and use their returned IDs. Omitting the flag (or the JSON field) is an error. For example:
+**Plan the batch before the first `add`.** Each swarm ticket starts a fresh worker. Aim for one result a worker can implement, verify and land in one focused session. Before splitting, ask what another worker gains from the handoff.
+
+- **Group** steps when a fresh worker would repeat the investigation or recreate an expensive test setup. If A exists only for B, usually keep them together. The same applies to several symptoms of one bug or the same change across callers. Include relevant tests and docs.
+- **Split** where a tested result unlocks parallel work or lets a ready part ship while another is blocked. If the combined work would outgrow one session, split at a verifiable milestone. Keep unrelated fixes separate even if they touch the same file.
+- **Preserve the details.** Put steps in order in the ticket body with a check for each required behavior.
+
+**Declare dependencies on every `add`.** Create prerequisites first. In `--depends-on` (JSON `depends_on`), list all other tickets required by any step in the group. Use `''` (JSON `[]`) for none. Here a tested format lets two consumers proceed in parallel.
 
 ```bash
-schema=$(agenticket add --title "Define the schema" --depends-on '')
-store=$(agenticket add --title "Implement storage" --depends-on "$schema")
-agenticket add --title "Run compatibility checks" --depends-on "$schema,$store"
+format=$(agenticket add --title "Validate project files" --depends-on '' \
+  --body "Define the format and implement the validator. Supply fixtures and test both valid and malformed files.")
+agenticket add --title "Open validated projects in the editor" --depends-on "$format"
+agenticket add --title "Index validated projects in the search service" --depends-on "$format"
 ```
 
-Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced. Record known prerequisites rather than defaulting to an empty list.
+Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced.
 
 When filing a finding, pass the exact ID of the model that found it with `--model` (JSON: `model`). Keep `--by` for the agent or harness. If the finder model is unknown, omit it rather than guessing. Tag the kind of issue (e.g. `concurrency` or `durability`). After verification, use `update <id> --add-tag confirmed` or `--add-tag false-positive`; if correcting a prior verdict, remove its tag with `--rm-tag` in the same update.
 
