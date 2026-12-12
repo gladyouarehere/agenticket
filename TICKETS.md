@@ -17,6 +17,7 @@ No active tickets.
 | [tk-ed38c2](.tickets/tk-ed38c2.md) | done | high | bug | Publish ticket records onto the upstream branch without committing in the shared checkout |  |
 | [tk-260b65](.tickets/tk-260b65.md) | done | high | improvement | Close finished Herdr Desktop worker sessions after the idle grace, like Herdr TUI mode |  |
 | [tk-25a041](.tickets/tk-25a041.md) | done | high | bug | Handle Herdr Desktop layout startup before creating a swarm supervisor |  |
+| [tk-165015](.tickets/tk-165015.md) | done | high | improvement | Give ticket authors a way to check prerequisites and specify implementation steps before dispatch |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
