@@ -106,15 +106,30 @@ agenticket deps <id> --json
 
 - **Group** steps when a fresh worker would repeat the investigation or recreate an expensive test setup. If A exists only for B, usually keep them together. The same applies to several symptoms of one bug or the same change across callers. Include relevant tests and docs.
 - **Split** where a tested result unlocks parallel work or lets a ready part ship while another is blocked. If the combined work would outgrow one session, split at a verifiable milestone. Keep unrelated fixes separate even if they touch the same file.
-- **Preserve the details.** Put steps in order in the ticket body with a check for each required behavior.
 
-**Declare dependencies on every `add`.** Create prerequisites first. In `--depends-on` (JSON `depends_on`), list all other tickets required by any step in the group. Use `''` (JSON `[]`) for none. Here a tested format lets two consumers proceed in parallel.
+**Finish the instructions before `add`.** A swarm can claim the ticket immediately. Assume the worker gets only the ID, the repository and its instructions. Carry decisions from the conversation into the body. A small bug may take just a failing example, the expected result, the location and a regression check.
+
+For work that crosses components or leaves room for conflicting implementations, do the following while writing the ticket.
+
+1. **Trace one real case.** Inspect the intended integration base. Follow the input through the code that changes state to the user-visible result. Name the relevant repo-relative paths, symbols and existing tests. Say where today's behavior diverges. Label hypotheses and proposed new interfaces clearly.
+2. **Check the prerequisites.** Verify that each component can receive and use the required data on that base. A closed ticket or a prototype on another branch is insufficient evidence. Include missing work in the ordered steps or, if shared, give it one prerequisite ticket with its own acceptance test. Name the interface each consumer should find and how to check it.
+3. **Write a numbered implementation plan.** For each step, name the file or component that owns the change, the action to take and a check with the expected result before moving on. Resolve decisions that affect other steps or workers up front, including data shapes, ordering, failure behavior and state to preserve. Spell out what must stay unchanged. Distinguish requirements from suggestions and leave routine local choices to the worker.
+4. **Show how to prove it.** Give the focused command and setup or an exact manual procedure, with expected results. Include a realistic failure or boundary case. If the check is missing, specify the test to add and what would fail before the fix. For integration work include the actual entry point and the evidence that distinguishes a working feature from a passing component test.
+
+**Review as a fresh worker.** What plausible wrong implementation would still pass? Add the smallest check that catches it. If a key assumption could be false, give the worker a first check and a fallback. For example, if the shared reader is missing, verify the integration revision and report the gap before writing a second parser. Never invent paths, commands or results to fill a template.
+
+**Declare dependencies on every `add`.** Create prerequisites first. In `--depends-on` (JSON `depends_on`), list all other tickets required by any step in the group. Use `''` (JSON `[]`) for none. In this example project, the editor and indexer currently parse the same file independently. Both can proceed in parallel once the shared reader lands.
 
 ```bash
-format=$(agenticket add --title "Validate project files" --depends-on '' \
-  --body "Define the format and implement the validator. Supply fixtures and test both valid and malformed files.")
-agenticket add --title "Open validated projects in the editor" --depends-on "$format"
-agenticket add --title "Index validated projects in the search service" --depends-on "$format"
+format=$(agenticket add --title "Share project validation between editor and indexer" --depends-on '' \
+  --body 'The editor accepts v2 files that the indexer rejects. Both should support only v1. Leave caller changes to the consumers.
+1. In tests/test_project.py add fixtures for v1, malformed JSON and v2. Reproduce the disagreement on the same v2 file with both existing readers.
+2. In project.py add read_project(path). Run python3 -m unittest tests.test_project and verify v1 returns the original fields and v2 raises ProjectError with the path.
+3. In read_project translate malformed JSON into the same error. Rerun the suite and assert the error path and unchanged file bytes for both failures.') || exit 1
+agenticket add --title "Keep the current project open on validation failure" --depends-on "$format" \
+  --body 'In editor.py open_project, call project.read_project before replacing the current model. Display the ProjectError path on failure. Extend tests/test_editor.py and run python3 -m unittest tests.test_editor. Open A, edit it, then open an unsupported version B. A must retain the edit. A valid B must still open.'
+agenticket add --title "Skip invalid projects during indexing" --depends-on "$format" \
+  --body 'In indexer.py scan, use project.read_project for each file. Catch ProjectError per file and report its path once. Extend tests/test_indexer.py and run python3 -m unittest tests.test_indexer. Scan valid A, malformed B, valid C in order. Only A and C should be searchable.'
 ```
 
 Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced.
@@ -126,15 +141,15 @@ agenticket add \
   --depends-on '' \
   --type bug \
   --priority high \
-  --title "Short actionable summary" \
-  --body "Reproduction steps, expected vs actual behavior, repo-relative paths (src/parser.c:88)" \
+  --title "Reject an empty key without crashing" \
+  --body 'In src/parser.c parse_key, reject =value with ERR_EMPTY_KEY before reading the first key byte. Add both =value and a=value to tests/parser.c. Run make test and verify the first returns the error without crashing and the second still parses.' \
   --tag parser,crash \
-  --by <your-agent-name> \
+  --by "${AGENTICKET_AGENT:-agent}" \
   --json
 ```
 Or pipe structured JSON on stdin:
 ```bash
-printf '{"type":"task","priority":"medium","title":"...","body":"...","tags":["ux"],"depends_on":[]}' \
+printf '%s\n' '{"type":"task","priority":"medium","title":"Restore focus after closing search","body":"In editor.py close_search, return focus to the active editor. Open search, press Escape, then type x. Verify x appears once in the editor and search stays closed.","tags":["ux"],"depends_on":[]}' \
   | agenticket add --json
 ```
 
