@@ -531,6 +531,20 @@ from pathlib import Path
 window = Path(os.environ["DESKTOP_WINDOW"])
 args = sys.argv[1:]
 if args[:1] == ["do"]:
+    # ls works before the layout is connected. Reject the first creation of each kind.
+    if os.environ.get("REJECT_SPACE"):
+        with window.with_suffix(".rejected").open("a") as rejected:
+            print(args[1], file=rejected)
+        print(json.dumps({"error": "Invalid folder"}))
+        sys.exit(1)
+    attempt = window.with_suffix("." + args[1])
+    if not attempt.exists():
+        attempt.write_text(json.dumps(args))
+        print(json.dumps({"error": "This machine's layout is unavailable. Try again when it reconnects."}))
+        sys.exit(1)
+    if attempt.stat().st_size:
+        assert json.loads(attempt.read_text()) == args
+        attempt.write_text("")
     # A running desktop can have a different account environment from its client.
     os.environ["CLAUDE_CONFIG_DIR"] = str(window.parent / "desktop profile")
     os.environ["OMARCHY_AGENT_CLAUDE_HOME"] = os.environ["CLAUDE_CONFIG_DIR"]
@@ -580,6 +594,10 @@ else:
                EXPECTED_PROJECT=str(repo), EXPECTED_PROFILE=str(home))
     env.pop("CLAUDE_CONFIG_DIR")
     args = [BIN, "swarm", "1", "--herdr-desktop", "--once", "--claude", "haiku"]
+    p = subprocess.run(args, cwd=repo, env=dict(env, REJECT_SPACE="1"), capture_output=True, timeout=10)
+    assert p.returncode == 1 and b"Invalid folder" in p.stderr, p
+    assert screen.with_suffix(".rejected").read_text().splitlines() == ["space.new"]
+    assert show(repo, tid)["available"]
     for name in (title, "Window closed"):
         if name != title:
             tid = ticket(repo, name)

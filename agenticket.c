@@ -4848,6 +4848,25 @@ static bool sw_desktop_ready(void) {
     return false;
 }
 
+/* ls can succeed before the window has connected to its layout. Only retry
+ * an explicit rejection: a lost response may already have started a terminal. */
+static const char *sw_desktop_create(const char *const *args) {
+    const char *unavailable = "This machine's layout is unavailable. Try again when it reconnects.";
+    for (int attempt = 0; ; attempt++) {
+        StrBuf reply = {0};
+        int rc = sw_run(NULL, args, &reply);
+        if (!rc) return sw_keep(reply.data ? reply.data : strdup(""));
+        const char *error = sw_text(reply.data, "error");
+        bool retry = rc == 1 && sw_matches(error, unavailable) && attempt < 50;
+        if (!retry)
+            fprintf(stderr, "swarm: Herdr Desktop %s failed (exit %d): %s\n", args[2], rc,
+                    error ? error : reply.len ? reply.data : "no response");
+        sb_free(&reply);
+        if (!retry) return NULL;
+        sw_pause(100);
+    }
+}
+
 static bool sw_open_worker(Swarm *s, const Ticket *t, const SwWorker *w, const char *socket_path,
                            const char **desktop_terminal, const char **herdr_pane) {
     StrBuf caption = {0};
@@ -4857,7 +4876,7 @@ static bool sw_open_worker(Swarm *s, const Ticket *t, const SwWorker *w, const c
         const char *agent = strchr(w->name, '/') ? "worker" : w->name;
         const char *const *args = SW_ARGS(s->cli, "swarm", "--desktop-worker", socket_path, agent);
         if (sw_desktop_open()) {
-            const char *reply = sw_output(NULL, SW_ARGS("herdr-app", "do", "tab.new", "--space", s->desktop_space,
+            const char *reply = sw_desktop_create(SW_ARGS("herdr-app", "do", "tab.new", "--space", s->desktop_space,
                     "--focus", "false", "--name", title, "--folder", s->root, "--argv", sw_json_argv(args)));
             const char *value = sw_member(reply, "terminal");
             JsonParser jp = {value};
@@ -5580,8 +5599,8 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
 
     if (desktop) {
         if (sw_desktop_ready() &&
-            !SW_RUN(NULL, "herdr-app", "do", "space.new", "--name", sw_space_name(s, name + 6),
-                    "--folder", s->root, "--tab", "Supervisor", "--argv", sw_json_argv(SW_ARGS("/bin/sh", script))))
+            sw_desktop_create(SW_ARGS("herdr-app", "do", "space.new", "--name", sw_space_name(s, name + 6),
+                    "--folder", s->root, "--tab", "Supervisor", "--argv", sw_json_argv(SW_ARGS("/bin/sh", script)))))
             return 0;
         unlink(script);
         return 1;
