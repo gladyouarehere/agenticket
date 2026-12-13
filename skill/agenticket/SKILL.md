@@ -11,13 +11,15 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 
 The swarm supervisor is built into the C99 CLI. It uses Git and the selected harness executables. When asked to keep N workers processing tickets, run `agenticket swarm N` from the intended Git branch. Select built-in harnesses with `--codex` (default), `--omp`, `--pi`, `--claude` or `--antigravity` (alias `--agy`). Each accepts an optional `MODEL[:LEVEL]` and can be repeated. For example, `agenticket swarm 5 --codex gpt-6.2-sol:high --omp --claude sonnet` mixes three selections. The supervisor shuffles each cycle and waits for new tickets when idle. Use `--once` for a finite run or `--worker /path/to/launcher[:MODEL]` for a custom launcher.
 
-Each supervisor runs up to N workers of its own. Supervisors share the ticket queue and claim tickets atomically. Use a trusted checkout. Built-in workers run unattended with full access by default. Decide routine questions yourself and default to yes for setup relevant to the ticket. If you cannot proceed, record the blocker and release the ticket. `--no-full-access` keeps the harness's configured approval policy. Custom launchers manage their own permissions.
+Each supervisor runs up to N workers of its own. Supervisors share the ticket queue and claim tickets atomically. Use a trusted checkout. Built-in workers run unattended with full access by default. Decide routine questions yourself and default to yes for setup relevant to the ticket. `--no-full-access` keeps the harness's configured approval policy. Custom launchers manage their own permissions.
 
 Interactive launches open Herdr by default. Use `--herdr-desktop` for the desktop app, `--tmux` for tmux or `--plain` for the current terminal. Claude tabs use temporary account state with workspace trust. Full-access Claude workers skip the bypass warning and approve project MCP servers. The tabs enable supported language servers already on PATH for the session. Codex and Antigravity receive session-scoped workspace trust. Each worker tab runs the native harness and accepts follow-up input.
 
 Ctrl-C in the supervisor stops new assignments. The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
 
-Leaving `in_progress` frees the slot. In Herdr and Herdr Desktop the supervisor shows the remaining tab as `Finishing` while it waits for 10 continuous minutes of idle time. It checks upstream publication and can remind the worker once before closing the session and its background processes. If the tab has not qualified after 30 minutes, it stays open. tmux sessions stay open for follow-ups.
+Keep your claim during an automatic rate-limit wait. The swarm renews the original lease. To hand off unfinished work, record the blocker, release the ticket and exit the worker session. A live worker with an open ticket appears as `Waiting` and still holds a slot, even if the terminal shows it as idle. Only closing the ticket or exiting the worker frees the slot.
+
+In Herdr and Herdr Desktop the supervisor shows a closed ticket's remaining tab as `Finishing` while it waits for 10 continuous minutes of idle time. It checks upstream publication and can remind the worker once before closing the session and its background processes. If the tab has not qualified after 30 minutes, it stays open. tmux sessions stay open for follow-ups.
 
 A closed ticket's record must reach the upstream branch: run `agenticket publish <id> --push`, with `--author` if the project requires a Git identity. Workers start in the launch checkout with `Work on ticket <id>.` as the first line. The ticket is already claimed. Read it with `agenticket show <id> --json` and follow the project’s workspace and handoff instructions.
 
@@ -189,7 +191,7 @@ agenticket claim <id> --by <agent-id> --ttl 1h --json
   ```bash
   agenticket comment <id> "Empty input reproduced. Uncommitted fix in src/foo.c; regression test not run. Next: run tests/empty.sh." --by <agent-id> --json
   ```
-- **Blocked, aborting, or hitting a usage limit?** Release cleanly so another agent can immediately pick up where you left off:
+- **Handing off unfinished work?** Release cleanly and stop work so another agent can pick up where you left off. If your swarm session will resume automatically after a usage limit resets, keep the claim.
   ```bash
   agenticket release <id> --by <agent-id> --token <claim_token> \
     --note "Blocked on X; partial notes in log" --json

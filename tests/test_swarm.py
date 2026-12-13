@@ -67,6 +67,7 @@ full = any(flag in args for flag in ("--dangerously-skip-permissions",
 if full:
     assert guidance.count("unattended") == 1
     assert "Decide routine questions yourself" in guidance and "Default to yes" in guidance
+    assert "Keep your claim during automatic rate-limit waits" in guidance
 else:
     assert not guidance
 if Path(sys.argv[0]).name == "claude" and os.isatty(0):
@@ -110,7 +111,16 @@ def emit(kind):
         print(json.dumps([kind, tid, Path(sys.argv[0]).name, sys.argv[1:-1],
                           str(Path.cwd()), os.getpid()]), file=f)
 
+def wait_until(ready):
+    deadline = time.monotonic() + 15
+    while not ready():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
 emit("start")
+if title in ("first", "another", "third"):
+    # test_rotation needs two overlapping workers, even on a busy machine.
+    wait_until(lambda: events.read_text().count('"start"') >= 2)
 if Path("AGENTS.md").exists() and Path("AGENTS.md").read_text().strip() == "Publish the ticket branch before closing.":
     tree = project.parent / ("worker-chosen-" + tid)
     subprocess.run(["git", "worktree", "add", "-qb", "worker/" + tid, str(tree)], check=True)
@@ -124,11 +134,17 @@ if os.isatty(0):
     reply = input()
     assert reply == "Use the revised title"
     if title == "leave the session": sys.exit(0)
-if title.startswith("hang"):
-    deadline = time.monotonic() + 15
-    while not (events.parent / "finish-worker").exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
+if title.startswith("pause"):
+    subprocess.run([cli, "release", tid, "--token", token, "--note", "Checkpoint"], check=True)
+    emit("released")
+if title.startswith(("hang", "pause")):
+    wait_until((events.parent / "finish-worker").exists)
+if title.startswith("pause"):
+    # A harness can auto-continue in the original session after a limit resets.
+    new = json.loads(subprocess.check_output([cli, "claim", tid, "--json"]))
+    assert new["claim_token"] != token
+    token = new["claim_token"]
+    emit("resumed")
 if title == "needs predecessor":
     assert Path("first").read_text() == "first"
 name = "shared" if title.startswith("conflict") else title
@@ -202,7 +218,7 @@ def test_rotation(base):
         else:
             active.remove(tid)
         peak = max(peak, len(active))
-    assert peak == 2 and not active and len(starts) == len(ids)
+    assert peak == 2 and not active and len(starts) == len(ids), events()
     assert sorted(starts) == sorted([
         ("codex", ["exec", "--model", "gpt-6.2-sol",
                    "-c", 'model_reasoning_effort="high"']),
@@ -726,7 +742,7 @@ def test_live_dashboard(base):
     repo = repo_at(base, "dashboard")
     held = ticket(repo, "External assignment")
     run(repo, BIN, "claim", held, "--by", "external-worker")
-    local = ticket(repo, "hang dashboard")
+    local = ticket(repo, "pause dashboard")
     queued = ticket(repo, "Queue " + "界" * 24, local)
     gate = base / "finish-worker"
     master, slave = os.openpty()
@@ -750,16 +766,17 @@ def test_live_dashboard(base):
                         return view
         raise AssertionError(data[-2000:])
     try:
-        view = frame("Running  1/2", "Haiku 5.5", "Blocked")
+        view = frame("Running  1/2", "Haiku 5.5", "Waiting", "Queue  1", "Blocked")
         assert "external-worker" not in view and "External assignment" not in view
         rows = view.split("could not open log window")[0]
         assert local not in rows and queued not in rows and "0 failed" not in view
-        assert re.search(r"hang dashboard +\d+s +Haiku 5\.5", view), view
+        assert re.search(r"pause dashboard +\d+s +Haiku 5\.5 +Waiting", view), view
+        assert view.count("pause dashboard") == 1 and "Finishing" not in view, view
         assert "/tmp/" not in view and "assigned to" not in view
         resize(9, 32)
         view = frame("Running  1/2", "Blocked", "Ctrl-C")
         assert local not in view and queued not in view
-        assert re.search(r"hang dashboard +[1-9]\d*s", view), view
+        assert re.search(r"pause dashboard +[1-9]\d*s", view), view
         for line in view.splitlines():
             assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
         resize(20, 100)
@@ -1145,6 +1162,54 @@ def test_desktop_session_slot(base):
                 os.kill(pid, signal.SIGKILL)
 
 
+def test_waiting_workers(base):
+    gate = base / "finish-worker"
+    stubs = base / "waiting stubs"
+    stubs.mkdir()
+    for exe, text in (("herdr", HERDR), ("herdr-app", DESKTOP_APP), ("hc", DESKTOP_CORE)):
+        (stubs / exe).write_text(text)
+        (stubs / exe).chmod(0o755)
+    for mode in ("herdr-desktop", "herdr", "tmux", "plain"):
+        repo = repo_at(base, "waiting " + mode)
+        calls = repo / "calls"
+        state = repo / "state"
+        state.write_text(json.dumps({"window": True, "focused": False, "agent": "claude",
+                                     "session": "waiting", "status": "idle" if mode == "herdr-desktop" else "blocked"}))
+        env = dict(os.environ, PATH=str(stubs) + os.pathsep + os.environ["PATH"], TMUX_PANE="%1",
+                   HERDR_WORKSPACE_ID="workspace", HERDR_CALLS=str(calls), PANE_STATE=str(state),
+                   HC_TERMINAL_ID="t-supervisor", AGENTICKET_SWARM_IDLE_GRACE="0.2",
+                   AGENTICKET_SWARM_POLL_INTERVAL="0.05", AGENTICKET_SWARM_CLOSE_CAP="0.8")
+        flags = ["--supervise", mode, "--claude"] if mode != "plain" else [
+            "--plain", "--codex", "--omp", "--pi", "--claude", "--agy", "--worker", str(base / "launcher")]
+        limit = 1 if mode != "plain" else 6
+        ids = {ticket(repo, f"pause {i}") for i in range(limit)}
+        p = subprocess.Popen([BIN, "swarm", str(limit), "--once", *flags], cwd=repo, env=env,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_for(lambda: {e[1] for e in events() if e[0] == "released" and e[1] in ids} == ids,
+                     f"{mode} did not reach the simulated rate limit")
+            queued = ticket(repo, "next assignment")
+            # Cross both the interactive cleanup cap and a full dispatcher scan.
+            time.sleep(2.5)
+            assert show(repo, queued)["status"] == "open", (mode, events())
+            if calls.exists():
+                assert all('"send"' not in line and '"prompt"' not in line and '"kill"' not in line
+                           for line in calls.read_text().splitlines())
+            gate.touch()
+            _, err = p.communicate(timeout=15)
+            assert p.returncode == 0, (mode, err)
+            assert all(show(repo, tid)["status"] == "done" for tid in ids | {queued})
+            assert {e[1] for e in events() if e[0] == "resumed" and e[1] in ids} == ids
+            starts = [e[1] for e in events() if e[0] == "start" and Path(e[4]) == repo]
+            assert sorted(starts) == sorted(ids | {queued})
+        finally:
+            gate.touch()
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+                p.communicate(timeout=10)
+            gate.unlink()
+
+
 def test_desktop_session_cap(base):
     session = DesktopSession(base, "desktop cap", "linger past the cap", AGENTICKET_SWARM_CLOSE_CAP="2")
     try:
@@ -1182,7 +1247,7 @@ if __name__ == "__main__":
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
                      test_desktop_session_close, test_desktop_session_focused, test_desktop_session_slot,
-                     test_desktop_session_cap,
+                     test_desktop_session_cap, test_waiting_workers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)

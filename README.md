@@ -45,7 +45,7 @@ agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 
 If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
 
-Built-in workers run unattended with your account's full rights. Use a checkout you trust. Workers decide routine questions themselves and default to yes for setup within the ticket's scope. A blocked worker should record the reason and release its ticket. Use `--no-full-access` to keep the harness's configured approval policy and omit these instructions.
+Built-in workers run unattended with your account's full rights. Use a checkout you trust. Workers decide routine questions themselves and default to yes for setup within the ticket's scope. Use `--no-full-access` to keep the harness's configured approval policy and omit these instructions.
 
 ```sh
 agenticket swarm 3 --codex gpt-6.2-sol:high --no-full-access
@@ -68,7 +68,9 @@ swarm: codex model '6.2-sol' not found.
        Did you mean --codex gpt-6.2-sol:high?
 ```
 
-In Herdr and Herdr Desktop, **Running** counts active assignments. **Finishing** means the ticket left `in_progress` and freed its slot. The tab stays open for follow-ups until it has been idle for 10 minutes. The time beside the title is the age of the assignment. After 30 minutes the supervisor leaves any remaining tab open.
+Workers waiting for a rate limit to reset keep their slots, even if the terminal shows them as idle or needing attention. The swarm renews each original claim during the wait. For a handoff, record the blocker, release the ticket and exit the worker session. Releasing makes the ticket available to others, but the live session still counts toward this swarm's limit until it exits or the ticket closes.
+
+On the dashboard, **Running** counts occupied slots. **Waiting** marks a live worker whose ticket is open. **Finishing** means the ticket is done or cancelled and its slot is free. The time beside the title is the age of the assignment. In Herdr and Herdr Desktop, a finishing tab stays open for follow-ups until it has been idle for 10 minutes. After 30 minutes the supervisor leaves any remaining finishing tab open.
 
 Inspired by [@kmt-anatolijw](https://github.com/kmt-anatolijw).
 

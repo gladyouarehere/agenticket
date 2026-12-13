@@ -4756,6 +4756,18 @@ static TicketStatus sw_assignment_status(const Swarm *s, const Ticket *claimed) 
     return status;
 }
 
+/* A released worker can remain alive through a rate-limit reset and then
+ * reclaim its ticket. Keep watching it, but only renew the original lease. */
+static bool sw_renew(Swarm *s, const Ticket *t, time_t *renew) {
+    time_t now = time(NULL);
+    if (now < *renew) return true;
+    *renew = now + 60;
+    if (sw_assignment_status(s, t) != STATUS_IN_PROGRESS) return true;
+    if (sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) return true;
+    /* A release or close can race the heartbeat. */
+    return sw_assignment_status(s, t) != STATUS_IN_PROGRESS;
+}
+
 static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     time_t renew = time(NULL) + 60;
     for (;;) {
@@ -4769,14 +4781,10 @@ static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
             return 1;
         }
         if (ended < 0 && errno != EINTR) return 1;
-        if (time(NULL) >= renew) {
-            if (sw_assignment_status(s, t) == STATUS_DONE) return sw_wait(pid);
-            if (!sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) {
-                kill(-pid, SIGKILL);
-                sw_wait(pid);
-                return 1;
-            }
-            renew = time(NULL) + 60;
+        if (!sw_renew(s, t, &renew)) {
+            kill(-pid, SIGKILL);
+            sw_wait(pid);
+            return 1;
         }
         sw_pause(200);
     }
@@ -4791,8 +4799,9 @@ static const char sw_claude_settings[] =
 static const char *sw_unattended_prompt(const char *assignment) {
     return sw_fmt("%s\nThis swarm is unattended. Follow the ticket and repository instructions. "
                   "Decide routine questions yourself. Default to yes for relevant tools and setup "
-                  "within the ticket's scope. Use noninteractive commands. If you cannot proceed, "
-                  "record the blocker and release the ticket instead of waiting for a reply.", assignment);
+                  "within the ticket's scope. Use noninteractive commands. Keep your claim during "
+                  "automatic rate-limit waits. The swarm renews it. If you cannot proceed, "
+                  "record the blocker, release the ticket and exit the session.", assignment);
 }
 
 static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
@@ -5069,10 +5078,8 @@ static int sw_pane_socket(const char *path, bool server) {
     return -1;
 }
 
-/* Herdr TUI sessions stay open after their ticket leaves in_progress so that
- * the harness can publish the ticket record. The lease keeper keeps the slot,
- * hands the pane state back to Herdr and asks the pane worker to close the
- * session once it has stayed idle for the grace period. */
+/* After a ticket closes, Herdr sessions stay open for publication and
+ * follow-ups without holding a slot. */
 #define SW_CLOSE 'C'
 static bool sw_unpublished;
 
@@ -5238,7 +5245,7 @@ static void sw_resume_hint(const SwSession *session) {
         fprintf(stderr, "swarm: session %s %s\n", session->agent, session->session);
 }
 
-/* Returns true when it freed the slot and left the session open. */
+/* Returns true when it detached and left the session open. */
 static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s, const char *pane,
                       const char *terminal) {
     if (pane && !sw_herdr(NULL, SW_ARGS("pane", "release-agent", pane, "--source", "agenticket", "--agent",
@@ -5370,7 +5377,9 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
             break;
         }
         TicketStatus status = sw_assignment_status(s, t);
-        if (status != STATUS_IN_PROGRESS) {
+        /* Idle and even a release are compatible with automatic resumption.
+         * Only a closed ticket qualifies for idle cleanup or detachment. */
+        if (!status_is_active(status)) {
             result = status == STATUS_DONE ? 0 : 1;
             if (pane || desktop_terminal) {
                 detached = sw_finish(fd, t, w, s, pane, desktop_terminal);
@@ -5382,10 +5391,7 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
             detached = sw_transfer(fd, &finish, 1, true);
             break;
         }
-        if (time(NULL) >= renew) {
-            if (!sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) break;
-            renew = time(NULL) + 60;
-        }
+        if (!sw_renew(s, t, &renew)) break;
     }
     close(fd);
     /* Desktop-created tabs return to a shell when their command exits. */
@@ -5963,20 +5969,23 @@ static bool sw_reap(Swarm *s) {
     return ended;
 }
 
-/* A worker whose ticket has left in_progress only waits to close its session;
- * it no longer holds a slot. */
+/* An open ticket can still have a live worker waiting to resume. Count it
+ * until the ticket closes or sw_reap observes the worker's exit. */
+static TicketStatus sw_job_status(const SwJob *job, const Ticket *list, size_t count) {
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(list[i].id, job->id)) return ticket_effective_status(&list[i]);
+    return STATUS_OPEN;
+}
+
 static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
     int busy = 0;
-    for (const SwJob *job = s->jobs; job; job = job->next) {
-        bool finishing = false;
-        for (size_t i = 0; i < count; i++)
-            if (!strcmp(list[i].id, job->id)) {
-                finishing = list[i].status != STATUS_IN_PROGRESS;
-                break;
-            }
-        if (!finishing) busy++;
-    }
+    for (const SwJob *job = s->jobs; job; job = job->next)
+        if (status_is_active(sw_job_status(job, list, count))) busy++;
     return busy;
+}
+
+static bool sw_queued(const Swarm *s, const Ticket *t) {
+    return ticket_effective_status(t) == STATUS_OPEN && !sw_seen(s->jobs, t->id);
 }
 
 static void sw_capacity(Swarm *s, int busy) {
@@ -6068,7 +6077,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     if (max_title > 56) max_title = 56;
     StrBuf measure = {0};
     for (size_t i = 0; i < count; i++) {
-        if (ticket_effective_status(&list[i]) != STATUS_OPEN) continue;
+        if (!sw_queued(s, &list[i])) continue;
         queued++;
         measure.len = 0;
         int n = sw_clip(&measure, list[i].title, max_title);
@@ -6102,15 +6111,11 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     for (SwJob *job = s->jobs; job && active_rows; job = job->next, active_rows--) {
         char elapsed[32];
         format_duration_short((int64_t)difftime(now, job->claimed_at), elapsed, sizeof(elapsed));
-        /* The ticket has left in_progress; its session is being closed. */
-        bool finishing = false;
-        for (size_t i = 0; i < count; i++)
-            if (!strcmp(list[i].id, job->id)) {
-                finishing = list[i].status != STATUS_IN_PROGRESS;
-                break;
-            }
+        TicketStatus status = sw_job_status(job, list, count);
+        const char *state = status == STATUS_OPEN ? "   Waiting" :
+                            status == STATUS_IN_PROGRESS ? "" : "   Finishing";
         sw_task_row(&screen, title_width, job->title,
-                    sw_fmt("%s   %s%s", elapsed, job->label, finishing ? "   Finishing" : ""), NULL);
+                    sw_fmt("%s   %s%s", elapsed, job->label, state), NULL);
     }
 
     if (roomy && running && queued) sw_line(&screen, "", NULL);
@@ -6118,7 +6123,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
                        sw_fmt("   +%d more", queued - queue_rows) : ""), heading);
     for (size_t i = 0; i < count && queue_rows; i++) {
         Ticket *t = &list[i];
-        if (ticket_effective_status(t) != STATUS_OPEN) continue;
+        if (!sw_queued(s, t)) continue;
         queue_rows--;
         resolve_dependencies(s->store, t, now, list, count);
         const char *state = sw_seen(s->skipped, t->id) ? "Review" : !dependencies_done(t) ? "Blocked"
@@ -6151,8 +6156,7 @@ static bool sw_scan(Swarm *s) {
     bool ok = true;
     for (size_t i = 0; i < count; i++) {
         ticket_eval_lease(&list[i], now, host);
-        TicketStatus status = ticket_effective_status(&list[i]);
-        if (status == STATUS_OPEN) open++;
+        if (sw_queued(s, &list[i])) open++;
     }
     sw_capacity(s, sw_working(s, list, count));
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
@@ -6323,6 +6327,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
                  "                         [--no-full-access]\n\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
+                 "A waiting worker holds its slot until it exits or its ticket closes.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
