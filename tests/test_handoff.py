@@ -88,6 +88,39 @@ def successor(repo, ticket):
     print(tree, flush=True)
 
 
+def test_completion(repo, tree):
+    marker = repo / '.agenticket-require-completion'
+    marker.touch()
+    try:
+        tid = cli(repo, 'add', '--title', 'Full scope', '--depends-on', '',
+                  '--body', '1. Build\n  1. nested\n3) Connect\n10. Prove it')['id']
+        token = cli(tree, 'claim', tid, '--by', 'developer')['claim_token']
+        args = ('--token', token, '--note', '1234567 smoke connected two clients')
+        first = ('--implemented', '1=source and test')
+        last = ('--implemented', '10=real client probe')
+        for invalid in [(), first, (*first, *last), (*first, *last, '--implemented', '3=  '),
+                        (*first, *last, '--implemented', '3=source and test'),
+                        (*first, *last, '--implemented', '3=wire.c', *first),
+                        (*first, *last, '--implemented', '3=wire.c', '--implemented', '2=unknown')]:
+            cli(tree, 'done', tid, *args, *invalid, ok=False)
+        valid = (*first, *last, '--implemented', '3=wire.c ' + 'x'*1100 + ' saved-end')
+        cli(tree, 'done', tid, '--token', token, *valid, ok=False)
+        cli(tree, 'release', tid, *args, ok=False)
+        cli(tree, 'release', tid, '--token', token, '--blocked', '--note', '\t', ok=False)
+        assert cli(repo, 'show', tid)['status'] == 'in_progress'
+        cli(tree, 'done', tid, *args, *valid)
+        saved = run(repo, BIN, 'show', tid)
+        assert 'implemented 10=real client probe' in saved and 'saved-end' in saved
+        plain = new_ticket(repo, 'Unnumbered')
+        token = cli(tree, 'claim', plain, '--by', 'developer')['claim_token']
+        cli(tree, 'release', plain, '--token', token, '--by', 'developer', '--blocked', '--note', 'Requires device')
+        next_claim = cli(repo, 'claim', plain)
+        handoff(next_claim, 'blocked', 'developer', None, 'Requires device')
+        cli(repo, 'done', plain, '--token', next_claim['claim_token'], '--note', 'Checked device', *first)
+    finally:
+        marker.unlink()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='agenticket handoff ') as tmp:
         repo = Path(tmp) / 'repo'
@@ -100,6 +133,7 @@ def main():
         git(repo, 'commit', '-qm', 'initial')
         tree = Path(tmp) / 'worker with spaces'
         git(repo, 'worktree', 'add', '-qb', 'agent/recovery', str(tree))
+        test_completion(repo, tree)
         ticket = new_ticket(repo, 'recover interrupted edits')
         process = subprocess.Popen([sys.executable, __file__, BIN, 'worker', str(repo),
                                     str(tree), ticket], stdout=subprocess.PIPE, text=True)

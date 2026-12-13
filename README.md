@@ -68,9 +68,9 @@ swarm: codex model '6.2-sol' not found.
        Did you mean --codex gpt-6.2-sol:high?
 ```
 
-Workers waiting for a rate limit to reset keep their slots, even if the terminal shows them as idle or needing attention. The swarm renews each original claim during the wait. For a handoff, record the blocker, release the ticket and exit the worker session. Releasing makes the ticket available to others, but the live session still counts toward this swarm's limit until it exits or the ticket closes.
+Workers waiting for a rate limit to reset keep their claims and slots. The swarm renews each original claim during the wait. A plain release can also resume, so its live session still occupies a slot. If a concrete blocker prevents further work, use `release --blocked --note "blocker, attempts, progress and next action"`, publish the record and exit. This is a final handoff. The ticket stays open and the slot becomes available even if Herdr keeps the tab open. The supervisor leaves the blocker for review in this run unless it is waiting on a prerequisite.
 
-On the dashboard, **Running** counts occupied slots. **Waiting** marks a live worker whose ticket is open. **Finishing** means the ticket is done or cancelled and its slot is free. The time beside the title is the age of the assignment. In Herdr and Herdr Desktop, a finishing tab stays open for follow-ups until it has been idle for 10 minutes. After 30 minutes the supervisor leaves any remaining finishing tab open.
+On the dashboard, **Running** counts occupied slots. **Waiting** marks a live worker whose ticket is open. **Handed off** and **Finishing** have free slots. The time beside the title is the age of the assignment. In Herdr and Herdr Desktop, a finishing or handed-off tab stays open for follow-ups until it has been idle for 10 minutes. After 30 minutes the supervisor leaves any remaining finishing tab open.
 
 ### Keeping the checkout current
 
@@ -130,6 +130,19 @@ Every `add` must declare its direct prerequisites. Use `--depends-on ''` for non
 Dependencies live in the `depends_on:` header of `.tickets/<id>.md`. Legacy tickets without it have no recorded dependencies; nothing is inferred from prose. Upgrade **all** agents before recording dependencies: older binaries can ignore them on claim and discard the field on write.
 
 `claim` hands out a lease and a token. The lease lasts `--ttl` (default 30m), and `heartbeat` extends it. On a claimed ticket, `heartbeat`, `release`, `done` and `cancel` need the current token. If an agent dies, its lease runs out and the next `claim` can take the ticket. `reap` writes expired leases back to disk.
+
+### Require completion reports for one project
+
+Commit a file named `.agenticket-require-completion` beside the shared `.tickets` directory. This enables checks for manual and swarm work, including linked worktrees. Write requirements as top-level lines beginning with `1. `, `2. ` or `3) `. Review all requirements against the implementation and regression code, then record distinct evidence for each number. For an unnumbered ticket use 1 for the whole scope.
+
+```sh
+agenticket done "$id" --token "$token" \
+  --implemented '1=load_config rejects missing keys, covered by test_missing_key' \
+  --implemented '2=reload preserves the running config, covered by test_failed_reload' \
+  --note 'abc1234. Reloaded a broken config and observed the old value. Full suite deferred.'
+```
+
+Missing evidence, duplicate entries and blank notes leave the claim intact. The CLI checks report coverage. Reviewers still need to verify the evidence. In this mode a release requires `--blocked` and a note. No test deadlines are set by Agenticket.
 
 **Resuming interrupted work:** Claim first, then run `agenticket workspace <id> --token TOKEN` from the linked worktree before editing. This records the branch, not a machine-local path. Use `agenticket comment` when there is a finding, partial fix or test result worth handing over; include the next step. On takeover, `claim` shows the previous owner, reason, branch and last reported note directly (`handoff` in JSON), even after `reap`. No note does not mean no work was done.
 

@@ -19,7 +19,7 @@ The supervisor fetches the launch branch's upstream before each dispatch batch. 
 
 Ctrl-C in the supervisor stops new assignments. The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
 
-Keep your claim during an automatic rate-limit wait. The swarm renews the original lease. To hand off unfinished work, record the blocker, release the ticket and exit the worker session. A live worker with an open ticket appears as `Waiting` and still holds a slot, even if the terminal shows it as idle. Only closing the ticket or exiting the worker frees the slot.
+Keep your claim during an automatic rate-limit wait. The swarm renews the original lease. A live worker with an ordinary release appears as `Waiting` and still holds a slot. An explicit `release --blocked` is final. It frees the slot and shows `Handed off` even while the interactive session stays open for publication and idle cleanup. Never resume that assignment.
 
 In Herdr and Herdr Desktop the supervisor shows a closed ticket's remaining tab as `Finishing` while it waits for 10 continuous minutes of idle time. It checks upstream publication and can remind the worker once before closing the session and its background processes. If the tab has not qualified after 30 minutes, it stays open. tmux sessions stay open for follow-ups.
 
@@ -203,15 +203,18 @@ agenticket claim <id> --by <agent-id> --ttl 1h --json
   ```bash
   agenticket comment <id> "Empty input reproduced. Uncommitted fix in src/foo.c; regression test not run. Next: run tests/empty.sh." --by <agent-id> --json
   ```
-- **Handing off unfinished work?** Release cleanly and stop work so another agent can pick up where you left off. If your swarm session will resume automatically after a usage limit resets, keep the claim.
+- **Finish the whole ticket.** Implement every requirement and its regression coverage. Review each numbered item against the changed code. A smoke check limits the test execution only. Keep working through fixable problems, including timeouts and setup. Do not reduce scope to fit a session, split off unfinished requirements to close early or report a partial implementation as done.
+- **Blocked?** Only hand off when a specific blocker prevents further progress. Link real prerequisites, preserve work, describe the blocker and attempts and identify the next action. Publish the release and exit. Keep the claim during automatic rate-limit waits.
   ```bash
   agenticket release <id> --by <agent-id> --token <claim_token> \
-    --note "Blocked on X; partial notes in log" --json
+    --blocked --note "Device absent after reconnect. Parser committed in abc1234. Resume on the test seat." --json
   ```
-- **Completed?** Mark done with a concise summary (include commit hash if committed):
+- **Completed?** With `.agenticket-require-completion` beside the shared ticket store, `done` requires one distinct `--implemented 'N=code and regression evidence'` per top-level numbered requirement (`1. ` or `1) `). Use 1 for the entire scope if unnumbered. Include the revision, smoke action, observed result and deferred runs in `--note`. A rejected report keeps the claim. Complete missing work before retrying. Other projects may omit the evidence flags.
   ```bash
   agenticket done <id> --by <agent-id> --token <claim_token> \
-    --note "Fixed in commit abc1234; tests pass" --json
+    --implemented "1=parser rejects empty input, covered by test_empty" \
+    --implemented "2=UI preserves the previous result, covered by test_reject" \
+    --note "abc1234. Empty input showed the error and preserved prior output. Full suite deferred." --json
   ```
 
 #### Hand off a merge conflict that needs a decision
@@ -220,7 +223,7 @@ Commit your tested ticket changes on your own branch before merging the current 
 
 1. Leave `main` untouched by the unresolved merge. Keep the branch and its worktree, including the conflicted index and any uncommitted resolution work. Do not reset, abort, commit conflict markers, or remove or reuse that worktree.
 2. Create one `--type task --priority critical --tag merge-conflict` ticket (reuse the existing one for this conflict). In its title name the blocked ticket ID. In its body record the branch, both commit IDs, conflicted repo-relative paths, what each side requires, why the evidence does not settle it, and the precise decision needed. Give the next agent a starting point: locate the preserved branch with `git worktree list`, inspect `git status` there, and name the tests to run once a decision is made.
-3. Use `deps <original-id> --json` and `update <original-id> --depends-on ...` to add the decision ticket **without dropping existing prerequisites**. Release the original claim with its token and `--note "Blocked by <conflict-ticket-id>; resume on <branch>."` Do not mark the original done or cancelled. Notify the user of the critical ticket and the question; do not loop on `claim --next` or file another escalation for the same decision.
+3. Use `deps <original-id> --json` and `update <original-id> --depends-on ...` to add the decision ticket **without dropping existing prerequisites**. Release the original claim with its token and `--blocked --note "Blocked by <conflict-ticket-id>. Resume on <branch>."` Leave the ticket open. Notify the user of the critical ticket and the question. Do not loop on `claim --next` or file another escalation for the same decision.
 4. Once the decision is recorded, close the decision ticket. Reclaim the original when ready, finish the merge in the preserved worktree, test the combined result and close the original after integration.
 
 ### 5. Clean up expired leases on disk (optional, e.g. before committing)
@@ -233,7 +236,7 @@ agenticket reap --json
 
 1. **Always check if `agenticket` is installed** (`command -v agenticket`). If `.tickets/` does not exist yet and the user asks to create a ticket, `agenticket add` creates `.tickets/` automatically at the git root (or current directory).
 2. **Never edit `.tickets/*.md` manually.** Use the `agenticket` CLI for every ticket change.
-3. **Never silently abandon a claimed ticket.** If you cannot finish, call `agenticket release` with a brief note explaining what you tried or why you stopped.
+3. **Never silently abandon a claimed ticket.** For a genuine blocker use `agenticket release --blocked` with a note explaining what you tried, the obstacle and how to resume.
 4. **Keep ticket bodies self-contained** (file paths, reproduction commands, acceptance criteria) so a brand-new agent with zero prior context can solve the ticket immediately.
 5. **Write paths relative to the project root** (`src/foo.c`, `tests/run.sh`), never `/home/<user>/project/src/foo.c`. Tickets are committed: a teammate's agent must be able to open the path on another machine, and an absolute path leaks your username and directory layout. On save, the CLI makes absolute paths under the project root relative and turns `$HOME/...` into `~/...`. It cannot catch every form (symlinked paths, other users' homes), so write paths relative yourself.
 6. **Keep machine-local details out of tickets.** Leave out usernames, hostnames and references to files outside the repository (scratch or temp files, local config). Use a role for `--by` (`claude`, `codex`), not a person's name.

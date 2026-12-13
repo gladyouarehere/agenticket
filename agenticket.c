@@ -51,6 +51,7 @@
 #define MAX_SMALL_LEN      128
 #define MAX_TAGS           32
 #define MAX_TAG_LEN        64
+#define MAX_EVIDENCE       256
 
 /* ============================================================================
  * Dynamic String Buffer
@@ -438,6 +439,7 @@ typedef struct {
     char           claimed_host[MAX_SMALL_LEN];
     long           claimed_pid;
     char           claim_token[MAX_SMALL_LEN];
+    char           assignment_id[17]; /* Public correlation ID, independent of the claim secret. */
     time_t         claimed_at;
     time_t         lease_until;
     char           workspace_branch[MAX_FIELD_LEN];
@@ -585,6 +587,7 @@ static void ticket_clear_claim(Ticket *t) {
     t->claimed_host[0] = '\0';
     t->claimed_pid     = 0;
     t->claim_token[0]  = '\0';
+    if (strcmp(t->handoff_reason, "blocked")) t->assignment_id[0] = '\0';
     t->claimed_at      = 0;
     t->lease_until     = 0;
 }
@@ -593,9 +596,11 @@ static void ticket_append_log(Ticket *t, time_t now, const char *actor, const ch
     char ts[32];
     format_iso8601(now, ts, sizeof(ts));
     char clean_actor[MAX_SMALL_LEN];
-    char clean_msg[1024];
+    /* A completion report may contain evidence for many requirements. */
+    StrBuf clean_msg = {0};
+    sb_reserve(&clean_msg, msg ? strlen(msg) : 0);
     sanitize_line(clean_actor, sizeof(clean_actor), (actor && *actor) ? actor : "system");
-    sanitize_line(clean_msg, sizeof(clean_msg), msg ? msg : "");
+    sanitize_line(clean_msg.data, clean_msg.cap, msg ? msg : "");
 
     if (t->log.len > 0 && t->log.data[t->log.len - 1] != '\n') {
         sb_append_char(&t->log, '\n');
@@ -605,7 +610,8 @@ static void ticket_append_log(Ticket *t, time_t now, const char *actor, const ch
     sb_append(&t->log, " [");
     sb_append(&t->log, clean_actor);
     sb_append(&t->log, "] ");
-    sb_append(&t->log, clean_msg);
+    sb_append(&t->log, clean_msg.data);
+    sb_free(&clean_msg);
     sb_append_char(&t->log, '\n');
 }
 
@@ -1124,6 +1130,9 @@ static void serialize_ticket(const Ticket *t, StrBuf *out) {
     if (t->claim_token[0]) {
         sb_append(out, "claim_token: "); sb_append(out, t->claim_token); sb_append_char(out, '\n');
     }
+    if (t->assignment_id[0]) {
+        sb_append(out, "assignment_id: "); sb_append(out, t->assignment_id); sb_append_char(out, '\n');
+    }
     if (t->claimed_at > 0) {
         format_iso8601(t->claimed_at, ts, sizeof(ts));
         sb_append(out, "claimed_at: "); sb_append(out, ts); sb_append_char(out, '\n');
@@ -1262,6 +1271,8 @@ static bool parse_ticket_content(const char *content, const char *id, bool full,
                     t->claimed_pid = strtol(val, NULL, 10);
                 } else if (strcmp(key, "claim_token") == 0) {
                     copy_str(t->claim_token, sizeof(t->claim_token), val);
+                } else if (strcmp(key, "assignment_id") == 0) {
+                    copy_str(t->assignment_id, sizeof(t->assignment_id), val);
                 } else if (strcmp(key, "claimed_at") == 0) {
                     t->claimed_at = parse_iso8601(val);
                 } else if (strcmp(key, "lease_until") == 0) {
@@ -2979,6 +2990,8 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed
     copy_str(chosen.claimed_host, sizeof(chosen.claimed_host), local_host);
     chosen.claimed_pid = pid_arg > 0 ? pid_arg : 0;
     random_hex(chosen.claim_token, 8);
+    if (claimed) random_hex(chosen.assignment_id, 16);
+    else chosen.assignment_id[0] = '\0';
     chosen.lease_expired = false;
     chosen.expired_reason[0] = '\0';
 
@@ -3312,11 +3325,75 @@ typedef enum {
     TRANS_REOPEN
 } TransitionKind;
 
+/* Resolve against the shared store even from a sparse linked worktree. */
+static bool completion_required(const char *dir) {
+    char marker[MAX_PATH_BUF];
+    int n = snprintf(marker, sizeof(marker), "%s/../.agenticket-require-completion", dir);
+    return n > 0 && (size_t)n < sizeof(marker) && path_exists(marker);
+}
+
+static bool has_text(const char *s) {
+    return s && s[strspn(s, " \t\r\n\v\f")];
+}
+
+/* Match top-level Markdown list numbers exactly. An unnumbered ticket
+ * has one deliverable. This checks coverage, not the truth of the report. */
+static bool check_implementation(const Ticket *t, const char *const *items, int count,
+                                 char *err, size_t size) {
+    bool used[MAX_EVIDENCE] = {false};
+    for (int i = 0; i < count; i++) {
+        size_t n = strspn(items[i], "0123456789");
+        if (!n || items[i][n] != '=' || !has_text(items[i] + n + 1)) {
+            snprintf(err, size, "use --implemented 'N=code and regression evidence' for each requirement");
+            return false;
+        }
+        for (int j = 0; j < i; j++) {
+            if (!strncmp(items[i], items[j], n + 1) ||
+                !strcmp(items[i] + n + 1, strchr(items[j], '=') + 1)) {
+                snprintf(err, size, "give distinct implementation evidence once per requirement");
+                return false;
+            }
+        }
+    }
+    bool numbered = false;
+    for (const char *p = t->body.data; p; ) {
+        size_t n = strspn(p, "0123456789");
+        if (n && (p[n] == '.' || p[n] == ')') && (p[n + 1] == ' ' || p[n + 1] == '\t')) {
+            numbered = true;
+            int i = 0;
+            while (i < count && (strncmp(items[i], p, n) || items[i][n] != '=')) i++;
+            if (i == count) {
+                snprintf(err, size, "finish every requirement before closing. Missing --implemented "
+                         "'%.*s=code and regression evidence' (use 1 for an unnumbered ticket)", (int)n, p);
+                return false;
+            }
+            used[i] = true;
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    if (!numbered) {
+        if (count == 1 && !strncmp(items[0], "1=", 2)) return true;
+        snprintf(err, size, "for an unnumbered ticket use --implemented '1=code and regression evidence for the entire scope'");
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!used[i]) {
+            snprintf(err, size, "unknown requirement in --implemented (use 1 for an unnumbered ticket)");
+            return false;
+        }
+    }
+    return true;
+}
+
 static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, char **argv) {
     const char *id        = NULL;
     const char *by_arg    = NULL;
     const char *token_arg = NULL;
     const char *note_arg  = NULL;
+    const char *items[MAX_EVIDENCE];
+    int count = 0;
+    bool blocked = false;
     bool force            = false;
     bool as_json          = false;
 
@@ -3326,8 +3403,15 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: agenticket %s <id> [--by ACTOR] [--token TOKEN] [--note TEXT] [--force] [--json]\n",
-                   cmd_name);
+            printf("Usage: agenticket %s <id> [--by ACTOR] [--token TOKEN] [--note TEXT]%s [--force] [--json]\n",
+                   cmd_name, kind == TRANS_DONE ? " [--implemented N=EVIDENCE]..." :
+                             kind == TRANS_RELEASE ? " [--blocked]" : "");
+            if (kind == TRANS_DONE)
+                puts("With .agenticket-require-completion, give distinct implementation and regression "
+                     "evidence per numbered item (1 if unnumbered) and a note with revision and observed result.");
+            if (kind == TRANS_RELEASE)
+                puts("--blocked is a final handoff. Give the blocker, attempts and next action in --note. "
+                     "Keep your claim during rate-limit waits.");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opt_dir = argv[++i];
@@ -3338,6 +3422,14 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
         } else if ((strcmp(argv[i], "--note") == 0 || strcmp(argv[i], "-m") == 0 ||
                     strcmp(argv[i], "--comment") == 0) && i + 1 < argc) {
             note_arg = argv[++i];
+        } else if (strcmp(argv[i], "--implemented") == 0) {
+            if (kind != TRANS_DONE || i + 1 == argc || count == MAX_EVIDENCE) {
+                print_error(as_json, "expected done --implemented N=EVIDENCE (up to 256 entries)");
+                return 1;
+            }
+            items[count++] = argv[++i];
+        } else if (strcmp(argv[i], "--blocked") == 0 && kind == TRANS_RELEASE) {
+            blocked = true;
         } else if (strcmp(argv[i], "--force") == 0) {
             force = true;
         } else if (strcmp(argv[i], "--json") == 0) {
@@ -3396,13 +3488,29 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
         return 1;
     }
 
+    bool strict = completion_required(dir);
+    err[0] = '\0';
+    if (kind == TRANS_DONE && (strict || count)) {
+        if (check_implementation(&t, items, count, err, sizeof(err)) && !has_text(note_arg))
+            copy_str(err, sizeof(err), "give --note with revision, smoke action, observed result and deferred runs");
+    } else if (kind == TRANS_RELEASE && (strict || blocked) && (!blocked || !has_text(note_arg))) {
+        copy_str(err, sizeof(err), "keep working unless blocked. For a final handoff use release --blocked "
+                 "--note 'concrete blocker, attempts and next action'. Keep the claim during rate limits");
+    }
+    if (*err) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, err);
+        return 1;
+    }
+
     char actor[MAX_SMALL_LEN];
     if (actor_arg && *actor_arg) sanitize_line(actor, sizeof(actor), actor_arg);
     else get_default_actor(actor, sizeof(actor));
 
     switch (kind) {
         case TRANS_RELEASE:
-            ticket_record_handoff(&t, "released");
+            ticket_record_handoff(&t, blocked ? "blocked" : "released");
             t.status = STATUS_OPEN;
             ticket_clear_claim(&t);
             break;
@@ -3434,6 +3542,10 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
         path_rewriter_init(&rw, dir);
         sb_append(&logmsg, ": ");
         rewrite_local_paths(&rw, note_arg, &logmsg);
+        for (int i = 0; i < count; i++) {
+            sb_append(&logmsg, " | implemented ");
+            rewrite_local_paths(&rw, items[i], &logmsg);
+        }
     }
     ticket_append_log(&t, now, actor, logmsg.data);
     sb_free(&logmsg);
@@ -4141,6 +4253,8 @@ typedef struct {
 typedef struct SwJob {
     const char *label;
     char id[MAX_SMALL_LEN], token[MAX_SMALL_LEN];
+    char assignment_id[17];
+    size_t prerequisites;
     char title[MAX_FIELD_LEN];
     time_t claimed_at;
     pid_t pid;
@@ -4317,8 +4431,9 @@ static SwWorker *sw_next(Swarm *s) {
 
 static bool sw_owned(Swarm *s, const Ticket *t, const char *cwd, const char *action, const char *option,
                      const char *value) {
+    bool stopped = !strcmp(action, "release") && completion_required(s->store);
     const char *args[] = {s->cli,    "--dir",        s->store, action, t->id,
-                          "--token", t->claim_token, option,   value,  NULL};
+                          "--token", t->claim_token, option,   value,  stopped ? "--blocked" : NULL, NULL};
     int rc = sw_run(cwd, args, NULL);
     return rc == 0 || rc == 3;
 }
@@ -4778,10 +4893,17 @@ static bool sw_claude_pane(const char *root, const char *home, const char *dir, 
     return ok;
 }
 
-static TicketStatus sw_assignment_status(const Swarm *s, const Ticket *claimed) {
+/* A different worker's handoff must never evict a rate-limited session. */
+static bool sw_blocked(const Ticket *t, const char *assignment_id) {
+    return t->status == STATUS_OPEN && !strcmp(t->handoff_reason, "blocked") &&
+           *assignment_id && !strcmp(t->assignment_id, assignment_id);
+}
+
+static TicketStatus sw_assignment_status(const Swarm *s, const Ticket *claimed, bool *blocked) {
     Ticket current;
     bool found = load_ticket_file(s->store, claimed->id, false, &current);
     TicketStatus status = found ? current.status : STATUS_OPEN;
+    if (blocked) *blocked = found && sw_blocked(&current, claimed->assignment_id);
     if (status == STATUS_IN_PROGRESS && strcmp(current.claim_token, claimed->claim_token))
         status = STATUS_OPEN;
     ticket_free(&current);
@@ -4794,10 +4916,10 @@ static bool sw_renew(Swarm *s, const Ticket *t, time_t *renew) {
     time_t now = time(NULL);
     if (now < *renew) return true;
     *renew = now + 60;
-    if (sw_assignment_status(s, t) != STATUS_IN_PROGRESS) return true;
+    if (sw_assignment_status(s, t, NULL) != STATUS_IN_PROGRESS) return true;
     if (sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) return true;
     /* A release or close can race the heartbeat. */
-    return sw_assignment_status(s, t) != STATUS_IN_PROGRESS;
+    return sw_assignment_status(s, t, NULL) != STATUS_IN_PROGRESS;
 }
 
 static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
@@ -4832,8 +4954,15 @@ static const char *sw_unattended_prompt(const char *assignment) {
     return sw_fmt("%s\nThis swarm is unattended. Follow the ticket and repository instructions. "
                   "Decide routine questions yourself. Default to yes for relevant tools and setup "
                   "within the ticket's scope. Use noninteractive commands. Keep your claim during "
-                  "automatic rate-limit waits. The swarm renews it. If you cannot proceed, "
-                  "record the blocker, release the ticket and exit the session.", assignment);
+                  "automatic rate-limit waits. The swarm renews it.\n"
+                  "Implement every requirement and its regression coverage. Take the time needed to finish. "
+                  "A focused smoke check limits test execution only. Never close or hand off a partial slice "
+                  "to fit one session. Review each requirement against the code before closing. "
+                  "If .agenticket-require-completion exists, use done --implemented 'N=code and regression evidence' "
+                  "once per numbered item (1 if unnumbered) and --note with revision, smoke action, result and deferred runs. "
+                  "Keep working through fixable failures. Only if a concrete blocker prevents further progress, "
+                  "use release --blocked --note with the blocker, attempts and next action. "
+                  "Publish the record and exit. Never resume after a final handoff.", assignment);
 }
 
 static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
@@ -5226,14 +5355,15 @@ static int sw_record_published(const Swarm *s, const Ticket *t, SwRecord *r) {
 
     Ticket current;
     TicketStatus local = load_ticket_file(s->store, t->id, false, &current) ? current.status : STATUS_OPEN;
+    bool blocked = sw_blocked(&current, t->assignment_id);
     ticket_free(&current);
-    copy_str(r->local, sizeof(r->local), status_to_str(local));
+    copy_str(r->local, sizeof(r->local), blocked ? "blocked handoff" : status_to_str(local));
     const char *content = sw_capture(s->root, SW_ARGS("git", "show", sw_fmt("%s:%s", ref, r->path)), true);
     Ticket published;
     ticket_init(&published);
     bool found = content && parse_ticket_content(content, t->id, false, &published);
     copy_str(r->remote, sizeof(r->remote), found ? status_to_str(published.status) : "missing");
-    bool same = found && published.status == local;
+    bool same = found && published.status == local && (!blocked || sw_blocked(&published, t->assignment_id));
     ticket_free(&published);
     return same;
 }
@@ -5415,11 +5545,11 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
             if (ready > 0 && sw_transfer(fd, &status, 1, false) && status == '0') result = 0;
             break;
         }
-        TicketStatus status = sw_assignment_status(s, t);
-        /* Idle and even a release are compatible with automatic resumption.
-         * Only a closed ticket qualifies for idle cleanup or detachment. */
-        if (!status_is_active(status)) {
-            result = status == STATUS_DONE ? 0 : 1;
+        bool blocked;
+        TicketStatus status = sw_assignment_status(s, t, &blocked);
+        /* Idle and ordinary releases remain compatible with auto-resume. */
+        if (blocked || !status_is_active(status)) {
+            result = blocked || status == STATUS_DONE ? 0 : 1;
             if (pane || desktop_terminal) {
                 detached = sw_finish(fd, t, w, s, pane, desktop_terminal);
                 break;
@@ -5920,6 +6050,11 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     }
     const char *log = sw_fmt("%s/%s.log", s->run_dir, t->id);
     int fd = open(log, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        /* An earlier assignment can have handed off to a prerequisite. */
+        log = sw_fmt("%s/%s-%s.log", s->run_dir, t->id, t->assignment_id);
+        fd = open(log, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    }
     if (fd < 0) {
         perror(log);
         return false;
@@ -5953,7 +6088,12 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         s->worktree = sw_fmt("%s/%s/%s/%s-%s", home && *home == '/' ? home : s->run_dir,
                              ".worktrees", sw_basename(s->root), t->id, suffix);
         sw_harness(t, w, s);
-        TicketStatus status = sw_assignment_status(s, t);
+        bool blocked;
+        TicketStatus status = sw_assignment_status(s, t, &blocked);
+        if (blocked) {
+            fprintf(stderr, "swarm: %s handed off with a blocker\n", t->id);
+            _exit(4);
+        }
         bool ok = status == STATUS_DONE;
         if (status == STATUS_IN_PROGRESS)
             sw_owned(s, t, s->root, "release", "--note", sw_fmt("Worker stopped before completion. See %s.", log));
@@ -5970,6 +6110,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     job->label = w->display;
     copy_str(job->title, sizeof(job->title), t->title);
     job->claimed_at = t->claimed_at;
+    job->prerequisites = t->deps.count;
     if (!s->dashboard) sw_event(s, "%s assigned to %s | %s | log %s", t->id, w->label, t->title, log);
     return true;
 }
@@ -5996,6 +6137,25 @@ static bool sw_reap(Swarm *s) {
         *link = job->next;
         /* Exit status 3: completed, but the ticket record is not on the upstream. */
         bool unpublished = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 3;
+        if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 4) {
+            /* A newly linked prerequisite can make this ticket ready again.
+             * Otherwise leave it for review instead of immediately looping. */
+            Ticket current;
+            bool retry = false;
+            if (load_ticket_file(s->store, job->id, false, &current)) {
+                resolve_dependencies(s->store, &current, time(NULL), NULL, 0);
+                /* The dependency may have closed during Herdr's idle grace. */
+                retry = current.deps.count > job->prerequisites || !dependencies_done(&current);
+            }
+            ticket_free(&current);
+            sw_event(s, "%s handed off | %s", job->id, retry ? "recheck dependencies" : "review blocker");
+            if (retry) free(job);
+            else {
+                job->next = s->skipped;
+                s->skipped = job;
+            }
+            continue;
+        }
         if (pid < 0 || (status && !unpublished)) {
             s->failures++;
             if (s->dashboard) sw_event(s, "Failed: %s", job->id);
@@ -6022,18 +6182,23 @@ static bool sw_reap(Swarm *s) {
     return ended;
 }
 
-/* An open ticket can still have a live worker waiting to resume. Count it
- * until the ticket closes or sw_reap observes the worker's exit. */
-static TicketStatus sw_job_status(const SwJob *job, const Ticket *list, size_t count) {
-    for (size_t i = 0; i < count; i++)
-        if (!strcmp(list[i].id, job->id)) return ticket_effective_status(&list[i]);
+/* Only an explicit final handoff frees a live worker's open ticket. */
+static TicketStatus sw_job_status(const SwJob *job, const Ticket *list, size_t count, bool *blocked) {
+    *blocked = false;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].id, job->id)) continue;
+        *blocked = sw_blocked(&list[i], job->assignment_id);
+        return ticket_effective_status(&list[i]);
+    }
     return STATUS_OPEN;
 }
 
 static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
     int busy = 0;
-    for (const SwJob *job = s->jobs; job; job = job->next)
-        if (status_is_active(sw_job_status(job, list, count))) busy++;
+    for (const SwJob *job = s->jobs; job; job = job->next) {
+        bool blocked;
+        if (status_is_active(sw_job_status(job, list, count, &blocked)) && !blocked) busy++;
+    }
     return busy;
 }
 
@@ -6165,8 +6330,9 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     for (SwJob *job = s->jobs; job && active_rows; job = job->next, active_rows--) {
         char elapsed[32];
         format_duration_short((int64_t)difftime(now, job->claimed_at), elapsed, sizeof(elapsed));
-        TicketStatus status = sw_job_status(job, list, count);
-        const char *state = status == STATUS_OPEN ? "   Waiting" :
+        bool blocked;
+        TicketStatus status = sw_job_status(job, list, count, &blocked);
+        const char *state = blocked ? "   Handed off" : status == STATUS_OPEN ? "   Waiting" :
                             status == STATUS_IN_PROGRESS ? "" : "   Finishing";
         sw_task_row(&screen, title_width, job->title,
                     sw_fmt("%s   %s%s", elapsed, job->label, state), NULL);
@@ -6284,6 +6450,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
         bool started = !sw_stop && sw_launch(s, &claimed, w, job);
         if (started) {
             copy_str(job->token, sizeof(job->token), claimed.claim_token);
+            copy_str(job->assignment_id, sizeof(job->assignment_id), claimed.assignment_id);
             /* Keep this scan's dashboard consistent with the successful claim. */
             ticket_free(t);
             *t = claimed;

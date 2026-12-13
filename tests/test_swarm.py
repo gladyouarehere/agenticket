@@ -76,6 +76,8 @@ if full:
     assert guidance.count("unattended") == 1
     assert "Decide routine questions yourself" in guidance and "Default to yes" in guidance
     assert "Keep your claim during automatic rate-limit waits" in guidance
+    assert "Implement every requirement" in guidance and "release --blocked" in guidance
+    assert "done --implemented" in guidance
 else:
     assert not guidance
 if Path(sys.argv[0]).name == "claude" and os.isatty(0):
@@ -166,6 +168,11 @@ if title == "no completion":
 if title == "release":
     subprocess.run([cli, "release", tid, "--token", token, "--note", "Project handoff"], check=True)
     sys.exit(0)
+if title == "blocked on prerequisite" and not Path("predecessor").exists():
+    dep = subprocess.check_output([cli, "add", "--title", "predecessor", "--depends-on", ""], text=True).strip()
+    subprocess.run([cli, "update", tid, "--depends-on", dep], check=True)
+    subprocess.run([cli, "release", tid, "--token", token, "--blocked", "--note", "Needs " + dep], check=True)
+    sys.exit(0)
 
 def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
@@ -176,7 +183,11 @@ if Path("AGENTS.md").exists():
         git("add", "--", name)
         git("commit", "-qm", "Complete " + tid)
         git("push", "-u", "origin", "HEAD")
-subprocess.run([cli, "done", tid, "--token", token, "--note", "Checked " + title], check=True)
+if title == "linger blocked":
+    subprocess.run([cli, "release", tid, "--token", token, "--blocked", "--note", "Device unavailable"], check=True)
+else:
+    report = ["--implemented", "1=fixture file and check for " + title] if (project / ".agenticket-require-completion").exists() else []
+    subprocess.run([cli, "done", tid, "--token", token, "--note", "Checked " + title, *report], check=True)
 if os.isatty(0):
     time.sleep(.5)
     Path("after done " + tid).write_text("Project follow-up completed")
@@ -1091,6 +1102,10 @@ class DesktopSession(HerdrSession):
         self.state = base / (name + " pane state")
         self.set("working")
         self.tid = ticket(self.repo, title)
+        if title == "linger blocked":
+            run(self.repo, "git", "add", "-f", ".tickets/" + self.tid + ".md")
+            run(self.repo, "git", "commit", "-qm", "Open assignment")
+            run(self.repo, "git", "push", "-q")
         env = dict(os.environ, HC_TERMINAL_ID="t-supervisor", HERDR_CALLS=str(self.calls),
                    PANE_STATE=str(self.state), PATH=str(stubs) + os.pathsep + os.environ["PATH"],
                    AGENTICKET_SWARM_IDLE_GRACE="1", AGENTICKET_SWARM_POLL_INTERVAL="0.1",
@@ -1099,7 +1114,8 @@ class DesktopSession(HerdrSession):
         self.supervisor = subprocess.Popen([BIN, "swarm", "1", "--supervise", "herdr-desktop", "--once", "--codex"],
                                            cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
                                            stderr=subprocess.PIPE, text=True)
-        wait_for(lambda: show(self.repo, self.tid)["status"] == "done" and
+        expected = "open" if title == "linger blocked" else "done"
+        wait_for(lambda: show(self.repo, self.tid)["status"] == expected and
                  any(e[0] == "background" and e[1] == self.tid for e in events()),
                  "the worker did not complete its ticket")
         self.harness = next(e[5] for e in events() if e[0] == "start" and e[1] == self.tid)
@@ -1169,6 +1185,37 @@ def test_desktop_session_slot(base):
         for pid in harnesses:
             if alive(pid):
                 os.kill(pid, signal.SIGKILL)
+
+
+def test_blocked_dependency(base):
+    repo = repo_at(base, "prerequisite handoff")
+    (repo / ".agenticket-require-completion").touch()
+    tid = ticket(repo, "blocked on prerequisite")
+    run(repo, BIN, "swarm", "1", "--plain", "--once")
+    finished = show(repo, tid)
+    assert finished["status"] == "done"
+    dep, = finished["depends_on"]
+    assert show(repo, dep)["status"] == "done"
+    assert [e[1] for e in events() if e[0] == "start"] == [tid, dep, tid]
+
+
+def test_blocked_worker(base):
+    session = DesktopSession(base, "desktop handoff", "linger blocked")
+    try:
+        # An older open record upstream does not contain this handoff.
+        queued = ticket(session.repo, "next assignment")
+        wait_for(lambda: show(session.repo, queued)["status"] == "done",
+                 "an explicit final handoff consumed the only slot")
+        assert alive(session.harness) and not session.called("hc", "kill")
+        session.set("idle")
+        status, err, log = session.finish()
+        assert status == 0 and "handed off" in err, (err, log)
+        assert show(session.repo, session.tid)["status"] == "open"
+        assert "Device unavailable" in run(session.repo, BIN, "show", session.tid)
+        assert [e[1] for e in events() if e[0] == "start"] == [session.tid, queued]
+        assert "blocked handoff" in log
+    finally:
+        session.stop()
 
 
 def test_waiting_workers(base):
@@ -1256,7 +1303,7 @@ if __name__ == "__main__":
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
                      test_desktop_session_close, test_desktop_session_focused, test_desktop_session_slot,
-                     test_desktop_session_cap, test_waiting_workers,
+                     test_desktop_session_cap, test_blocked_dependency, test_blocked_worker, test_waiting_workers,
                      test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
