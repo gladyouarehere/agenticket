@@ -14,6 +14,7 @@ test: agenticket
 	./tests/test_agenticket.sh ./agenticket
 	python3 ./tests/test_handoff.py ./agenticket
 	python3 ./tests/test_swarm.py ./agenticket
+	python3 ./tests/test_sync.py ./agenticket
 	python3 ./tests/test_publish.py ./agenticket
 	python3 ./tests/test_push.py ./agenticket
 	./tests/test_swarm_install.sh
@@ -24,6 +25,7 @@ test-san: agenticket.c
 	./tests/test_agenticket.sh ./agenticket-san
 	python3 ./tests/test_handoff.py ./agenticket-san
 	python3 ./tests/test_swarm.py ./agenticket-san
+	python3 ./tests/test_sync.py ./agenticket-san
 	python3 ./tests/test_publish.py ./agenticket-san
 	python3 ./tests/test_push.py ./agenticket-san
 	rm -f agenticket-san

@@ -15,6 +15,8 @@ Each supervisor runs up to N workers of its own. Supervisors share the ticket qu
 
 Interactive launches open Herdr by default. Use `--herdr-desktop` for the desktop app, `--tmux` for tmux or `--plain` for the current terminal. Claude tabs use temporary account state with workspace trust. Full-access Claude workers skip the bypass warning and approve project MCP servers. The tabs enable supported language servers already on PATH for the session. Codex and Antigravity receive session-scoped workspace trust. Each worker tab runs the native harness and accepts follow-up input.
 
+The supervisor fetches the launch branch's upstream before each dispatch batch. It fast-forwards that checkout when safe and shows the result on the dashboard. Each worker gets the selected commit in `AGENTICKET_BASE`, even when local changes hold the checkout back. A fetch failure with a known upstream or diverged history pauses new assignments. Never reset, stash or clean the launch checkout to get past a warning.
+
 Ctrl-C in the supervisor stops new assignments. The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
 
 Keep your claim during an automatic rate-limit wait. The swarm renews the original lease. To hand off unfinished work, record the blocker, release the ticket and exit the worker session. A live worker with an open ticket appears as `Waiting` and still holds a slot, even if the terminal shows it as idle. Only closing the ticket or exiting the worker frees the slot.
@@ -39,16 +41,23 @@ A closed ticket's record must reach the upstream branch: run `agenticket publish
 - Resume **in that existing worktree** only after confirming the old worker and any build/edit subprocesses have stopped and no other worker uses it for another ticket. An expired TTL or forced claim does not establish that. If ownership is uncertain, coordinate first; do not write there, reset, clean, or force a second checkout of the branch.
 - No matching worktree? Look for the recorded branch and inspect its commits. If the old worktree was removed, only committed changes can be recovered from the branch. If no branch was registered, consult the log and available worktrees; do not assume an unrelated dirty tree is yours. If the work cannot be located safely, report what is missing rather than silently starting over.
 
-**You MUST work in a dedicated linked Git worktree before editing project files, building, or running tests (including baseline tests).** Reuse the worktree assigned to your session or create one from the intended base commit. If you cannot create or enter it, stop and report the blocker; do not fall back to the main checkout. Example from the repository root, with `worker-a` replaced by a unique session name:
+**You MUST work in a dedicated linked Git worktree before editing project files, building, or running tests (including baseline tests).** Reuse the worktree assigned to your session or create one from the intended base commit. If you cannot create or enter it, stop and report the blocker; do not fall back to the main checkout. For a fresh worktree, use the swarm's pinned commit. For a manual assignment, run `agenticket sync --base-only` from the intended integration branch to fetch and select the base without changing its checkout. If the command fails, diagnose the upstream problem before proceeding. Keep worker worktrees and logs out of the home directory’s top level. Use `AGENTICKET_WORKTREE` for fresh swarm work or a unique path under `~/.worktrees/<project>/` for manual work. Keep a project’s own isolation layout when required. Example from the launch branch, with `worker-a` replaced by a unique session name:
 
 ```sh
-git worktree add --no-checkout -b agent/worker-a ../work-worker-a HEAD &&
-  cd ../work-worker-a &&
+base=${AGENTICKET_BASE:-$(agenticket sync --base-only)} &&
+  project=$(basename "$(git rev-parse --show-toplevel)") &&
+  tree=${AGENTICKET_WORKTREE:-"$HOME/.worktrees/$project/worker-a"} &&
+  mkdir -p "$(dirname "$tree")" &&
+  git worktree add --no-checkout -b agent/worker-a "$tree" "$base" &&
+  cd "$tree" &&
   git sparse-checkout set --no-cone '/*' '!/.tickets/' '!/TICKETS.md' &&
-  git read-tree -mu HEAD
+  git read-tree -mu HEAD &&
+  git merge-base --is-ancestor "$base" HEAD
 ```
 
 This checks out the project without local copies of the ticket store or overview. For an existing clean, full **linked** worktree, run only the `git sparse-checkout set` command inside it. Do not replace custom sparse rules, discard local ticket changes or apply these exclusions to the main checkout.
+
+If a harness created a worktree automatically, check the selected commit with `git merge-base --is-ancestor "$base" HEAD` there too. A fresh swarm registration rejects a branch missing its assigned base. Fast-forward a clean, newly created branch with `git merge --ff-only "$base"` if necessary. For an existing handoff, inspect its work and integrate the base on the worker branch while preserving prior changes.
 
 Before the first edit, build, or test, run `git rev-parse --show-toplevel` and confirm the path is your assigned worktree. To check that it is linked, run `git rev-parse --absolute-git-dir` and `git rev-parse --path-format=absolute --git-common-dir` and verify that the two paths differ. **Register it from inside that worktree** with `agenticket workspace <id> --token <claim_token> --json`. Do this for each ticket you implement, even when reusing an existing worktree. Registration records its branch; it does not save files or lock Git. Ticket administration alone does not require a worktree.
 
@@ -60,13 +69,16 @@ For a fresh delegated assignment, set `isolation: "worktree"` on the Agent tool 
 
 You may claim several tickets you intend to work on together. Each needs its own claim token and lease: keep each lease current and finish or release each ticket separately. Leave unrelated future work available for other agents.
 
-Use `agenticket` to read and update tickets even though `.tickets/` is absent here. Linked worktrees share the main checkout's `.tickets/` and claim lock; no environment variable or merge is needed. After `done`, or any ticket change others need, run `agenticket publish <id> --push --json`, passing the project's required Git identity with `--author "Name <email>"`. It commits only those tickets' files and `TICKETS.md` rows onto the fetched upstream branch, so other agents' uncommitted ticket changes or a main checkout behind its upstream do not matter. Do not commit ticket files from the main checkout.
+Use `agenticket` to read and update tickets even though `.tickets/` is absent here. Linked worktrees share the main checkout's `.tickets/` and claim lock; no environment variable or merge is needed. After `done`, or any ticket change others need, run `agenticket publish <id> --push --json`, passing the project's required Git identity with `--author "Name <email>"`. It commits only those tickets' files and `TICKETS.md` rows onto the fetched upstream branch, so other agents' uncommitted ticket changes or a main checkout behind its upstream do not matter. Do not commit ticket files from the main checkout. The supervisor also checks for publication after dispatch. For manual work, where project instructions allow, run `agenticket sync --json` in the integration checkout after publishing. If that reports a conflict, leave the local files in place and report the reason.
 
-**Remove a worktree only after all work using it is done and pushed.** The worker finishing the work (including after a handoff) removes it and its branch from the main checkout once no other ticket or worker needs it:
+**Clean up your worker worktree after publication.** When creating a private worker branch, set its upstream to the intended publication branch if known. Pushing `HEAD:main` alone does not set an upstream. If none was set and the worker committed directly to the shared branch, confirm the destination and fetch it. For example, after a verified push to `origin/main`, run `git fetch origin main`, confirm `git merge-base --is-ancestor HEAD origin/main` in the worker tree, then `git branch --set-upstream-to=origin/main`. Never repoint an existing upstream to pass a cleanup check.
+
+Once no other ticket, process or worker needs it, leave the worktree and remove it and its **private worker branch** from the main checkout. Keep shared integration branches. Check ignored files for anything valuable before removal.
 
 ```sh
 git -C <worktree> status --porcelain     # must be empty: nothing uncommitted or untracked
 git -C <worktree> log @{upstream}..HEAD  # must be empty: nothing unpushed
+git -C <worktree> merge-base --is-ancestor HEAD @{upstream}  # must succeed
 git worktree remove <worktree>
 git branch -d <branch>
 ```

@@ -1042,7 +1042,7 @@ static void rewrite_line(const PathRewriter *rw, char *dst, size_t dst_size, con
     sb_free(&tmp);
 }
 
-static int acquire_lock(const char *dir) {
+static int store_lock(const char *dir, bool wait) {
     char lock_path[MAX_PATH_BUF];
     int n = snprintf(lock_path, sizeof(lock_path), "%s/.lock", dir);
     if (n < 0 || (size_t)n >= sizeof(lock_path)) return -1;
@@ -1056,12 +1056,16 @@ static int acquire_lock(const char *dir) {
     fl.l_start  = 0;
     fl.l_len    = 0;
 
-    while (fcntl(fd, F_SETLKW, &fl) == -1) {
+    while (fcntl(fd, wait ? F_SETLKW : F_SETLK, &fl) == -1) {
         if (errno == EINTR) continue;
         close(fd);
         return -1;
     }
     return fd;
+}
+
+static int acquire_lock(const char *dir) {
+    return store_lock(dir, true);
 }
 
 static void release_lock(int fd) {
@@ -2198,6 +2202,7 @@ static void print_usage(void) {
         "  list       [options]           List tickets (default: open & in_progress)\n"
         "  show       <id> [--json]       Show full ticket details\n"
         "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
+        "  sync       [--base-only]       Fetch upstream and safely fast-forward the checkout\n"
         "  swarm      N [options]         Run up to N ticket workers in parallel\n"
         "  workspace  <id> --token TOKEN  Register the current linked worktree branch\n"
         "  deps       <id> [--json]       List direct prerequisites and their statuses\n"
@@ -3066,6 +3071,10 @@ static bool verify_claim_owner(const Ticket *t, const char *token, bool force,
     return true;
 }
 
+/* A fresh swarm assignment must not register an obsolete worktree even if
+ * the harness defaults to local HEAD. Leave prior handoffs recoverable. */
+static bool sw_run_base_check(const char *token, const char *branch, const Ticket *ticket);
+
 static int cmd_workspace(const char *opt_dir, int argc, char **argv) {
     const char *id = NULL, *token = NULL;
     bool as_json = false;
@@ -3141,6 +3150,12 @@ static int cmd_workspace(const char *opt_dir, int argc, char **argv) {
         release_lock(lock_fd);
         ticket_free(&t);
         print_error(as_json, not_claimed ? "ticket is not in_progress" : err);
+        return 1;
+    }
+    if (!sw_run_base_check(token, branch, &t)) {
+        release_lock(lock_fd);
+        ticket_free(&t);
+        print_error(as_json, "fresh workspace lacks the swarm base. Preserve edits and integrate AGENTICKET_BASE before registering");
         return 1;
     }
     copy_str(t.workspace_branch, sizeof(t.workspace_branch), branch);
@@ -4104,6 +4119,21 @@ static char *sw_output(const char *cwd, const char *const *args) {
 }
 #define SW_GIT(cwd, ...) sw_output(cwd, SW_ARGS("git", __VA_ARGS__))
 
+static bool sw_run_base_check(const char *token, const char *branch, const Ticket *ticket) {
+    const char *base = getenv("AGENTICKET_BASE"), *claim = getenv("AGENTICKET_CLAIM_TOKEN");
+    if (!base || !*base || !claim || strcmp(token, claim) || !strcmp(branch, ticket->workspace_branch))
+        return true;
+    return (strlen(base) == 40 || strlen(base) == 64) && strspn(base, "0123456789abcdef") == strlen(base) &&
+           !sw_run_io(NULL, SW_ARGS("git", "merge-base", "--is-ancestor", base, "HEAD"), NULL, true);
+}
+
+typedef struct {
+    const char *base, *tip, *status, *offline_base;
+    bool held;
+} SyncResult;
+
+static SyncResult sync_resolve(const char *root, const char *branch, bool advance);
+
 typedef struct {
     const char *name, *binary, *model, *level, *label, *display, *harness_title;
 } SwWorker;
@@ -4122,8 +4152,10 @@ typedef struct {
     bool once, failed, dashboard, restricted;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
+    char base[65], tracking[65], sync[MAX_FIELD_LEN];
+    double retry;
     const char *cli, *root, *branch, *store, *backend, *supervise;
-    const char *waiting, *desktop_space, *claude_dir;
+    const char *waiting, *desktop_space, *claude_dir, *worktree;
     const char *claude_env[6];
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
@@ -4806,6 +4838,11 @@ static const char *sw_unattended_prompt(const char *assignment) {
 
 static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     const char *prompt = sw_fmt("Work on ticket %s.", t->id);
+    if (!strchr(w->name, '/'))
+        prompt = sw_fmt("%s\nPreserve any handoff. For a fresh Git worktree use $AGENTICKET_WORKTREE "
+                        "under ~/.worktrees/ at %s ($AGENTICKET_BASE). After publication remove your "
+                        "own clean, fully pushed worktree when unused, following the agenticket skill.",
+                        prompt, s->base);
     const char *args[24] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
@@ -4876,7 +4913,8 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
-        if (setenv("AGENTICKET_CLAIM_TOKEN", t->claim_token, 1) || setenv("AGENTICKET_CLI", s->cli, 1)) _exit(126);
+        if (setenv("AGENTICKET_CLAIM_TOKEN", t->claim_token, 1) || setenv("AGENTICKET_CLI", s->cli, 1) ||
+            setenv("AGENTICKET_BASE", s->base, 1) || setenv("AGENTICKET_WORKTREE", s->worktree, 1)) _exit(126);
         sw_exec(s->root, args);
     }
     if (pid < 0) { perror("swarm fork"); return 1; }
@@ -5353,7 +5391,8 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
     }
     signal(SIGPIPE, SIG_IGN);
     StrBuf packet = {0};
-    const char *fields[] = {s->store, getenv("PATH"), s->root, "", t->claim_token, s->cli};
+    const char *fields[] = {s->store, getenv("PATH"), s->root, "", t->claim_token, s->cli,
+                            "AGENTICKET_BASE", s->base, s->worktree};
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         sb_append(&packet, fields[i]);
         sb_append_char(&packet, 0);
@@ -5590,7 +5629,7 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
         length > (limit > 0 ? limit : 2097152L)) { close(fd); return 1; }
     char *packet = sw_keep(malloc(length));
     if (!sw_transfer(fd, packet, length, false) || packet[length-1]) { close(fd); return 1; }
-    const char *fields[32] = {0};
+    const char *fields[36] = {0};
     size_t n = 0;
     for (size_t pos = 0; pos < length; pos += strlen(packet + pos) + 1) {
         if (n + 1 == sizeof(fields)/sizeof(fields[0])) { close(fd); return 1; }
@@ -5607,6 +5646,14 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
         if (n < 7 || setenv("AGENTICKET_CLAIM_TOKEN", fields[4], 1) ||
             setenv("AGENTICKET_CLI", fields[5], 1)) { close(fd); return 1; }
         command = 6;
+        if (n >= 10 && !strcmp(fields[6], "AGENTICKET_BASE")) {
+            if (setenv("AGENTICKET_BASE", fields[7], 1) ||
+                setenv("AGENTICKET_WORKTREE", fields[8], 1)) { close(fd); return 1; }
+            command = 9;
+        } else {
+            unsetenv("AGENTICKET_BASE");
+            unsetenv("AGENTICKET_WORKTREE");
+        }
     }
     struct sigaction action = {0};
     action.sa_handler = sw_pane_stop;
@@ -5899,6 +5946,12 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         signal(SIGHUP, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         fprintf(stderr, "swarm: %s | %s | %s\n", t->id, w->label, s->root);
+        /* A suggestion only. The worker must check for a handoff first. */
+        const char *home = getenv("HOME");
+        char suffix[9];
+        random_hex(suffix, 8);
+        s->worktree = sw_fmt("%s/%s/%s/%s-%s", home && *home == '/' ? home : s->run_dir,
+                             ".worktrees", sw_basename(s->root), t->id, suffix);
         sw_harness(t, w, s);
         TicketStatus status = sw_assignment_status(s, t);
         bool ok = status == STATUS_DONE;
@@ -6090,13 +6143,14 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     }
     sb_free(&measure);
     sb_append(&screen.output, "\033[H");
-    sw_line(&screen, sw_fmt("Swarm  /  %s%s%s", s->branch,
+    sw_line(&screen, sw_fmt("Swarm  /  %s%s%s", *s->branch ? s->branch : "detached HEAD",
             s->completed ? sw_fmt("    %zu done", s->completed) : "",
             s->failures ? sw_fmt("    %zu failed", s->failures) : ""), "\033[1m");
 
+    sw_line(&screen, s->sync, NULL);
     bool roomy = screen.height >= 14;
     const char *heading = screen.color ? "\033[1;36m" : "\033[1m";
-    int fixed = 2 + !!s->notice[0] + (roomy ? 2 : 0);
+    int fixed = 3 + !!s->notice[0] + (roomy ? 2 : 0);
     if (running) fixed++;
     if (queued) fixed++;
     if (roomy && running && queued) fixed++;
@@ -6140,9 +6194,33 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     sb_free(&screen.output);
 }
 
-/* Use the launching branch's upstream in ordinary clones as well as when
- * the ticket checkout has a separate integration worktree. */
-static bool sw_scan(Swarm *s) {
+/* Check the network at startup, before a batch of claims and on completion.
+ * While waiting, only check the local tracking ref. A publish from a still
+ * open pane can advance it after that pane has already freed its slot. */
+static bool sw_refresh(Swarm *s) {
+    SyncResult r = sync_resolve(s->root, s->branch, true);
+    if (!r.base && r.offline_base) {
+        /* Preserve offline operation for a branch that has never been fetched. */
+        r.base = r.offline_base;
+        r.status = sw_fmt("%s, no tracking ref, using local %.10s", r.status, r.base);
+    }
+    const char *status = r.base ? r.status : sw_fmt("dispatch paused: %s", r.status);
+    if (!s->dashboard && strcmp(s->sync, status)) sw_event(s, "%s", status);
+    copy_str(s->sync, sizeof(s->sync), status);
+    copy_str(s->base, sizeof(s->base), r.base ? r.base : "");
+    copy_str(s->tracking, sizeof(s->tracking), r.tip ? r.tip : "");
+    s->retry = !r.base || r.held ? sw_now() + 30 : 0;
+    return r.base != NULL;
+}
+
+static bool sw_scan(Swarm *s, bool refresh) {
+    if (!refresh && s->retry && sw_now() >= s->retry) refresh = true;
+    if (!refresh && s->tracking[0] && !s->retry) {
+        const char *tracked = sw_capture(s->root, SW_ARGS("git", "rev-parse", "--verify", "@{upstream}"), true);
+        if (tracked && strcmp(tracked, s->tracking)) refresh = true;
+    }
+    if (refresh && !sw_refresh(s) && s->once) return false;
+
     Ticket *list = NULL;
     size_t count = 0;
     if (!load_all_tickets(s->store, false, &list, &count) && errno != ENOENT) {
@@ -6164,6 +6242,13 @@ static bool sw_scan(Swarm *s) {
         Ticket *t = &list[i];
         resolve_dependencies(s->store, t, now, list, count);
         if (!ticket_is_available(t) || sw_seen(s->jobs, t->id) || sw_seen(s->skipped, t->id)) continue;
+        if (!s->base[0]) break;
+        if (!refresh) {
+            /* The fetch may change the queue. Read it again before claiming. */
+            for (size_t j = 0; j < count; j++) ticket_free(&list[j]);
+            free(list);
+            return sw_scan(s, true);
+        }
         SwJob *job = calloc(1, sizeof(*job));
         if (!job) {
             perror("swarm job");
@@ -6261,7 +6346,7 @@ static int sw_dispatch(Swarm *s) {
         setlocale(LC_CTYPE, "");
     } else {
         fprintf(stderr, "swarm: dispatching from %s on %s | limit %d | Ctrl-C stops dispatch\n",
-                s->root, s->branch, s->limit);
+                s->root, *s->branch ? s->branch : "detached HEAD", s->limit);
     }
     int ticks = 0;
     while (!sw_stop) {
@@ -6270,7 +6355,7 @@ static int sw_dispatch(Swarm *s) {
          * before the worker's session closes. */
         if (!ticks || ended) {
             SwAlloc *mark = sw_allocations;
-            bool ok = sw_scan(s);
+            bool ok = sw_scan(s, !s->sync[0] || ended);
             sw_clear(mark);
             if (!ok) {
                 s->failed = true;
@@ -6327,6 +6412,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
                  "                         [--no-full-access]\n\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
+                 "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
@@ -6350,7 +6436,6 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
     s.branch = SW_GIT(s.root, "branch", "--show-current");
     const char *common = SW_GIT(s.root, "rev-parse", "--path-format=absolute", "--git-common-dir");
     if (!common || !s.branch) return 1;
-    if (!*s.branch) s.branch = "detached HEAD";
     const char *parent = !strcmp(sw_basename(common), ".git") ? dirname(sw_keep(strdup(common))) : common;
     s.store = sw_fmt("%s/.tickets", parent);
     if (!dir) dir = getenv("AGENTICKET_DIR");
@@ -7506,6 +7591,230 @@ static int cmd_push(int argc, char **argv) {
     return ok ? 0 : 1;
 }
 
+/* The same ID with two different histories needs review. Compare the
+ * parsed append-only log, including when a body contains a Log heading. */
+static bool sync_extends(const char *id, const char *local, const char *upstream) {
+    Ticket a, b;
+    ticket_init(&a);
+    ticket_init(&b);
+    bool ok = parse_ticket_content(local, id, true, &a) && parse_ticket_content(upstream, id, true, &b) &&
+              b.log.len && a.log.len > b.log.len && !memcmp(a.log.data, b.log.data, b.log.len);
+    ticket_free(&a);
+    ticket_free(&b);
+    return ok;
+}
+
+/* Keep published ticket snapshots out of the way of the fast-forward. A
+ * worker can have published the file, then changed it again (e.g. a lease).
+ * Set only the overlapping entries of the private index to the incoming
+ * blobs. Git's two-tree merge then leaves those working files in place.
+ * Clean records and new upstream files are checked out normally. */
+static bool sync_snapshots(const char *root, const char *head, const char *tip) {
+    StrBuf dirty = {0}, changed = {0}, keep = {0};
+    bool ok = !sw_run_io(root, SW_ARGS("git", "ls-files", "-z", "--modified", "--others",
+                                        "--exclude-standard", "--", ".tickets", "TICKETS.md"), &dirty, true) &&
+              !sw_run_io(root, SW_ARGS("git", "diff", "-z", "--name-only", "--no-renames", head, tip,
+                                        "--", ".tickets", "TICKETS.md"), &changed, true);
+    for (size_t i = 0; ok && i < changed.len;) {
+        const char *path = changed.data + i;
+        i += strlen(path) + 1;
+        if (!strcmp(path, ".tickets/.lock") || !strcmp(path, ".tickets")) {
+            ok = false;
+            break;
+        }
+        bool overview = !strcmp(path, "TICKETS.md");
+        size_t len = strlen(path);
+        const char *id = NULL;
+        if (!overview) {
+            if (len <= 12 || strncmp(path, ".tickets/", 9) || strcmp(path + len - 3, ".md")) continue;
+            id = sw_fmt("%.*s", (int)len - 12, path + 9);
+            if (!is_valid_id(id)) continue;
+        }
+        bool modified = false;
+        for (size_t j = 0; j < dirty.len; j += strlen(dirty.data + j) + 1)
+            if (!strcmp(path, dirty.data + j)) { modified = true; break; }
+        if (!modified) {
+            /* Even a clean, committed claim can still be live. */
+            if (id) {
+                Ticket t;
+                if (load_ticket_file(sw_fmt("%s/.tickets", root), id, false, &t) && t.status == STATUS_IN_PROGRESS)
+                    ok = false;
+                ticket_free(&t);
+            }
+            continue;
+        }
+        struct stat st;
+        const char *file = sw_fmt("%s/%s", root, path);
+        if (lstat(file, &st) || !S_ISREG(st.st_mode)) { ok = false; break; }
+        const char *entry = sw_capture(root, SW_ARGS("git", "ls-tree", tip, "--", path), true);
+        if (!entry || strncmp(entry, "100644 blob ", 12)) { ok = false; break; }
+        if (!overview) {
+            /* A different history for the same ID needs human review. */
+            StrBuf local = {0}, remote = {0};
+            ok = read_entire_file(file, &local) && local.len &&
+                 !sw_run_io(root, SW_ARGS("git", "show", sw_fmt("%s:%s", tip, path)), &remote, true) && remote.len;
+            if (ok && (local.len != remote.len || memcmp(local.data, remote.data, local.len)))
+                ok = sync_extends(id, local.data, remote.data);
+            sb_free(&local);
+            sb_free(&remote);
+        }
+        sb_append_mem(&keep, path, len + 1);
+    }
+    if (ok && keep.len)
+        ok = !sw_run_input(root, SW_ARGS("git", "restore", "--staged", sw_fmt("--source=%s", tip),
+                                         "--pathspec-from-file=-", "--pathspec-file-nul"), &keep, NULL, true);
+    sb_free(&keep);
+    sb_free(&changed);
+    sb_free(&dirty);
+    return ok;
+}
+
+static bool sync_same_branch(const char *root, const char *branch, const char *head) {
+    return sw_matches(sw_capture(root, SW_ARGS("git", "branch", "--show-current"), true), branch) &&
+           sw_matches(sw_capture(root, SW_ARGS("git", "rev-parse", "--verify", "HEAD"), true), head);
+}
+
+/* Serialize against pushes, ticket writers and other Git index writers, in
+ * that order. Never expose the temporary ticket entries on a refused merge. */
+static const char *sync_advance(const char *root, const char *branch, const char *head, const char *tip) {
+    if (getenv("GIT_INDEX_FILE")) return "custom Git index";
+    const char *dir = sw_capture(root, SW_ARGS("git", "rev-parse", "--absolute-git-dir"), true);
+    if (!dir || !*dir) return "missing Git directory";
+    const char *busy[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
+                          "rebase-merge", "sequencer", "BISECT_LOG", "index.lock", NULL};
+    for (int i = 0; busy[i]; i++)
+        if (!access(sw_fmt("%s/%s", dir, busy[i]), F_OK)) return "Git operation in progress";
+    const char *store = sw_fmt("%s/.tickets", root);
+    struct stat st;
+    int fd = -1;
+    bool primary = !strcmp(dir, sw_fmt("%s/.git", root));
+    if (primary && !lstat(store, &st)) {
+        if (!S_ISDIR(st.st_mode) || (fd = store_lock(store, false)) < 0) return "ticket store busy";
+    } else if (primary && errno != ENOENT) return "cannot check ticket store";
+    const char *index = sw_fmt("%s/index", dir), *lock = sw_fmt("%s.lock", index);
+    const char *reason = "cannot lock Git index";
+    /* Keep an interrupt from stranding the new index between Git's
+     * fast-forward and rename. Keep the network fetch outside this window. */
+    sigset_t mask, old;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGHUP);
+    sigprocmask(SIG_BLOCK, &mask, &old);
+    int tmp = open(lock, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (tmp >= 0) {
+        StrBuf data = {0};
+        bool copied = read_entire_file(index, &data) && data.len && sw_transfer(tmp, data.data, data.len, true);
+        sb_free(&data);
+        if (close(tmp)) copied = false;
+        bool advanced = false;
+        if (copied && !setenv("GIT_INDEX_FILE", lock, 1)) {
+            if (!sync_same_branch(root, branch, head)) reason = "checkout changed";
+            else if (sw_run_io(root, SW_ARGS("git", "diff", "--cached", "--quiet", head, "--"), NULL, true))
+                reason = "staged changes";
+            else if (primary && !sync_snapshots(root, head, tip)) reason = "ticket changes need review";
+            else {
+                int rc = sw_run_io(root, SW_ARGS("git", "merge", "--ff-only", "--no-autostash",
+                                   "--no-overwrite-ignore", "--no-stat", "--no-edit", "--no-squash", tip), NULL, true);
+                reason = "Git refused fast-forward (check local changes)";
+                if (sync_same_branch(root, branch, tip)) {
+                    reason = rc ? "check Git merge result" : NULL;
+                    advanced = true;
+                    if (rename(lock, index)) reason = "HEAD advanced but index install failed, inspect index.lock";
+                }
+            }
+            unsetenv("GIT_INDEX_FILE");
+        }
+        if (!advanced) unlink(lock);
+    }
+    release_lock(fd);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    return reason;
+}
+
+/* Resolve the launch branch, never a hard-coded origin/main or the branch
+ * checked out in a different worktree. Every dispatch batch gets one SHA. */
+static SyncResult sync_resolve(const char *root, const char *branch, bool advance) {
+    const char *head = sw_capture(root, SW_ARGS("git", "rev-parse", "--verify", "HEAD^{commit}"), true);
+    if (!head || !sync_same_branch(root, branch, head))
+        return (SyncResult){.status = "launch branch changed or has no commit"};
+    const char *remote = sw_capture(root, SW_ARGS("git", "config", "--get", sw_fmt("branch.%s.remote", branch)), true);
+    const char *merge = sw_capture(root, SW_ARGS("git", "config", "--get", sw_fmt("branch.%s.merge", branch)), true);
+    if (!*branch || (!remote && !merge))
+        return (SyncResult){.base = head, .status = sw_fmt("local %.10s (no upstream)", head)};
+    if (!remote || !*remote || *remote == '-' || !merge || strncmp(merge, "refs/heads/", 11) ||
+        sw_run_io(root, SW_ARGS("git", "check-ref-format", merge), NULL, true))
+        return (SyncResult){.status = "invalid upstream configuration"};
+    const char *target = sw_fmt("%s/%s", remote, merge + 11);
+    Pusher u = {.cwd = root};
+    if (!push_lock(&u, 10)) return (SyncResult){.status = "repository push lock busy"};
+    /* Another supervisor may have advanced the same checkout while we waited. */
+    head = sw_capture(root, SW_ARGS("git", "rev-parse", "--verify", "HEAD^{commit}"), true);
+    Publish p = {.root = root, .remote = remote, .branch = merge + 11, .target = target, .quiet = true};
+    const char *tip = !strcmp(remote, ".") ?
+        PUB_PROBE(&p, "rev-parse", "--verify", sw_fmt("%s^{commit}", merge)) : pub_fetch(&p);
+    SyncResult r = {.tip = tip};
+    if (!sync_same_branch(root, branch, head)) {
+        r.status = "launch checkout changed during fetch";
+    } else if (!tip) {
+        r.status = sw_fmt("fetch failed for %s", target);
+        if (!PUB_PROBE(&p, "rev-parse", "--verify", "@{upstream}")) r.offline_base = head;
+    } else if (!strcmp(head, tip)) {
+        r.base = tip;
+        r.status = sw_fmt("in sync with %s %.10s", target, tip);
+    } else if (push_ancestor(&u, head, tip)) {
+        r.base = tip;
+        const char *reason = advance ? sync_advance(root, branch, head, tip) : "base only";
+        r.held = reason && advance;
+        r.status = reason ? sw_fmt("behind %s %.10s (%s)", target, tip, reason)
+                          : sw_fmt("advanced to %s %.10s", target, tip);
+        if (!sync_same_branch(root, branch, reason ? head : tip)) {
+            r.base = NULL;
+            r.status = sw_fmt("check checkout after fast-forward (%s)", reason ? reason : "branch moved");
+        }
+    } else if (push_ancestor(&u, tip, head)) {
+        r.base = head;
+        r.status = sw_fmt("local %.10s ahead of %s", head, target);
+    } else {
+        r.status = sw_fmt("diverged from %s %.10s", target, tip);
+    }
+    push_unlock(&u);
+    return r;
+}
+
+static int cmd_sync(int argc, char **argv) {
+    bool base_only = false, json = false;
+    const char *usage = "usage: agenticket sync [--base-only] [--json]";
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("%s\n\nFetch the current branch's upstream and fast-forward when safe.\n"
+                   "--base-only prints the integration commit without updating the checkout.\n", usage);
+            return 0;
+        }
+        if (!strcmp(argv[i], "--json")) json = true;
+        else if (!strcmp(argv[i], "--base-only")) base_only = true;
+        else { print_error(json, usage); return 2; }
+    }
+    const char *root = sw_capture(NULL, SW_ARGS("git", "rev-parse", "--show-toplevel"), true);
+    const char *branch = root ? sw_capture(root, SW_ARGS("git", "branch", "--show-current"), true) : NULL;
+    if (!branch) { print_error(json, "no Git checkout"); return 1; }
+    SyncResult r = sync_resolve(root, branch, !base_only);
+    bool ok = r.base && !r.held;
+    if (json) {
+        StrBuf out = {0};
+        sb_append(&out, ok ? "{\"ok\":true" : "{\"ok\":false");
+        pub_json_field(&out, "branch", branch);
+        pub_json_field(&out, "base", r.base);
+        pub_json_field(&out, "tip", r.tip);
+        pub_json_field(&out, ok ? "status" : "error", r.status);
+        sb_append(&out, "}\n");
+        fputs(out.data, ok ? stdout : stderr);
+        sb_free(&out);
+    } else if (base_only && ok) puts(r.base);
+    else fprintf(ok ? stdout : stderr, "%s: %s\n", *branch ? branch : "HEAD", r.status);
+    return ok ? 0 : 1;
+}
+
 /* ============================================================================
  * Main Entry Point
  * ============================================================================ */
@@ -7538,6 +7847,11 @@ static int run_cli(int argc, char **argv) {
     int sub_argc    = argc - i - 1;
     char **sub_argv = argv + i + 1;
 
+    if (strcmp(cmd, "sync") == 0) {
+        int rc = cmd_sync(sub_argc, sub_argv);
+        sw_clear(NULL);
+        return rc;
+    }
     if (strcmp(cmd, "swarm") == 0) {
         int rc = cmd_swarm(argv[0], opt_dir, sub_argc, sub_argv);
         sw_clear(NULL);

@@ -62,6 +62,14 @@ if args == ["models"]:
     sys.exit(0)
 assignment, _, guidance = prompt.partition("\n")
 tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", assignment)[1]
+base = os.environ["AGENTICKET_BASE"]
+assert re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
+tree = Path(os.environ["AGENTICKET_WORKTREE"])
+assert tree.is_absolute() and tree.parent.parent.name == ".worktrees" and tree.name.startswith(tid + "-")
+if Path(sys.argv[0]).name != "launcher":
+    instruction, _, guidance = guidance.partition("\n")
+    assert base in instruction and "AGENTICKET_BASE" in instruction
+    assert "AGENTICKET_WORKTREE" in instruction and "fully pushed" in instruction
 full = any(flag in args for flag in ("--dangerously-skip-permissions",
            "--dangerously-bypass-approvals-and-sandbox", "--approve", "--auto-approve"))
 if full:
@@ -767,6 +775,7 @@ def test_live_dashboard(base):
         raise AssertionError(data[-2000:])
     try:
         view = frame("Running  1/2", "Haiku 5.5", "Waiting", "Queue  1", "Blocked")
+        assert "no upstream" in view
         assert "external-worker" not in view and "External assignment" not in view
         rows = view.split("could not open log window")[0]
         assert local not in rows and queued not in rows and "0 failed" not in view

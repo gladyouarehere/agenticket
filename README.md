@@ -31,7 +31,7 @@ tk-f78ab9  open        low      task        Add a dark theme
 
 Run each agent in its own terminal with its own linked worktree for implementation. Use another terminal for `agenticket list` while they work.
 
-Commit `.tickets/` and `TICKETS.md` with your code and push them to GitHub.
+Use `agenticket publish <id> --push` to share a ticket without committing other workers’ pending edits.
 
 ## Run a swarm
 
@@ -71,6 +71,23 @@ swarm: codex model '6.2-sol' not found.
 Workers waiting for a rate limit to reset keep their slots, even if the terminal shows them as idle or needing attention. The swarm renews each original claim during the wait. For a handoff, record the blocker, release the ticket and exit the worker session. Releasing makes the ticket available to others, but the live session still counts toward this swarm's limit until it exits or the ticket closes.
 
 On the dashboard, **Running** counts occupied slots. **Waiting** marks a live worker whose ticket is open. **Finishing** means the ticket is done or cancelled and its slot is free. The time beside the title is the age of the assignment. In Herdr and Herdr Desktop, a finishing tab stays open for follow-ups until it has been idle for 10 minutes. After 30 minutes the supervisor leaves any remaining finishing tab open.
+
+### Keeping the checkout current
+
+The supervisor fetches the launch branch’s configured upstream at startup, before each batch of assignments and when a worker exits. It also checks for local tracking ref changes from workers that publish while their tabs remain open. The dashboard and plain logs show the selected commit and checkout status.
+
+Every worker receives the integration commit in `AGENTICKET_BASE` and a unique suggested path under `~/.worktrees/<project>/` in `AGENTICKET_WORKTREE`. Built-in harnesses get instructions to [create a linked worktree](skill/agenticket/SKILL.md#use-one-git-worktree-per-working-agent-not-per-ticket) there and remove it once it is clean, published and unused. The worker owns cleanup. When a worker registers a fresh worktree, agenticket checks that its branch contains the assigned commit. A handoff keeps its existing branch.
+
+The supervisor fast-forwards the launch checkout under the repository push lock. In the main checkout it also takes the ticket lock and uses a private Git index to preserve published records and newer local log entries, including live leases. Staged changes, conflicting local edits or incompatible ticket histories can leave the checkout behind. Workers can still start from the fetched commit. A local branch ahead of upstream keeps its commits. Divergence or failure to fetch an established upstream pauses assignments and retries after 30 seconds. A finite `--once` run reports a failure. Detached checkouts and branches with no upstream use local HEAD. For offline projects with no tracking ref, the swarm warns if a first fetch fails and uses the local commit.
+
+For manual work, run either command from the integration checkout.
+
+```sh
+agenticket sync --json      # Fetch and fast-forward when safe
+agenticket sync --base-only # Print the selected commit without changing checkout files
+```
+
+The JSON result includes `branch`, `base`, upstream `tip` and `status` or `error`. If Git cannot advance the checkout, `sync` returns nonzero and includes the usable base when available. It never rebases local commits or stashes edits. Independent `push` and `publish` commands still leave checkouts alone.
 
 Inspired by [@kmt-anatolijw](https://github.com/kmt-anatolijw).
 
