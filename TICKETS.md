@@ -20,6 +20,7 @@ No active tickets.
 | [tk-165015](.tickets/tk-165015.md) | done | high | improvement | Give ticket authors a way to check prerequisites and specify implementation steps before dispatch |  |
 | [tk-44ecbd](.tickets/tk-44ecbd.md) | done | high | bug | Run full-access swarm workers unattended across supported harnesses |  |
 | [tk-b13a53](.tickets/tk-b13a53.md) | done | high | bug | Keep swarm slots reserved for workers that can resume after releasing a ticket |  |
+| [tk-5b998d](.tickets/tk-5b998d.md) | done | high | bug | Start swarm work from the fetched integration tip and safely advance the launch checkout |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
