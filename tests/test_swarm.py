@@ -60,12 +60,45 @@ if args == ["--list-models"]:
 if args == ["models"]:
     print("gemini\tGemini")
     sys.exit(0)
-if Path(sys.argv[0]).name == "claude" and "EXPECTED_PROFILE" in os.environ:
-    directory = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ["HOME"]
-    assert directory == os.environ["EXPECTED_PROFILE"]
-    config = json.loads((Path(directory) / ".claude.json").read_text())
-    assert config["projects"][os.environ["EXPECTED_PROJECT"]]["hasTrustDialogAccepted"]
-tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", prompt)[1]
+assignment, _, guidance = prompt.partition("\n")
+tid = re.fullmatch(r"Work on ticket (tk-[a-f0-9]+)\.", assignment)[1]
+full = any(flag in args for flag in ("--dangerously-skip-permissions",
+           "--dangerously-bypass-approvals-and-sandbox", "--approve", "--auto-approve"))
+if full:
+    assert guidance.count("unattended") == 1
+    assert "Decide routine questions yourself" in guidance and "Default to yes" in guidance
+else:
+    assert not guidance
+if Path(sys.argv[0]).name == "claude" and os.isatty(0):
+    directory = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    account = directory / ".claude.json"
+    assert directory.stat().st_mode & 0o777 == 0o700 and account.stat().st_mode & 0o777 == 0o600
+    config = json.loads(account.read_text())
+    assert config["projects"][str(Path(os.environ["AGENTICKET_DIR"]).parent)]["hasTrustDialogAccepted"]
+    if "EXPECTED_PROFILE" in os.environ:
+        profile = Path(os.environ["EXPECTED_PROFILE"])
+        assert directory != profile and (directory / "projects").samefile(profile / "projects")
+    if full:
+        assert config["hasCompletedOnboarding"] and config["lspRecommendationDisabled"]
+        settings = json.loads(args[args.index("--settings") + 1])
+        assert settings["skipDangerousModePermissionPrompt"] and settings["enableAllProjectMcpServers"]
+        assert settings["permissions"]["denyInsteadOfPrompting"]
+    else:
+        assert "lspRecommendationDisabled" not in config and "--settings" not in args
+    if "PANE_PROFILES" in os.environ:
+        assert config["account"] == "preserved"
+        assert (directory / "skills" / "sample").read_text() == "original"
+        assert (directory / ".credentials.json").is_symlink()
+        assert (directory / "settings.json").read_text() == '{"theme":"dark"}'
+        (directory / "settings.json").write_text('{"theme":"light"}')
+        plugin = Path(args[args.index("--plugin-dir") + 1])
+        assert plugin.parent == directory and [f.name for f in plugin.iterdir()] == [".lsp.json"]
+        servers = json.loads((plugin / ".lsp.json").read_text())
+        assert servers["rust-analyzer"] == {"command": str(Path(os.environ["EVENTS"]).parent / "rust-analyzer"),
+                                            "extensionToLanguage": {".rs": "rust"}}
+        assert servers["ruby-lsp"]["extensionToLanguage"][".rb"] == "ruby"
+        with Path(os.environ["PANE_PROFILES"]).open("a") as log:
+            print(directory, file=log)
 cli = os.environ["AGENTICKET_CLI"]
 token = os.environ["AGENTICKET_CLAIM_TOKEN"]
 assert token not in prompt
@@ -221,10 +254,13 @@ def test_full_access(base):
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
         ("codex", ["exec", "--dangerously-bypass-approvals-and-sandbox"]),
-        ("claude", ["-p", "--model", "sonnet", "--effort", "high", "--dangerously-skip-permissions"]),
+        ("claude", ["-p", "--model", "sonnet", "--effort", "high", "--settings",
+                    '{"skipDangerousModePermissionPrompt":true,"enableAllProjectMcpServers":true,'
+                    '"permissions":{"denyInsteadOfPrompting":true}}',
+                    "--dangerously-skip-permissions"]),
         ("agy", ["--model", "gemini", "--dangerously-skip-permissions", "-p"]),
         ("omp", ["-p", "--model", "provider/m2", "--auto-approve"]),
-        ("pi", ["-p"]),
+        ("pi", ["-p", "--approve"]),
         ("launcher", []),
     ])
     ticket(repo, "explicit full access")
@@ -452,7 +488,7 @@ def test_native_sessions(base):
     assert {name: args for name, (args, _) in starts.items()} == {
         "claude": ["--model", "haiku"], "omp": ["--model", "provider/m4"], "pi": []}
     profile = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".claude.json"
-    assert json.loads(profile.read_text())["projects"][str(repo)]["hasTrustDialogAccepted"] is True
+    assert not profile.exists()
     for i, tid in enumerate(ids):
         assert show(repo, tid)["status"] == "done"
         assert (worker_tree(tid) / f"interactive {i}").read_text() == "Use the revised title"
@@ -468,16 +504,26 @@ def test_native_sessions(base):
 
 def test_native_full_access(base):
     repo = repo_at(base, "native full access")
-    for i in range(2):
+    for i in range(5):
         ticket(repo, f"native full {i}")
     env = dict(os.environ, TMUX_PANE="%1")
-    args = [BIN, "swarm", "2", "--supervise", "tmux", "--once", "--codex", "local", "--claude", "haiku"]
+    args = [BIN, "swarm", "5", "--supervise", "tmux", "--once", "--codex", "local", "--claude", "haiku",
+            "--omp", "--pi", "--agy"]
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
     assert p.returncode == 0, p.stderr
     starts = {name: args for kind, _, name, args, _, _ in events() if kind == "start"}
-    assert starts["codex"][2:] == \
-        ["--model", "local", "--dangerously-bypass-approvals-and-sandbox"]
-    assert starts["claude"] == ["--model", "haiku", "--dangerously-skip-permissions"]
+    assert starts["codex"][2:] == [
+        "--model", "local", "-c", "notice.hide_full_access_warning=true",
+        "-c", "notice.hide_rate_limit_model_nudge=true", "-c", "check_for_update_on_startup=false",
+        "-c", "features.default_mode_request_user_input=false", "--dangerously-bypass-approvals-and-sandbox"]
+    assert starts["claude"][0] == "--settings"
+    assert starts["claude"][-3:] == ["--model", "haiku", "--dangerously-skip-permissions"]
+    assert starts["pi"] == ["--approve"]
+    assert starts["agy"][2:] == ["--dangerously-skip-permissions", "-i"]
+    assert starts["omp"][::2] == ["--config", "--auto-approve"]
+    overlay = Path(starts["omp"][1])
+    assert overlay.parent.parent == base
+    assert overlay.read_text() == "startup:\n  setupWizard: false\n  checkUpdate: false\nask:\n  enabled: false\n"
 
 
 def test_claude_trust(base):
@@ -489,29 +535,41 @@ def test_claude_trust(base):
     path = profile_dir / ".claude.json"
     other = {"hasTrustDialogAccepted": False, "tools": ["one"]}
     project = {"state": 1, "hasTrustDialogAccepted": False}
-    seed = {"account": "preserved", "projects": {"/other": other, str(repo): project}}
+    seed = {"account": "preserved", "lspRecommendationDisabled": False,
+            "projects": {"/other": other, str(repo): project}}
     path.write_text(json.dumps(seed))
-    args = [BIN, "swarm", "5", "--supervise", "tmux", "--once", "--claude"]
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile_dir))
-    # Concurrent launches from linked worktrees update the main repo entry only.
-    children = [subprocess.Popen(args, cwd=linked, env=env, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.PIPE) for _ in range(5)]
-    for child in children:
-        _, err = child.communicate(timeout=10)
-        assert child.returncode == 0, err
-    seed["projects"][str(repo)]["hasTrustDialogAccepted"] = True
-    assert json.loads(path.read_text()) == seed and path.stat().st_mode & 0o777 == 0o600
-    before = path.stat().st_ino
-    subprocess.run(args, cwd=repo, env=env, capture_output=True, check=True)
-    assert path.stat().st_ino == before
+    (profile_dir / "skills").mkdir()
+    (profile_dir / "skills" / "sample").write_text("original")
+    (profile_dir / ".credentials.json").write_text("{}")
+    settings = profile_dir / "settings.json"
+    settings.write_text('{"theme":"dark"}')
+    for language in ("rust-analyzer", "ruby-lsp", "clangd", "gopls", "pyright-langserver",
+                     "typescript-language-server", "csharp-ls", "jdtls", "kotlin-lsp",
+                     "lua-language-server", "intelephense", "sourcekit-lsp"):
+        server = base / language
+        server.write_text("#!/bin/sh\nexit 1\n")
+        server.chmod(0o755)
+    profiles = base / "pane profiles"
+    args = [BIN, "swarm", "10", "--supervise", "tmux", "--once", "--claude", "opus:high"]
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile_dir), TMUX_PANE="%1")
+    ids = [ticket(repo, f"concurrent {i}") for i in range(10)]
+    p = subprocess.run(args, cwd=linked, env=dict(env, PANE_PROFILES=str(profiles)),
+                       capture_output=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    assert all(show(repo, tid)["status"] == "done" for tid in ids)
+    private = set(map(Path, profiles.read_text().splitlines()))
+    assert len(private) == 10
+    wait_for(lambda: not any(d.exists() for d in private), "temporary Claude profile leaked")
+    assert path.read_text() == json.dumps(seed) and settings.read_text() == '{"theme":"dark"}'
+    assert (profile_dir / ".credentials.json").read_text() == "{}"
     # Default profile when CLAUDE_CONFIG_DIR is unset, also on first launch.
     fresh = base / "first home"
     fresh.mkdir()
     implicit = dict(env, HOME=str(fresh))
     del implicit["CLAUDE_CONFIG_DIR"]
+    ticket(repo, "first launch")
     subprocess.run(args, cwd=repo, env=implicit, capture_output=True, check=True)
-    assert json.loads((fresh / ".claude.json").read_text()) == {
-        "projects": {str(repo): {"hasTrustDialogAccepted": True}}}
+    assert not (fresh / ".claude.json").exists() and not (fresh / ".claude/settings.json").exists()
     path.write_text("{truncated")
     tid = ticket(repo, "keep unclaimed")
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
@@ -591,7 +649,7 @@ else:
     home = base / "launch home"
     home.mkdir()
     env = dict(os.environ, DESKTOP_WINDOW=str(screen), HOME=str(home),
-               EXPECTED_PROJECT=str(repo), EXPECTED_PROFILE=str(home))
+               EXPECTED_PROFILE=str(home / ".claude"))
     env.pop("CLAUDE_CONFIG_DIR")
     args = [BIN, "swarm", "1", "--herdr-desktop", "--once", "--claude", "haiku"]
     p = subprocess.run(args, cwd=repo, env=dict(env, REJECT_SPACE="1"), capture_output=True, timeout=10)

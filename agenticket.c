@@ -4556,70 +4556,45 @@ static const char *sw_quoted(const char *s) {
     return sw_keep(out.data);
 }
 
-/* Splice just the trust leaf, keeping other project and account data verbatim. */
-static bool sw_claude_trust_json(const char *raw, const char *project, StrBuf *out) {
+/* Change one boolean, keeping all other Claude account data verbatim. */
+static bool sw_claude_enable(StrBuf *state, const char *const *keys, size_t depth) {
+    const char *raw = state->data;
+    StrBuf out = {0};
     JsonParser jp = {raw};
     if (!jp_skip_value(&jp, 0)) return false;
     jp_skip_ws(&jp);
     if (*jp.p) return false;
-    const char *keys[] = {"projects", project, "hasTrustDialogAccepted"};
     const char *obj = raw;
-    for (size_t i = 0; i < 3; i++) {
+    for (size_t i = 0; i < depth; i++) {
         obj += strspn(obj, " \t\r\n");
         if (*obj != '{') return false;
         const char *value = sw_member(obj, keys[i]);
         if (!value) {
             const char *rest = obj + 1 + strspn(obj + 1, " \t\r\n");
-            sb_append_mem(out, raw, (size_t)(rest - raw));
-            for (size_t n = i; n < 3; n++) {
-                sb_append_json_str(out, keys[n]);
-                sb_append(out, n == 2 ? ":true" : ":{");
+            sb_append_mem(&out, raw, (size_t)(rest - raw));
+            for (size_t n = i; n < depth; n++) {
+                sb_append_json_str(&out, keys[n]);
+                sb_append(&out, n + 1 == depth ? ":true" : ":{");
             }
-            for (size_t n = i; n < 2; n++) sb_append_char(out, '}');
-            if (*rest != '}') sb_append_char(out, ',');
-            sb_append(out, rest);
-            return true;
+            for (size_t n = i; n + 1 < depth; n++) sb_append_char(&out, '}');
+            if (*rest != '}') sb_append_char(&out, ',');
+            sb_append(&out, rest);
+            break;
         }
-        if (i == 2) {
+        if (i + 1 == depth) {
             if (!strncmp(value, "true", 4)) return true;
             if (strncmp(value, "false", 5)) return false;
-            sb_append_mem(out, raw, (size_t)(value - raw));
-            sb_append(out, "true");
-            sb_append(out, value + 5);
-            return true;
+            sb_append_mem(&out, raw, (size_t)(value - raw));
+            sb_append(&out, "true");
+            sb_append(&out, value + 5);
+            break;
         }
         obj = value;
     }
-    return false;
-}
-
-static bool sw_save_claude_trust(const char *path, const char *project) {
-    /* Claude uses an adjacent mkdir lock for its own account-file updates. */
-    const char *lock = sw_fmt("%s.lock", path);
-    for (int attempt = 0; mkdir(lock, 0700); attempt++) {
-        if (errno != EEXIST || attempt >= 100) { perror(lock); return false; }
-        sw_pause(50);
-    }
-    StrBuf raw = {0}, out = {0};
-    bool ok = false;
-    struct stat st;
-    const char *target = path;
-    if (lstat(path, &st) == 0) {
-        char *resolved = realpath(path, NULL);
-        if (!resolved) goto done;
-        target = sw_keep(resolved);
-        if (stat(target, &st) || !S_ISREG(st.st_mode) || !read_entire_file(target, &raw)) goto done;
-    } else if (errno == ENOENT) {
-        sb_append(&raw, "{}");
-    } else goto done;
-    if (raw.len && !memchr(raw.data, 0, raw.len) && sw_claude_trust_json(raw.data, project, &out))
-        ok = !out.len || write_file_atomic_mode(target, out.data, out.len, 0600);
-done:
-    sb_free(&out);
-    sb_free(&raw);
-    if (rmdir(lock)) { perror(lock); return false; }
-    if (!ok) fprintf(stderr, "swarm: could not safely update Claude workspace trust in %s\n", path);
-    return ok;
+    if (!out.len) return false;
+    sb_free(state);
+    *state = out;
+    return true;
 }
 
 static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
@@ -4654,17 +4629,121 @@ static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
     return true;
 }
 
-static bool sw_prepare_claude(Swarm *s) {
-    const char *home = getenv("HOME");
-    const char *profile = s->claude_dir ? s->claude_dir : sw_fmt("%s/.claude", home);
-    const char *path = sw_fmt("%s/.claude.json", s->claude_dir ? s->claude_dir : home);
+/* Workspace trust and LSP recommendations live in Claude's account state,
+ * outside --settings. Validate before claiming and take a fresh snapshot in
+ * each pane. Never write these decisions back to the caller's account. */
+static bool sw_claude_state(const char *root, const char *home, const char *dir, bool full, StrBuf *state) {
+    const char *profile = dir ? dir : sw_fmt("%s/.claude", home);
+    const char *path = sw_fmt("%s/.claude.json", dir ? dir : home);
     const char *legacy = sw_fmt("%s/.config.json", profile);
     struct stat st;
     if (!stat(legacy, &st) && S_ISREG(st.st_mode) && st.st_size > 0) path = legacy;
-    /* Linked checkouts share Claude's trust key with Git's main checkout.
-     * Porcelain -z preserves spaces, quotes and even newlines in its path. */
-    const char *list = SW_GIT(s->root, "worktree", "list", "--porcelain", "-z");
-    return list && !strncmp(list, "worktree ", 9) && sw_save_claude_trust(path, list + 9);
+    if (lstat(path, &st) == 0) {
+        if (stat(path, &st) || !S_ISREG(st.st_mode) || !read_entire_file(path, state)) return false;
+    } else if (errno == ENOENT) sb_append(state, "{}");
+    else return false;
+    /* Linked checkouts share the main checkout's trust key. */
+    const char *list = SW_GIT(root, "worktree", "list", "--porcelain", "-z");
+    return list && !strncmp(list, "worktree ", 9) && state->len && !memchr(state->data, 0, state->len) &&
+           sw_claude_enable(state, SW_ARGS("projects", list + 9, "hasTrustDialogAccepted"), 3) &&
+           (!full || (sw_claude_enable(state, SW_ARGS("lspRecommendationDisabled"), 1) &&
+                      sw_claude_enable(state, SW_ARGS("hasCompletedOnboarding"), 1)));
+}
+
+static bool sw_prepare_claude(Swarm *s) {
+    StrBuf state = {0};
+    bool ok = sw_claude_state(s->root, getenv("HOME"), s->claude_dir, !s->restricted, &state);
+    sb_free(&state);
+    if (!ok) fprintf(stderr, "swarm: could not prepare Claude workspace trust\n");
+    return ok;
+}
+
+/* A session plugin can expose installed language servers without changing
+ * enabledPlugins or installing anything into the user's account. Resolve
+ * programs against the launch PATH. Claude starts them on matching files.
+ * No marketplace download or executable arguments from a repo are needed. */
+static const char *sw_claude_lsp(const char *dir) {
+    static const struct {
+        const char *program, *arg, *extensions;
+    } servers[] = {
+        {"rust-analyzer", NULL, "{\".rs\":\"rust\"}"},
+        {"clangd", "--background-index",
+         "{\".c\":\"c\",\".h\":\"c\",\".cc\":\"cpp\",\".cpp\":\"cpp\",\".cxx\":\"cpp\","
+         "\".hpp\":\"cpp\",\".hxx\":\"cpp\",\".C\":\"cpp\",\".H\":\"cpp\",\".hh\":\"cpp\"}"},
+        {"gopls", NULL, "{\".go\":\"go\"}"},
+        {"pyright-langserver", "--stdio", "{\".py\":\"python\",\".pyi\":\"python\"}"},
+        {"typescript-language-server", "--stdio",
+         "{\".ts\":\"typescript\",\".tsx\":\"typescriptreact\",\".js\":\"javascript\",\".jsx\":\"javascriptreact\",\".mts\":\"typescript\","
+         "\".cts\":\"typescript\",\".mjs\":\"javascript\",\".cjs\":\"javascript\"}"},
+        {"csharp-ls", NULL, "{\".cs\":\"csharp\"}"},
+        {"jdtls", NULL, "{\".java\":\"java\"}"},
+        {"kotlin-lsp", "--stdio", "{\".kt\":\"kotlin\",\".kts\":\"kotlin\"}"},
+        {"lua-language-server", NULL, "{\".lua\":\"lua\"}"},
+        {"intelephense", "--stdio", "{\".php\":\"php\"}"},
+        {"ruby-lsp", NULL, "{\".rb\":\"ruby\",\".rake\":\"ruby\",\".gemspec\":\"ruby\",\".ru\":\"ruby\",\".erb\":\"erb\"}"},
+        {"sourcekit-lsp", NULL, "{\".swift\":\"swift\"}"},
+    };
+    StrBuf json = {0};
+    for (size_t i = 0; i < sizeof(servers)/sizeof(servers[0]); i++) {
+        const char *executable = sw_executable(servers[i].program);
+        if (!executable) continue;
+        sb_append_char(&json, json.len ? ',' : '{');
+        sb_append_json_str(&json, servers[i].program);
+        sb_append(&json, ":{\"command\":");
+        sb_append_json_str(&json, executable);
+        if (servers[i].arg) sb_append(&json, sw_fmt(",\"args\":[\"%s\"]", servers[i].arg));
+        sb_append(&json, ",\"extensionToLanguage\":");
+        sb_append(&json, servers[i].extensions);
+        sb_append_char(&json, '}');
+    }
+    if (!json.len) return NULL;
+    sb_append_char(&json, '}');
+    const char *plugin = sw_fmt("%s/agenticket-lsp", dir);
+    bool ok = !mkdir(plugin, 0700) && write_file_atomic_mode(sw_fmt("%s/.lsp.json", plugin), json.data, json.len, 0600);
+    sb_free(&json);
+    if (!ok) fprintf(stderr, "swarm: could not enable Claude language servers for this pane\n");
+    return ok ? plugin : NULL;
+}
+
+/* The pane owns this directory until the harness exits, even if its
+ * supervisor has already detached. Share the selected profile's credentials,
+ * skills and transcripts by reference. Keep account state and backups private. */
+static bool sw_claude_pane(const char *root, const char *home, const char *dir, bool full,
+                           const char *temporary, const char **plugin) {
+    StrBuf state = {0};
+    bool ok = sw_claude_state(root, home, dir, full, &state) &&
+              write_file_atomic_mode(sw_fmt("%s/.claude.json", temporary), state.data, state.len, 0600);
+    sb_free(&state);
+    if (!ok) return false;
+    const char *profile = dir ? dir : sw_fmt("%s/.claude", home);
+    mode_t mask = umask(077);
+    ok = ensure_dir(profile) && ensure_dir(sw_fmt("%s/projects", profile));
+    umask(mask);
+    if (!ok) return false;
+    DIR *d = opendir(profile);
+    if (!d) return false;
+    struct dirent *entry;
+    while ((entry = readdir(d))) {
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strncmp(name, ".claude.json", 12) ||
+            !strncmp(name, ".config.json", 12) || !strcmp(name, "backups") || !strcmp(name, "agenticket-lsp")) continue;
+        const char *from = sw_fmt("%s/%s", profile, name);
+        const char *to = sw_fmt("%s/%s", temporary, name);
+        if (!strcmp(name, "settings.json")) {
+            /* A choice made in the UI can also save a user preference. */
+            StrBuf settings = {0};
+            struct stat st;
+            ok = !stat(from, &st) && S_ISREG(st.st_mode) && read_entire_file(from, &settings) &&
+                 write_file_atomic_mode(to, settings.data, settings.len, 0600);
+            sb_free(&settings);
+        } else {
+            ok = symlink(from, to) == 0;
+        }
+        if (!ok) break;
+    }
+    closedir(d);
+    if (full && ok) *plugin = sw_claude_lsp(temporary);
+    return ok;
 }
 
 static TicketStatus sw_assignment_status(const Swarm *s, const Ticket *claimed) {
@@ -4705,11 +4784,24 @@ static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
 
 static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const char *const *args);
 
+static const char sw_claude_settings[] =
+    "{\"skipDangerousModePermissionPrompt\":true,\"enableAllProjectMcpServers\":true,"
+    "\"permissions\":{\"denyInsteadOfPrompting\":true}}";
+
+static const char *sw_unattended_prompt(const char *assignment) {
+    return sw_fmt("%s\nThis swarm is unattended. Follow the ticket and repository instructions. "
+                  "Decide routine questions yourself. Default to yes for relevant tools and setup "
+                  "within the ticket's scope. Use noninteractive commands. If you cannot proceed, "
+                  "record the blocker and release the ticket instead of waiting for a reply.", assignment);
+}
+
 static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     const char *prompt = sw_fmt("Work on ticket %s.", t->id);
-    const char *args[20] = {0};
+    const char *args[24] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
+    /* sw_claude_command consumes this profile prefix in the destination
+     * pane so it can also support supervisors launched by an older binary. */
     if (claude && s->claude_env[0]) {
         args[n++] = "env";
         for (size_t i = 0; s->claude_env[i]; i++) args[n++] = s->claude_env[i];
@@ -4738,12 +4830,36 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     /* Swarm workers run without approval prompts unless --no-full-access is
      * given. The bypass is passed to this worker process only; the user's
      * normal sessions keep their own settings. */
-    if (!s->restricted) {
-        const char *bypass = codex           ? "--dangerously-bypass-approvals-and-sandbox"
-                             : claude || agy ? "--dangerously-skip-permissions"
-                             : !strcmp(w->name, "omp") ? "--auto-approve"
-                                                       : NULL;
-        if (bypass) args[n++] = bypass;
+    if (!s->restricted && !strchr(w->name, '/')) {
+        /* Interactive Claude gets both the policy and guidance at pane startup. */
+        if (!claude || !s->supervise) prompt = sw_unattended_prompt(prompt);
+        if (claude && !s->supervise) {
+            args[n++] = "--settings";
+            args[n++] = sw_claude_settings;
+        } else if (codex && s->supervise) {
+            args[n++] = "-c";
+            args[n++] = "notice.hide_full_access_warning=true";
+            args[n++] = "-c";
+            args[n++] = "notice.hide_rate_limit_model_nudge=true";
+            args[n++] = "-c";
+            args[n++] = "check_for_update_on_startup=false";
+            args[n++] = "-c";
+            args[n++] = "features.default_mode_request_user_input=false";
+        } else if (!strcmp(w->name, "omp") && s->supervise) {
+            /* OMP reads per-run overlays from a file, even for one setting. */
+            static const char config[] = "startup:\n  setupWizard: false\n  checkUpdate: false\nask:\n  enabled: false\n";
+            const char *path = sw_fmt("%s/omp.yml", s->run_dir);
+            if (!write_file_atomic_mode(path, config, sizeof(config) - 1, 0600)) {
+                perror(path);
+                return 1;
+            }
+            args[n++] = "--config";
+            args[n++] = path;
+        }
+        if (codex) args[n++] = "--dangerously-bypass-approvals-and-sandbox";
+        else if (claude || agy) args[n++] = "--dangerously-skip-permissions";
+        else if (!strcmp(w->name, "omp")) args[n++] = "--auto-approve";
+        else if (!strcmp(w->name, "pi")) args[n++] = "--approve";
     }
     if (agy) args[n++] = s->supervise ? "-i" : "-p";
     args[n] = prompt;
@@ -5419,7 +5535,43 @@ static void sw_end_tree(pid_t harness, int *status) {
 static volatile sig_atomic_t sw_pane_stopped;
 static void sw_pane_stop(int sig) { sw_pane_stopped = sig; }
 
-static int sw_pane_worker(const char *path, const char *desktop_agent) {
+/* Only built-in Claude panes use the literal env prefix. Other harnesses
+ * (including custom launchers called claude) have an absolute executable.
+ * Accept the same packet from supervisors started before a CLI upgrade. */
+static bool sw_claude_command(const char *root, const char *const *args, const char **out, char **temporary) {
+    const char *dir = NULL, *home = NULL;
+    args++;
+    while (*args && **args != '/') {
+        if (!strncmp(*args, "CLAUDE_CONFIG_DIR=", 18)) dir = *args + 18;
+        if (!strncmp(*args, "HOME=", 5)) home = *args + 5;
+        args++;
+    }
+    if (!*args || strcmp(sw_basename(*args), "claude") || (!dir && !home)) return false;
+    size_t count = 0;
+    while (args[count]) count++;
+    bool full = count >= 3 && !strcmp(args[count - 2], "--dangerously-skip-permissions");
+    const char *plugin = NULL;
+    *temporary = mkdtemp(sw_fmt("/tmp/agenticket-claude-XXXXXX"));
+    if (!*temporary || !sw_claude_pane(root, home, dir, full, *temporary, &plugin)) return false;
+    if ((home && setenv("HOME", home, 1)) || setenv("CLAUDE_CONFIG_DIR", *temporary, 1) ||
+        setenv("OMARCHY_AGENT_CLAUDE_HOME", *temporary, 1)) return false;
+    *out++ = *args++;
+    if (full) {
+        /* Bypass alone still opens the disclaimer and exposes AskUserQuestion. */
+        *out++ = "--settings";
+        *out++ = sw_claude_settings;
+        if (plugin) {
+            *out++ = "--plugin-dir";
+            *out++ = plugin;
+        }
+    }
+    while (*args) *out++ = *args++;
+    if (full) out[-1] = sw_unattended_prompt(out[-1]);
+    *out = NULL;
+    return true;
+}
+
+static int sw_run_pane(const char *path, const char *desktop_agent, char **temporary) {
     if (!isatty(0) || !isatty(1) || !isatty(2)) {
         fprintf(stderr, "swarm: worker requires an interactive terminal\n");
         return 1;
@@ -5432,7 +5584,7 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
         length > (limit > 0 ? limit : 2097152L)) { close(fd); return 1; }
     char *packet = sw_keep(malloc(length));
     if (!sw_transfer(fd, packet, length, false) || packet[length-1]) { close(fd); return 1; }
-    const char *fields[28] = {0};
+    const char *fields[32] = {0};
     size_t n = 0;
     for (size_t pos = 0; pos < length; pos += strlen(packet + pos) + 1) {
         if (n + 1 == sizeof(fields)/sizeof(fields[0])) { close(fd); return 1; }
@@ -5450,6 +5602,23 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
             setenv("AGENTICKET_CLI", fields[5], 1)) { close(fd); return 1; }
         command = 6;
     }
+    struct sigaction action = {0};
+    action.sa_handler = sw_pane_stop;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGHUP, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    signal(SIGCHLD, SIG_DFL); /* An inherited SIG_IGN would discard the exit status. */
+    const char *claude[sizeof(fields) / sizeof(fields[0]) + 4];
+    const char *const *args = fields + command;
+    if (!strcmp(args[0], "env")) {
+        if (!sw_claude_command(fields[2], args, claude, temporary)) {
+            fprintf(stderr, "swarm: could not prepare private Claude session\n");
+            close(fd);
+            return 1;
+        }
+        args = claude;
+    }
+    if (sw_pane_stopped) { close(fd); return 1; }
     if (desktop_agent) {
         /* Publish initial sidebar state. The harness can report its own next state. */
         if (strspn(desktop_agent, "abcdefghijklmnopqrstuvwxyz") != strlen(desktop_agent)) desktop_agent = "worker";
@@ -5457,12 +5626,6 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
         fflush(stdout);
     }
 
-    struct sigaction action = {0};
-    action.sa_handler = sw_pane_stop;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGHUP, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
-    signal(SIGCHLD, SIG_DFL); /* An inherited SIG_IGN would discard the exit status. */
 #ifdef __linux__
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1);
 #endif
@@ -5476,7 +5639,7 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
         signal(SIGTTOU, SIG_IGN);
         if (setpgid(0, 0) || tcsetpgrp(STDIN_FILENO, getpid())) { perror("swarm foreground"); _exit(1); }
         signal(SIGTTOU, SIG_DFL);
-        sw_exec(fields[2], fields + command);
+        sw_exec(fields[2], args);
     }
     if (pid < 0) { close(fd); return 1; }
     (void)setpgid(pid, pid);
@@ -5512,6 +5675,14 @@ static int sw_pane_worker(const char *path, const char *desktop_agent) {
     return result == '0' ? 0 : 1;
 }
 
+
+static int sw_pane_worker(const char *path, const char *desktop_agent) {
+    char *temporary = NULL;
+    int result = sw_run_pane(path, desktop_agent, &temporary);
+    if (temporary && SW_RUN(NULL, "/bin/rm", "-rf", "--", temporary))
+        fprintf(stderr, "swarm: could not remove private Claude session %s\n", temporary);
+    return result;
+}
 
 static const char *sw_space_name(const Swarm *s, const char *run_id) {
     StrBuf label = {0};
@@ -6155,9 +6326,10 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
                  "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
-                 "Workers start without approval prompts or sandbox (Codex, Claude, Antigravity,\n"
-                 "OMP), so they can test, commit and push on their own. --no-full-access keeps\n"
-                 "each harness's configured approval policy instead.");
+                 "Built-in workers run unattended with full access by default. Use trusted\n"
+                 "checkouts only. Claude can start project MCP servers and installed language\n"
+                 "servers. --no-full-access keeps each harness's configured approval policy.\n"
+                 "Custom launchers manage their own permissions.");
             return 0;
         }
     Swarm s = {0};

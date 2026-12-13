@@ -45,19 +45,22 @@ agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 
 If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
 
-Each worker runs with your user account's full rights. Add `--no-full-access` to keep each harness's configured approval policy for the workers instead.
+Built-in workers run unattended with your account's full rights. Use a checkout you trust. Workers decide routine questions themselves and default to yes for setup within the ticket's scope. A blocked worker should record the reason and release its ticket. Use `--no-full-access` to keep the harness's configured approval policy and omit these instructions.
 
 ```sh
 agenticket swarm 3 --codex gpt-6.2-sol:high --no-full-access
 ```
 
-| Harness | Flag passed to each worker |
+| Harness | Default swarm behavior |
 |---|---|
-| Codex | `--dangerously-bypass-approvals-and-sandbox` |
-| Claude Code | `--dangerously-skip-permissions` |
-| Antigravity | `--dangerously-skip-permissions` |
-| OMP | `--auto-approve` |
-| Pi, `--worker` | none |
+| Codex | `--dangerously-bypass-approvals-and-sandbox`. Interactive workers skip the full-access warning, update check and rate-limit model suggestion. |
+| Claude Code | `--dangerously-skip-permissions` with the startup acknowledgment, project MCP server approval and unattended tool policy in `--settings`. |
+| Antigravity | `--dangerously-skip-permissions` and session trust for the interactive checkout. |
+| OMP | `--auto-approve`. Interactive workers skip first-run setup, update checks and the ask tool. |
+| Pi | `--approve` trusts project files for this run. |
+| Custom `--worker` | The launcher controls approvals and receives the original ticket prompt. |
+
+Claude tabs use a private copy of account state for workspace trust and startup choices. They reuse your sign-in, skills and project transcripts. Full-access tabs enable supported language servers already on `PATH`, including `rust-analyzer`, without an install dialog or a global plugin installation. The pane removes its temporary state when it exits. Sign in to each harness before launching. Managed restrictions still apply.
 
 ```console
 $ agenticket swarm 3 --codex 6.2-sol:high
@@ -65,7 +68,7 @@ swarm: codex model '6.2-sol' not found.
        Did you mean --codex gpt-6.2-sol:high?
 ```
 
-In Herdr (`--herdr`, the default), a worker session closes on its own after its ticket leaves `in_progress`.
+In Herdr and Herdr Desktop, **Running** counts active assignments. **Finishing** means the ticket left `in_progress` and freed its slot. The tab stays open for follow-ups until it has been idle for 10 minutes. The time beside the title is the age of the assignment. After 30 minutes the supervisor leaves any remaining tab open.
 
 Inspired by [@kmt-anatolijw](https://github.com/kmt-anatolijw).
 
