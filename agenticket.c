@@ -582,6 +582,11 @@ static bool ticket_has_tag(const Ticket *t, const char *tag) {
     return false;
 }
 
+/* Only this explicit type is executable work. A bug may mention or add tests. */
+static bool test_ticket(const Ticket *t) {
+    return !strcmp(t->type, "test");
+}
+
 static void ticket_clear_claim(Ticket *t) {
     t->claimed_by[0]   = '\0';
     t->claimed_host[0] = '\0';
@@ -2304,7 +2309,7 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: agenticket add --title TITLE [--type bug|improvement|idea|task]\n"
+            printf("Usage: agenticket add --title TITLE [--type bug|improvement|idea|task|test]\n"
                    "                      [--priority low|medium|high|critical] [--body TEXT|-]\n"
                    "                      --depends-on ID[,ID...] (use --depends-on '' for none)\n"
                    "                      [--tag TAG]... [--by ACTOR] [--model MODEL] [--from-json] [--json]\n");
@@ -2660,7 +2665,7 @@ static int cmd_list(const char *opt_dir, int argc, char **argv) {
         if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
         if (filter_claimed_by && strcmp(t->claimed_by, filter_claimed_by) != 0) continue;
         if (only_available || as_json) resolve_dependencies(dir, t, now, list, count);
-        if (only_available && !ticket_is_available(t)) continue;
+        if (only_available && (!ticket_is_available(t) || (!filter_type && test_ticket(t)))) continue;
 
         if (as_json) {
             if (shown) sb_append_char(&out, ',');
@@ -2750,7 +2755,7 @@ static int cmd_show(const char *opt_dir, int argc, char **argv, bool deps_only) 
     return 0;
 }
 
-static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed) {
+static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed, bool test_worker) {
     const char *id          = NULL;
     bool pick_next          = false;
     const char *by_arg      = NULL;
@@ -2768,7 +2773,8 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: agenticket claim [<id> | --next] [--by ACTOR] [--ttl 30m] [--pid PID]\n"
                    "                        [--type TYPE] [--priority PRIO] [--tag TAG]\n"
-                   "                        [--max-in-progress N] [--force] [--json]\n");
+                   "                        [--max-in-progress N] [--force] [--json]\n"
+                   "For a test worker use claim --next --type test. Default --next skips test tickets.\n");
             return 0;
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opt_dir = argv[++i];
@@ -2896,6 +2902,7 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed
             Ticket *t = &list[i];
             if (ticket_effective_status(t) != STATUS_OPEN) continue;
             if (filter_type && strcmp(t->type, filter_type) != 0) continue;
+            if (!filter_type && test_ticket(t)) continue;
             if (has_prio_filter && t->priority != filter_prio) continue;
             if (filter_tag && !ticket_has_tag(t, filter_tag)) continue;
             resolve_dependencies(dir, t, now, list, count);
@@ -2931,6 +2938,13 @@ static int cmd_claim(const char *opt_dir, int argc, char **argv, Ticket *claimed
             ticket_free(&chosen);
             print_error(as_json, "ticket not found");
             return 1;
+        }
+        /* A ticket can be reclassified between the supervisor scan and
+         * this locked read. Never give it to the wrong worker. */
+        if (claimed && test_ticket(&chosen) != test_worker) {
+            release_lock(lock_fd);
+            ticket_free(&chosen);
+            return 2;
         }
         ticket_eval_lease(&chosen, now, local_host);
         resolve_dependencies(dir, &chosen, now, NULL, 0);
@@ -3326,14 +3340,36 @@ typedef enum {
 } TransitionKind;
 
 /* Resolve against the shared store even from a sparse linked worktree. */
-static bool completion_required(const char *dir) {
+static bool project_marker(const char *dir, const char *name) {
     char marker[MAX_PATH_BUF];
-    int n = snprintf(marker, sizeof(marker), "%s/../.agenticket-require-completion", dir);
+    int n = snprintf(marker, sizeof(marker), "%s/../%s", dir, name);
     return n > 0 && (size_t)n < sizeof(marker) && path_exists(marker);
+}
+
+static bool completion_required(const char *dir) {
+    return project_marker(dir, ".agenticket-require-completion");
+}
+
+static bool defer_tests(const char *dir) {
+    return project_marker(dir, ".agenticket-defer-tests");
 }
 
 static bool has_text(const char *s) {
     return s && s[strspn(s, " \t\r\n\v\f")];
+}
+
+/* Caller holds the store lock. A handoff is pending work, never a pass. */
+static bool linked_test(const char *dir, const char *id, const char *parent) {
+    if (!id || !is_valid_id(id) || !strcmp(id, parent)) return false;
+    Ticket test;
+    bool linked = false;
+    if (load_ticket_file(dir, id, true, &test) && test_ticket(&test) &&
+        test.status == STATUS_OPEN && has_text(test.body.data)) {
+        for (size_t i = 0; i < test.deps.count; i++)
+            if (!strcmp(test.deps.items[i].id, parent)) linked = true;
+    }
+    ticket_free(&test);
+    return linked;
 }
 
 /* Match top-level Markdown list numbers exactly. An unnumbered ticket
@@ -3391,6 +3427,7 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
     const char *by_arg    = NULL;
     const char *token_arg = NULL;
     const char *note_arg  = NULL;
+    const char *test_id = NULL;
     const char *items[MAX_EVIDENCE];
     int count = 0;
     bool blocked = false;
@@ -3404,11 +3441,13 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: agenticket %s <id> [--by ACTOR] [--token TOKEN] [--note TEXT]%s [--force] [--json]\n",
-                   cmd_name, kind == TRANS_DONE ? " [--implemented N=EVIDENCE]..." :
+                   cmd_name, kind == TRANS_DONE ? " [--implemented N=EVIDENCE]... [--test-ticket ID]" :
                              kind == TRANS_RELEASE ? " [--blocked]" : "");
             if (kind == TRANS_DONE)
                 puts("With .agenticket-require-completion, give distinct implementation and regression "
-                     "evidence per numbered item (1 if unnumbered) and a note with revision and observed result.");
+                     "evidence per numbered item (1 if unnumbered) and a note with revision and outcome.\n"
+                     "With .agenticket-defer-tests, development work needs --test-ticket ID naming an open "
+                     "--type test ticket with a plan and a dependency on this ticket.");
             if (kind == TRANS_RELEASE)
                 puts("--blocked is a final handoff. Give the blocker, attempts and next action in --note. "
                      "Keep your claim during rate-limit waits.");
@@ -3422,6 +3461,12 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
         } else if ((strcmp(argv[i], "--note") == 0 || strcmp(argv[i], "-m") == 0 ||
                     strcmp(argv[i], "--comment") == 0) && i + 1 < argc) {
             note_arg = argv[++i];
+        } else if (!strcmp(argv[i], "--test-ticket")) {
+            if (kind != TRANS_DONE || test_id || i + 1 == argc) {
+                print_error(as_json, "expected done --test-ticket ID");
+                return 1;
+            }
+            test_id = argv[++i];
         } else if (strcmp(argv[i], "--implemented") == 0) {
             if (kind != TRANS_DONE || i + 1 == argc || count == MAX_EVIDENCE) {
                 print_error(as_json, "expected done --implemented N=EVIDENCE (up to 256 entries)");
@@ -3489,13 +3534,29 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
     }
 
     bool strict = completion_required(dir);
+    bool handoff = kind == TRANS_DONE && !test_ticket(&t) && defer_tests(dir);
     err[0] = '\0';
     if (kind == TRANS_DONE && (strict || count)) {
         if (check_implementation(&t, items, count, err, sizeof(err)) && !has_text(note_arg))
-            copy_str(err, sizeof(err), "give --note with revision, smoke action, observed result and deferred runs");
+            copy_str(err, sizeof(err), handoff ? "give --note with revision and pending checks" :
+                     "give --note with revision, smoke action, observed result and deferred runs");
     } else if (kind == TRANS_RELEASE && (strict || blocked) && (!blocked || !has_text(note_arg))) {
         copy_str(err, sizeof(err), "keep working unless blocked. For a final handoff use release --blocked "
                  "--note 'concrete blocker, attempts and next action'. Keep the claim during rate limits");
+    }
+    if (!*err && (handoff || test_id)) {
+        if (test_ticket(&t))
+            copy_str(err, sizeof(err), "record the actual result on this test ticket");
+        else if (!linked_test(dir, test_id, t.id))
+            copy_str(err, sizeof(err), "give --test-ticket ID for an open --type test ticket with "
+                     "a test plan in --body and --depends-on this ticket. Leave execution to swarm --test");
+    }
+    if (!*err && kind == TRANS_DONE && test_ticket(&t)) {
+        resolve_dependencies(dir, &t, now, NULL, 0);
+        if (!dependencies_done(&t))
+            copy_str(err, sizeof(err), "cannot close a test with unfinished prerequisites");
+        else if (!has_text(note_arg))
+            copy_str(err, sizeof(err), "record the revision, check and actual result with --note");
     }
     if (*err) {
         release_lock(lock_fd);
@@ -3546,6 +3607,10 @@ static int cmd_transition(const char *opt_dir, TransitionKind kind, int argc, ch
             sb_append(&logmsg, " | implemented ");
             rewrite_local_paths(&rw, items[i], &logmsg);
         }
+    }
+    if (test_id) {
+        sb_append(&logmsg, " | tests NOT RUN, pending ");
+        sb_append(&logmsg, test_id);
     }
     ticket_append_log(&t, now, actor, logmsg.data);
     sb_free(&logmsg);
@@ -3652,8 +3717,15 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
     }
 
     if (type_arg) {
+        bool was_test = test_ticket(&t);
         sanitize_line(t.type, sizeof(t.type), type_arg);
         for (char *p = t.type; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (t.status == STATUS_IN_PROGRESS && was_test != test_ticket(&t)) {
+            release_lock(lock_fd);
+            ticket_free(&t);
+            print_error(as_json, "release the active assignment before changing its worker role");
+            return 1;
+        }
         if (!is_valid_slug(t.type)) {
             release_lock(lock_fd);
             ticket_free(&t);
@@ -4263,7 +4335,7 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed, dashboard, restricted;
+    bool once, failed, dashboard, restricted, test;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     char base[65], tracking[65], sync[MAX_FIELD_LEN];
@@ -4371,7 +4443,10 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
             arg = sw_fmt("%.*s", (int)(value - arg), arg);
             value++;
         }
-        if (!strcmp(arg, "--shuffle")) {
+        if (!strcmp(arg, "--test")) {
+            if (value) return false;
+            s->test = true;
+        } else if (!strcmp(arg, "--shuffle")) {
             if (value) return false;
         } else if (!strcmp(arg, "--full-access") || !strcmp(arg, "--no-full-access")) {
             bool restricted = !strcmp(arg, "--no-full-access");
@@ -4955,12 +5030,9 @@ static const char *sw_unattended_prompt(const char *assignment) {
                   "Decide routine questions yourself. Default to yes for relevant tools and setup "
                   "within the ticket's scope. Use noninteractive commands. Keep your claim during "
                   "automatic rate-limit waits. The swarm renews it.\n"
-                  "Implement every requirement and its regression coverage. Take the time needed to finish. "
-                  "A focused smoke check limits test execution only. Never close or hand off a partial slice "
-                  "to fit one session. Review each requirement against the code before closing. "
-                  "If .agenticket-require-completion exists, use done --implemented 'N=code and regression evidence' "
-                  "once per numbered item (1 if unnumbered) and --note with revision, smoke action, result and deferred runs. "
-                  "Keep working through fixable failures. Only if a concrete blocker prevents further progress, "
+                  "If .agenticket-require-completion exists, use done --implemented 'N=evidence' once per "
+                  "numbered item (1 if unnumbered) and --note with revision and actual test status. "
+                  "If a concrete blocker prevents further progress, "
                   "use release --blocked --note with the blocker, attempts and next action. "
                   "Publish the record and exit. Never resume after a final handoff.", assignment);
 }
@@ -4972,6 +5044,24 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
                         "under ~/.worktrees/ at %s ($AGENTICKET_BASE). After publication remove your "
                         "own clean, fully pushed worktree when unused, following the agenticket skill.",
                         prompt, s->base);
+    if (s->test) {
+        prompt = sw_fmt("%s\nTest worker. Run only the assigned checks and record the revision, commands and "
+                        "observations. Do not edit product code or tests. Only close after a pass. On failure "
+                        "file or reuse a bug for a coding worker, add it to this ticket's dependencies, "
+                        "preserve existing dependencies, publish the records and hand off with release --blocked "
+                        "--note. Never create a follow-up smoke test for a test ticket.", prompt);
+    } else if (defer_tests(s->store)) {
+        prompt = sw_fmt("%s\nCoding worker. Implement every requirement and write its regression tests. "
+                        "Do not run tests or smoke checks. Review and publish the implementation. "
+                        "Create or reuse an open smoke ticket with --type test --depends-on %s and a body "
+                        "giving the revision, setup, exact check and expected observations. Follow the project "
+                        "handoff instructions. Use done --test-ticket ID and publish both tickets.", prompt, t->id);
+    } else if (!s->restricted && !strchr(w->name, '/')) {
+        prompt = sw_fmt("%s\nImplement every requirement and its regression coverage. Take the time needed to finish. "
+                        "A focused smoke check limits test execution only. Never close or hand off a partial slice "
+                        "to fit one session. Review each requirement against the code before closing. "
+                        "Keep working through fixable failures.", prompt);
+    }
     const char *args[24] = {0};
     int n = 0;
     bool claude = !strcmp(w->name, "claude"), agy = !strcmp(w->name, "agy");
@@ -5879,6 +5969,7 @@ static const char *sw_space_name(const Swarm *s, const char *run_id) {
         if (i) sb_append_char(&label, '-');
         sw_clip(&label, title, INT_MAX);
     }
+    if (s->test) sb_append(&label, " tests");
     sb_append(&label, sw_fmt(" · %.6s · ", run_id));
     sw_clip(&label, sw_basename(s->root), INT_MAX);
     return sw_keep(label.data);
@@ -6203,7 +6294,8 @@ static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
 }
 
 static bool sw_queued(const Swarm *s, const Ticket *t) {
-    return ticket_effective_status(t) == STATUS_OPEN && !sw_seen(s->jobs, t->id);
+    return test_ticket(t) == s->test && ticket_effective_status(t) == STATUS_OPEN &&
+           !sw_seen(s->jobs, t->id);
 }
 
 static void sw_capacity(Swarm *s, int busy) {
@@ -6308,7 +6400,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     }
     sb_free(&measure);
     sb_append(&screen.output, "\033[H");
-    sw_line(&screen, sw_fmt("Swarm  /  %s%s%s", *s->branch ? s->branch : "detached HEAD",
+    sw_line(&screen, sw_fmt("%s  /  %s%s%s", s->test ? "Test swarm" : "Swarm", *s->branch ? s->branch : "detached HEAD",
             s->completed ? sw_fmt("    %zu done", s->completed) : "",
             s->failures ? sw_fmt("    %zu failed", s->failures) : ""), "\033[1m");
 
@@ -6406,8 +6498,9 @@ static bool sw_scan(Swarm *s, bool refresh) {
     if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
     for (size_t i = 0; i < count && s->busy < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
+        if (!sw_queued(s, t) || sw_seen(s->skipped, t->id)) continue;
         resolve_dependencies(s->store, t, now, list, count);
-        if (!ticket_is_available(t) || sw_seen(s->jobs, t->id) || sw_seen(s->skipped, t->id)) continue;
+        if (!ticket_is_available(t)) continue;
         if (!s->base[0]) break;
         if (!refresh) {
             /* The fetch may change the queue. Read it again before claiming. */
@@ -6429,7 +6522,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
                         "--ttl",
                         "30m"};
         Ticket claimed;
-        int rc = cmd_claim(s->store, 5, opts, &claimed);
+        int rc = cmd_claim(s->store, 5, opts, &claimed, s->test);
         if (rc) {
             free(job);
             /* A competing dispatcher may have claimed this ticket. */
@@ -6439,7 +6532,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
                 ticket_eval_lease(&current, time(NULL), host);
                 resolve_dependencies(s->store, &current, time(NULL), NULL, 0);
             }
-            bool available = loaded && ticket_is_available(&current);
+            bool available = loaded && test_ticket(&current) == s->test && ticket_is_available(&current);
             ticket_free(&current);
             if (available) {
                 ok = false;
@@ -6476,7 +6569,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
         s->skipped = job;
     }
     const char *state = s->busy >= s->limit ? "All slots are in use. Waiting..."
-                        : !open          ? "No open tickets. Waiting..."
+                        : !open          ? (s->test ? "No open test tickets. Waiting..." : "No open tickets. Waiting...")
                                          : "Open tickets are waiting for prerequisites.";
     if (!s->dashboard && !s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
         fprintf(stderr, "swarm: %s\n", state);
@@ -6512,8 +6605,8 @@ static int sw_dispatch(Swarm *s) {
     if (s->dashboard) {
         setlocale(LC_CTYPE, "");
     } else {
-        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d | Ctrl-C stops dispatch\n",
-                s->root, *s->branch ? s->branch : "detached HEAD", s->limit);
+        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | Ctrl-C stops dispatch\n",
+                s->root, *s->branch ? s->branch : "detached HEAD", s->limit, s->test ? " | tests only" : "");
     }
     int ticks = 0;
     while (!sw_stop) {
@@ -6577,7 +6670,8 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
-                 "                         [--no-full-access]\n\n"
+                 "                         [--test] [--no-full-access]\n\n"
+                 "Only --test swarms claim --type test tickets. They skip all other types.\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
@@ -8030,7 +8124,7 @@ static int run_cli(int argc, char **argv) {
                                        return cmd_list(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "show") == 0 || strcmp(cmd, "deps") == 0)
                                        return cmd_show(opt_dir, sub_argc, sub_argv, strcmp(cmd, "deps") == 0);
-    if (strcmp(cmd, "claim") == 0)     return cmd_claim(opt_dir, sub_argc, sub_argv, NULL);
+    if (strcmp(cmd, "claim") == 0)     return cmd_claim(opt_dir, sub_argc, sub_argv, NULL, false);
     if (strcmp(cmd, "workspace") == 0) return cmd_workspace(opt_dir, sub_argc, sub_argv);
     if (strcmp(cmd, "heartbeat") == 0 || strcmp(cmd, "renew") == 0)
                                        return cmd_heartbeat(opt_dir, sub_argc, sub_argv);

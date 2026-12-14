@@ -117,7 +117,7 @@ Run `agenticket init` to build or refresh the overview in an existing project, i
 
 Ticket commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`, `publish`. `agenticket <command> --help` lists the options. Every ticket command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
-Types are free-form (`bug`, `improvement`, `idea`, `task`). Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
+Types are free-form. The type `test` is reserved for execution. Other examples include `bug`, `improvement` and `task`. Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
 
 For review findings, `add --by codex --model astra-6.2 --tag durability` records the reporting agent, the model that found the issue and the kind of bug separately. JSON input accepts `"model":"astra-6.2"`. Omit the model if unknown: `show --json` and `list --all --json` return `null` for unattributed tickets. Older binaries discard the model on write; upgrade all writers first.
 
@@ -130,6 +130,43 @@ Every `add` must declare its direct prerequisites. Use `--depends-on ''` for non
 Dependencies live in the `depends_on:` header of `.tickets/<id>.md`. Legacy tickets without it have no recorded dependencies; nothing is inferred from prose. Upgrade **all** agents before recording dependencies: older binaries can ignore them on claim and discard the field on write.
 
 `claim` hands out a lease and a token. The lease lasts `--ttl` (default 30m), and `heartbeat` extends it. On a claimed ticket, `heartbeat`, `release`, `done` and `cancel` need the current token. If an agent dies, its lease runs out and the next `claim` can take the ticket. `reap` writes expired leases back to disk.
+
+### Separate coding and test workers
+
+`agenticket swarm 5 --claude --herdr-desktop` takes coding work.
+In a second terminal, `agenticket swarm 2 --test --claude --herdr-desktop`
+runs up to two ready test tickets concurrently. Use `--once` to drain
+the selected queue and exit. Each worker has its own claim and worktree.
+
+Only the exact type `test` goes to the test swarm. A bug tagged `test` goes
+to the coding swarm. Use `list --available --type test` or
+`claim --next --type test` for manual test dispatch. The unfiltered versions
+of those two commands skip tests. `list` shows both queues. Explicit claims
+still respect dependencies. Restart old supervisors to pick up routing changes.
+
+For a project where developers write regression tests and leave all execution
+to testers, commit `.agenticket-defer-tests` beside the shared `.tickets`
+directory. The following example assumes the implementation has been pushed.
+Reuse the open smoke ticket on a retry.
+
+```sh
+smoke=$(agenticket add --type test --depends-on "$id" --title "Smoke check for $id" \
+  --body "On $(git rev-parse HEAD), run ./check.sh reload. Expect the previous value after invalid input.") &&
+agenticket done "$id" --token "$token" --test-ticket "$smoke" \
+  --implemented '1=load_config rejects missing keys, covered by test_missing_key' \
+  --note "$(git rev-parse HEAD) published. Test pending." &&
+agenticket publish "$id,$smoke" --push
+```
+
+With this marker, a coding ticket requires an open test with a plan and a
+direct dependency on it. The CLI checks the link under the claim lock and
+records the pending test ID. Completing the coding ticket makes the test
+eligible. A test worker builds as needed, executes the checks, and records the
+revision, actions and observations. A passing test closes with `done --note`
+and any required per-item evidence. No second smoke ticket is needed.
+On failure, link a repair bug as an additional prerequisite, preserve the
+other dependencies and hand the test back with `release --blocked --note`.
+Publish both records. Keep release approval dependent on verification.
 
 ### Require completion reports for one project
 
