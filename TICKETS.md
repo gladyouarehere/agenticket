@@ -22,6 +22,7 @@ No active tickets.
 | [tk-b13a53](.tickets/tk-b13a53.md) | done | high | bug | Keep swarm slots reserved for workers that can resume after releasing a ticket |  |
 | [tk-5b998d](.tickets/tk-5b998d.md) | done | high | bug | Start swarm work from the fetched integration tip and safely advance the launch checkout |  |
 | [tk-5d90c5](.tickets/tk-5d90c5.md) | done | high | improvement | Require explicit completion evidence on opt-in projects and retire blocked interactive workers |  |
+| [tk-5c548e](.tickets/tk-5c548e.md) | done | high | improvement | Opt in to separate verification assignments from coding swarms |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
