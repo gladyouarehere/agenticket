@@ -12,6 +12,7 @@ No active tickets.
 
 | Ticket | Status | Priority | Type | Title | Claim |
 | --- | --- | --- | --- | --- | --- |
+| [tk-fadca4](.tickets/tk-fadca4.md) | done | critical | bug | Restore supervisor Ctrl-C to stop dispatch and let assigned workers finish |  |
 | [tk-f03779](.tickets/tk-f03779.md) | done | high | improvement | Enforce repo-relative paths and prevent OS username/hostname leaks in tickets |  |
 | [tk-26d7f3](.tickets/tk-26d7f3.md) | done | high | improvement | Close finished interactive swarm sessions and verify that ticket records are published |  |
 | [tk-ed38c2](.tickets/tk-ed38c2.md) | done | high | bug | Publish ticket records onto the upstream branch without committing in the shared checkout |  |
