@@ -6,7 +6,9 @@ Snapshot of the ticket list. Lease status is checked when this file is refreshed
 
 ## Active tickets
 
-No active tickets.
+| Ticket | Status | Priority | Type | Title | Claim |
+| --- | --- | --- | --- | --- | --- |
+| [tk-577f6a](.tickets/tk-577f6a.md) | open | high | test | Verify blocked launches, prerequisite reports and automatic resumption (tk-8f5abc) |  |
 
 ## Closed tickets
 
@@ -29,6 +31,7 @@ No active tickets.
 | [tk-9d6266](.tickets/tk-9d6266.md) | done | high | improvement | Keep test swarms from adding time limits to healthy checks |  |
 | [tk-5af0f4](.tickets/tk-5af0f4.md) | done | high | bug | Keep Claude swarm workers connected to the selected account across token refresh and login |  |
 | [tk-8438b0](.tickets/tk-8438b0.md) | done | high | improvement | Remove the duplicate swarm supervisor shortcut |  |
+| [tk-8f5abc](.tickets/tk-8f5abc.md) | done | high | bug | Explain why swarm workers are idle and identify the blockers in each queue |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
