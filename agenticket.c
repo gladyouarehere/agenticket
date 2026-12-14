@@ -4870,9 +4870,12 @@ static bool sw_claude_enable(StrBuf *state, const char *const *keys, size_t dept
     return true;
 }
 
+#define SW_CLAUDE_STORAGE "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
     const char *home = getenv("HOME");
     const char *dir = getenv("CLAUDE_CONFIG_DIR");
+    const char *storage = getenv(SW_CLAUDE_STORAGE);
     /* An Omarchy account dispatcher selects the profile when the CLI starts. */
     if ((!dir || !*dir) && strstr(w->binary, "/omarchy/agent-accounts/bin/claude")) {
         dir = sw_output(NULL, SW_ARGS("omarchy-agent-account-home", "claude"));
@@ -4887,6 +4890,16 @@ static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
         if (!resolved) { perror(dir); return false; }
         s->claude_dir = sw_keep(resolved);
     }
+    /* Claude uses an empty override for the default store, even with a
+     * private CLAUDE_CONFIG_DIR. Keep an explicit override (including "")
+     * and preserve absolute path spelling for path-keyed Keychain entries.
+     * Resolve relative paths before the worker changes directories. */
+    if (!storage) storage = dir ? dir : "";
+    if (*storage && *storage != '/') {
+        char cwd[MAX_PATH_BUF];
+        if (!getcwd(cwd, sizeof(cwd))) { perror("swarm cwd"); return false; }
+        storage = sw_fmt("%s/%s", cwd, storage);
+    }
     /* A persistent mux may have another account selected. Pin the caller's
      * profile across both the Supervisor and worker terminal boundaries.
      * Claude's implicit main profile stores its JSON directly under HOME. */
@@ -4899,6 +4912,7 @@ static bool sw_claude_profile(Swarm *s, const SwWorker *w) {
         s->claude_env[n++] = "OMARCHY_AGENT_CLAUDE_HOME=";
     }
     if (home && *home) s->claude_env[n++] = sw_fmt("HOME=%s", home);
+    s->claude_env[n++] = sw_fmt(SW_CLAUDE_STORAGE "=%s", storage);
     return true;
 }
 
@@ -4979,8 +4993,9 @@ static const char *sw_claude_lsp(const char *dir) {
 }
 
 /* The pane owns this directory until the harness exits, even if its
- * supervisor has already detached. Share the selected profile's credentials,
- * skills and transcripts by reference. Keep account state and backups private. */
+ * supervisor has already detached. Share skills and transcripts by reference.
+ * Claude atomically replaces credentials and creates locks beside them, so
+ * those must live in the original store, never behind per-file symlinks. */
 static bool sw_claude_pane(const char *root, const char *home, const char *dir, bool full,
                            const char *temporary, const char **plugin) {
     StrBuf state = {0};
@@ -4998,6 +5013,8 @@ static bool sw_claude_pane(const char *root, const char *home, const char *dir, 
     struct dirent *entry;
     while ((entry = readdir(d))) {
         const char *name = entry->d_name;
+        if (!strncmp(name, ".credentials.json", 17) || !strncmp(name, ".oauth_refresh.lock", 19) ||
+            !strncmp(name, ".storage-write.lock", 19)) continue;
         if (!strcmp(name, ".") || !strcmp(name, "..") || !strncmp(name, ".claude.json", 12) ||
             !strncmp(name, ".config.json", 12) || !strcmp(name, "backups") || !strcmp(name, "agenticket-lsp")) continue;
         const char *from = sw_fmt("%s/%s", profile, name);
@@ -5905,21 +5922,27 @@ static void sw_pane_stop(int sig) { sw_pane_stopped = sig; }
  * (including custom launchers called claude) have an absolute executable.
  * Accept the same packet from supervisors started before a CLI upgrade. */
 static bool sw_claude_command(const char *root, const char *const *args, const char **out, char **temporary) {
-    const char *dir = NULL, *home = NULL;
+    const char *dir = NULL, *home = NULL, *storage = NULL;
+    const size_t prefix = sizeof(SW_CLAUDE_STORAGE "=") - 1;
     args++;
     while (*args && **args != '/') {
         if (!strncmp(*args, "CLAUDE_CONFIG_DIR=", 18)) dir = *args + 18;
+        if (!strncmp(*args, SW_CLAUDE_STORAGE "=", prefix)) storage = *args + prefix;
         if (!strncmp(*args, "HOME=", 5)) home = *args + 5;
         args++;
     }
     if (!*args || strcmp(sw_basename(*args), "claude") || (!dir && !home)) return false;
+    /* Older supervisors sent only the profile. Never inherit a different
+     * account from the terminal server in that case. */
+    if (!storage) storage = dir ? dir : "";
     size_t count = 0;
     while (args[count]) count++;
     bool full = count >= 3 && !strcmp(args[count - 2], "--dangerously-skip-permissions");
     const char *plugin = NULL;
     *temporary = mkdtemp(sw_fmt("/tmp/agenticket-claude-XXXXXX"));
     if (!*temporary || !sw_claude_pane(root, home, dir, full, *temporary, &plugin)) return false;
-    if ((home && setenv("HOME", home, 1)) || setenv("CLAUDE_CONFIG_DIR", *temporary, 1) ||
+    if ((home && setenv("HOME", home, 1)) || setenv(SW_CLAUDE_STORAGE, storage, 1) ||
+        setenv("CLAUDE_CONFIG_DIR", *temporary, 1) ||
         setenv("OMARCHY_AGENT_CLAUDE_HOME", *temporary, 1)) return false;
     *out++ = *args++;
     if (full) {

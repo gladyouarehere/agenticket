@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -86,6 +87,11 @@ else:
     assert not guidance
 if Path(sys.argv[0]).name == "claude" and os.isatty(0):
     directory = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    storage = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"]
+    if "EXPECTED_STORAGE" in os.environ:
+        assert storage == os.environ["EXPECTED_STORAGE"]
+    assert not any(e.name.startswith((".credentials.json", ".oauth_refresh.lock", ".storage-write.lock"))
+                   for e in directory.iterdir())
     account = directory / ".claude.json"
     assert directory.stat().st_mode & 0o777 == 0o700 and account.stat().st_mode & 0o777 == 0o600
     config = json.loads(account.read_text())
@@ -103,7 +109,8 @@ if Path(sys.argv[0]).name == "claude" and os.isatty(0):
     if "PANE_PROFILES" in os.environ:
         assert config["account"] == "preserved"
         assert (directory / "skills" / "sample").read_text() == "original"
-        assert (directory / ".credentials.json").is_symlink()
+        credentials = Path(storage) / ".credentials.json"
+        assert credentials.read_text() == "initial"
         assert (directory / "settings.json").read_text() == '{"theme":"dark"}'
         (directory / "settings.json").write_text('{"theme":"light"}')
         plugin = Path(args[args.index("--plugin-dir") + 1])
@@ -112,8 +119,13 @@ if Path(sys.argv[0]).name == "claude" and os.isatty(0):
         assert servers["rust-analyzer"] == {"command": str(Path(os.environ["EVENTS"]).parent / "rust-analyzer"),
                                             "extensionToLanguage": {".rs": "rust"}}
         assert servers["ruby-lsp"]["extensionToLanguage"][".rb"] == "ruby"
-        with Path(os.environ["PANE_PROFILES"]).open("a") as log:
+        profiles = Path(os.environ["PANE_PROFILES"])
+        with profiles.open("a") as log:
             print(directory, file=log)
+elif "CHECK_NATIVE_PROFILE" in os.environ:
+    # Other harnesses and plain Claude keep the caller's account locations.
+    for key, value in json.loads(os.environ["CHECK_NATIVE_PROFILE"]).items():
+        assert os.environ.get(key) == value, key
 cli = os.environ["AGENTICKET_CLI"]
 token = os.environ["AGENTICKET_CLAIM_TOKEN"]
 assert token not in prompt
@@ -132,6 +144,17 @@ def wait_until(ready):
         time.sleep(0.05)
 
 emit("start")
+if "PANE_PROFILES" in os.environ:
+    # A worker refreshes once all panes have read the initial login. The test
+    # process then signs in again while the same workers are still running.
+    if title == "concurrent 0":
+        wait_until(lambda: len(profiles.read_text().splitlines()) == 10)
+        tmp = credentials.with_suffix(".new")
+        tmp.write_text("refreshed")
+        tmp.replace(credentials)
+    wait_until(lambda: credentials.read_text() == "refreshed")
+    emit("refreshed")
+    wait_until(lambda: credentials.read_text() == "signed in again")
 if title in ("first", "another", "third"):
     # test_rotation needs two overlapping workers, even on a busy machine.
     wait_until(lambda: events.read_text().count('"start"') >= 2)
@@ -298,8 +321,10 @@ def test_full_access(base):
                     ["--full-access", "--no-full-access"], ["--no-full-access", "--full-access"]):
         run(repo, BIN, "swarm", "1", "--once", *invalid, status=2)
     assert not events()
-    run(repo, BIN, "swarm", "1", "--once", "--codex", "--claude", "sonnet:high",
-        "--agy", "gemini", "--omp", "provider/m2", "--pi", "--worker", custom)
+    env = native_profile_env(base)
+    subprocess.run([BIN, "swarm", "1", "--once", "--codex", "--claude", "sonnet:high",
+                    "--agy", "gemini", "--omp", "provider/m2", "--pi", "--worker", custom],
+                   env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30)
     started = [(name, args) for kind, _, name, args, _, _ in events() if kind == "start"]
     assert sorted(started) == sorted([
         ("codex", ["exec", "--dangerously-bypass-approvals-and-sandbox"]),
@@ -551,11 +576,20 @@ def test_native_sessions(base):
     assert show(repo, left)["status"] == "open" and not show(repo, left)["workspace_branch"]
 
 
+def native_profile_env(base):
+    env = dict(os.environ, CODEX_HOME=str(base / "codex home"), PI_CODING_AGENT_DIR=str(base / "pi home"),
+               XDG_CONFIG_HOME=str(base / "xdg"), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(base / "login"))
+    env["CHECK_NATIVE_PROFILE"] = json.dumps({key: env.get(key) for key in (
+        "HOME", "CODEX_HOME", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME",
+        "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")})
+    return env
+
+
 def test_native_full_access(base):
     repo = repo_at(base, "native full access")
     for i in range(5):
         ticket(repo, f"native full {i}")
-    env = dict(os.environ, TMUX_PANE="%1")
+    env = dict(native_profile_env(base), TMUX_PANE="%1")
     args = [BIN, "swarm", "5", "--supervise", "tmux", "--once", "--codex", "local", "--claude", "haiku",
             "--omp", "--pi", "--agy"]
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
@@ -589,7 +623,12 @@ def test_claude_trust(base):
     path.write_text(json.dumps(seed))
     (profile_dir / "skills").mkdir()
     (profile_dir / "skills" / "sample").write_text("original")
-    (profile_dir / ".credentials.json").write_text("{}")
+    credentials = profile_dir / ".credentials.json"
+    credentials.write_text("initial")
+    (profile_dir / ".credentials.json.tmp").touch()
+    (profile_dir / ".oauth_refresh.lock").mkdir()
+    (profile_dir / ".oauth_refresh.lock.owner").touch()
+    (profile_dir / ".storage-write.lock").mkdir()
     settings = profile_dir / "settings.json"
     settings.write_text('{"theme":"dark"}')
     for language in ("rust-analyzer", "ruby-lsp", "clangd", "gopls", "pyright-langserver",
@@ -602,28 +641,77 @@ def test_claude_trust(base):
     args = [BIN, "swarm", "10", "--supervise", "tmux", "--once", "--claude", "opus:high"]
     env = dict(os.environ, CLAUDE_CONFIG_DIR=str(profile_dir), TMUX_PANE="%1")
     ids = [ticket(repo, f"concurrent {i}") for i in range(10)]
-    p = subprocess.run(args, cwd=linked, env=dict(env, PANE_PROFILES=str(profiles)),
-                       capture_output=True, timeout=30)
-    assert p.returncode == 0, p.stderr
+    p = subprocess.Popen(args, cwd=linked, stderr=subprocess.PIPE,
+                         env=dict(env, PANE_PROFILES=str(profiles), EXPECTED_STORAGE=str(profile_dir)))
+    try:
+        wait_for(lambda: sum(e[0] == "refreshed" for e in events()) == len(ids) or p.poll() is not None,
+                 "panes did not observe the refresh")
+        assert credentials.read_text() == "refreshed"
+        login = profile_dir / "new login"
+        login.write_text("signed in again")
+        login.replace(credentials)
+        _, err = p.communicate(timeout=30)
+        assert p.returncode == 0, err
+    finally:
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+            p.communicate(timeout=10)
     assert all(show(repo, tid)["status"] == "done" for tid in ids)
     private = set(map(Path, profiles.read_text().splitlines()))
     assert len(private) == 10
     wait_for(lambda: not any(d.exists() for d in private), "temporary Claude profile leaked")
     assert path.read_text() == json.dumps(seed) and settings.read_text() == '{"theme":"dark"}'
-    assert (profile_dir / ".credentials.json").read_text() == "{}"
+    assert credentials.read_text() == "signed in again"
+    assert (profile_dir / ".oauth_refresh.lock").is_dir() and (profile_dir / ".storage-write.lock").is_dir()
     # Default profile when CLAUDE_CONFIG_DIR is unset, also on first launch.
     fresh = base / "first home"
     fresh.mkdir()
-    implicit = dict(env, HOME=str(fresh))
+    implicit = dict(env, HOME=str(fresh), EXPECTED_STORAGE="")
     del implicit["CLAUDE_CONFIG_DIR"]
     ticket(repo, "first launch")
     subprocess.run(args, cwd=repo, env=implicit, capture_output=True, check=True)
     assert not (fresh / ".claude.json").exists() and not (fresh / ".claude/settings.json").exists()
+    # An explicit empty value selects the default login even with a custom
+    # configuration directory. Resolve a relative override at the launch cwd.
+    for override, expected in (("", ""), ("separate store", str(repo / "separate store"))):
+        tid = ticket(repo, "separate store " + (override or "default"))
+        subprocess.run(args, cwd=repo, env=dict(env, CLAUDE_SECURESTORAGE_CONFIG_DIR=override,
+                                               EXPECTED_STORAGE=expected),
+                       capture_output=True, check=True, timeout=30)
+        assert show(repo, tid)["status"] == "done"
     path.write_text("{truncated")
     tid = ticket(repo, "keep unclaimed")
     p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=10)
     assert p.returncode == 1 and b"Claude workspace trust" in p.stderr
     assert path.read_text() == "{truncated" and show(repo, tid)["status"] == "open"
+
+
+def test_claude_old_supervisor(base):
+    # An installed upgrade can supply the next pane for a running supervisor.
+    # Its packet predates the secure storage field and the mux has a stale one.
+    repo = repo_at(base, "old supervisor")
+    claude = repo / "claude"
+    claude.write_text('#!/bin/sh\nset -eu\nprintf "%s" "$CLAUDE_SECURESTORAGE_CONFIG_DIR" > observed\n')
+    claude.chmod(0o755)
+    env = dict(os.environ, CLAUDE_SECURESTORAGE_CONFIG_DIR=str(base / "wrong account"))
+    for profile in ("", str(base / "old profile")):
+        prefix = ["CLAUDE_CONFIG_DIR=" + profile] if profile else ["-u", "CLAUDE_CONFIG_DIR"]
+        fields = [str(repo / ".tickets"), env["PATH"], str(repo), "env", *prefix, "HOME=" + str(base),
+                  str(claude), "prompt"]
+        packet = b"\0".join(os.fsencode(s) for s in fields) + b"\0"
+        path = base / "control"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.settimeout(10)
+            server.bind(str(path))
+            server.listen()
+            subprocess.run(["tmux", "new-window", "-c", str(repo), BIN, "swarm", "--pane-worker", str(path)],
+                           cwd=repo, env=env, check=True, timeout=10)
+            with server.accept()[0] as pane:
+                pane.settimeout(10)
+                pane.sendall(struct.pack("=I", len(packet)) + packet)
+                assert pane.recv(1) == b"0"
+        path.unlink()
+        assert (repo / "observed").read_text() == profile
 
 
 def test_desktop_sessions(base):
@@ -654,6 +742,7 @@ if args[:1] == ["do"]:
         attempt.write_text("")
     # A running desktop can have a different account environment from its client.
     os.environ["CLAUDE_CONFIG_DIR"] = str(window.parent / "desktop profile")
+    os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = str(window.parent / "stale login")
     os.environ["OMARCHY_AGENT_CLAUDE_HOME"] = os.environ["CLAUDE_CONFIG_DIR"]
 if not args:
     window.touch()
@@ -698,7 +787,7 @@ else:
     home = base / "launch home"
     home.mkdir()
     env = dict(os.environ, DESKTOP_WINDOW=str(screen), HOME=str(home),
-               EXPECTED_PROFILE=str(home / ".claude"))
+               EXPECTED_PROFILE=str(home / ".claude"), EXPECTED_STORAGE="")
     env.pop("CLAUDE_CONFIG_DIR")
     args = [BIN, "swarm", "1", "--herdr-desktop", "--once", "--claude", "haiku"]
     p = subprocess.run(args, cwd=repo, env=dict(env, REJECT_SPACE="1"), capture_output=True, timeout=10)
@@ -710,6 +799,7 @@ else:
             tid = ticket(repo, name)
             env["CLOSE_WINDOW"] = "1"
             env["CLAUDE_CONFIG_DIR"] = env["EXPECTED_PROFILE"] = os.environ["CLAUDE_CONFIG_DIR"]
+            env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = env["EXPECTED_STORAGE"] = str(base / "launcher's login")
         p = subprocess.run(args, cwd=repo, env=env, capture_output=True, timeout=30)
         assert p.returncode == 0, p.stderr
         assert show(repo, tid)["status"] == "done"
@@ -1429,7 +1519,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="agenticket swarm test ") as temp:
         base = Path(temp)
         os.environ["TMPDIR"] = temp
-        for key in ("AGENTICKET_DIR", "AGENTICKET_AGENT"):
+        for key in ("AGENTICKET_DIR", "AGENTICKET_AGENT", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             os.environ.pop(key, None)
         for role in ("AUTHOR", "COMMITTER"):
             os.environ.setdefault(f"GIT_{role}_NAME", "Joe Schmoe")
@@ -1441,7 +1531,8 @@ if __name__ == "__main__":
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
-        for test in (test_native_sessions, test_native_full_access, test_claude_trust, test_desktop_sessions, test_rotation,
+        for test in (test_native_sessions, test_native_full_access, test_claude_trust, test_claude_old_supervisor,
+                     test_desktop_sessions, test_rotation,
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,

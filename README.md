@@ -60,7 +60,9 @@ agenticket swarm 3 --codex gpt-6.2-sol:high --no-full-access
 | Pi | `--approve` trusts project files for this run. |
 | Custom `--worker` | The launcher controls approvals and receives the original ticket prompt. |
 
-Claude tabs use a private copy of account state for workspace trust and startup choices. They reuse your sign-in, skills and project transcripts. Full-access tabs enable supported language servers already on `PATH`, including `rust-analyzer`, without an install dialog or a global plugin installation. The pane removes its temporary state when it exits. Sign in to each harness before launching. Managed restrictions still apply.
+Sign in to each harness before launching. Claude tabs keep workspace trust and startup choices private while sharing the selected profile's sign-in, skills and project transcripts. Full-access tabs enable supported language servers already on `PATH`, including `rust-analyzer`, without an install dialog or a global plugin installation. The pane removes its temporary settings when it exits. Managed restrictions still apply.
+
+Claude Code handles login and token refresh in the original credential store. Agenticket passes the store location through `CLAUDE_SECURESTORAGE_CONFIG_DIR` so all tabs use the same refresh lock and see replacement credentials. It honors an explicit value, including an empty value for the default login. Otherwise it selects the launcher's Claude profile. This requires a Claude Code version that supports that variable (verified on Linux with 2.1.346). If Claude asks for a fresh login, sign in once in the same profile and retry any interrupted request in its existing tab. Already running tabs keep their launch settings.
 
 ```console
 $ agenticket swarm 3 --codex 6.2-sol:high
