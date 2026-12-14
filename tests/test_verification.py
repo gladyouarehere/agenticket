@@ -1,4 +1,4 @@
-"""Exercise both worker queues in a local repository, without model calls."""
+"""Exercise all three worker queues in a local repository, without model calls."""
 import json
 import os
 from pathlib import Path
@@ -36,6 +36,8 @@ ticket = json.loads(subprocess.check_output([cli, 'show', tid, '--json']))
 Path('started-' + tid).touch(exist_ok=False)
 if ticket['type'] == 'test':
     assert 'Test worker.' in prompt and 'Implement every requirement' not in prompt
+    assert ('Isolated queue.' in prompt) == ('isolated' in ticket['tags'])
+    assert ('Ordinary queue.' in prompt) == ('isolated' not in ticket['tags'])
     extra = []
     if ticket['title'].startswith('parallel'):
         Path('ready-' + tid).touch()
@@ -63,25 +65,53 @@ def verify():
     harness.write_text(worker)
     harness.chmod(0o755)
     swarm = (binary, 'swarm', '2', '--worker', str(harness), '--plain', '--once')
-    assert '--test' in run(binary, 'swarm', '--help')
+    help_text = run(binary, 'swarm', '--help')
+    assert '--test' in help_text and '--isolated' in help_text
     run(*swarm, '--test=yes', status=2)
+    run(*swarm, '--isolated', status=2)
+    run(*swarm, '--test', '--isolated=yes', status=2)
     first, second = [add('parallel ' + name, 'test') for name in ('one', 'two')]
     change = add('Fix failing smoke test', 'bug')
-    run(binary, 'update', change, '--add-tag', 'test')
+    run(binary, 'update', change, '--add-tag', 'test,isolated')
+    run(binary, 'update', first, '--add-tag', 'performance,isolated-example')
+    dedicated = add('Dedicated measurement', 'test')
+    reserved = add('Wait for a build', 'test', change)
+    for check in (dedicated, reserved):
+        run(binary, 'update', check, '--add-tag', 'isolated')
+    isolated = ('--type', 'test', '--tag', 'isolated')
     pending = add('blocked', 'test', change)
+    assert [t['id'] for t in cli('list', '--available', *isolated)] == [dedicated]
+    assert len(cli('list', '--type', 'test')) == 5
     assert [t['id'] for t in cli('list', '--available')] == [change]
     assert {t['id'] for t in cli('list', '--available', '--type', 'test')} == {first, second}
     run(*swarm, '--test')
     assert {p.name[8:] for p in Path.cwd().glob('started-*')} == {first, second}
     assert cli('show', pending)['status'] == cli('show', change)['status'] == 'open'
+    run(binary, 'claim', '--next', '--type', 'test', status=2)
+    run(*swarm, '--isolated', '--test')
+    assert cli('show', dedicated)['status'] == 'done'
+    assert cli('show', reserved)['status'] == 'open'
+    assert cli('show', change)['status'] == 'open'
     run(*swarm)
     assert cli('show', change)['status'] == 'done'
+    assert cli('show', reserved)['status'] == 'open'
     todo = cli('list', '--available', '--type', 'test')
     assert len(todo) == 2 and all(t['depends_on'] == [change] for t in todo)
     assert 'tests NOT RUN, pending tk-' in cli('show', change)['log'][-1]
     run(binary, 'claim', '--next', status=2)
+    run(*swarm, '--test', '--isolated')
+    assert cli('show', reserved)['status'] == 'done'
+    assert len(cli('list', '--available', '--type', 'test')) == 2
     run(*swarm, '--test')
     assert not cli('list')
+
+    pinned = add('Manual isolation', 'test')
+    run(binary, 'update', pinned, '--add-tag', 'isolated')
+    manual = cli('claim', '--next', *isolated)
+    assert manual['id'] == pinned
+    run(binary, 'update', pinned, '--rm-tag', 'isolated', status=1)
+    run(binary, 'done', pinned, '--token', manual['claim_token'],
+        '--note', 'Fixture checked', '--implemented', '1=manual queue selection')
 
     parent = add('parent')
     claim = cli('claim', '--next')
@@ -98,6 +128,7 @@ def verify():
     run(binary, 'claim', linked, status=1)
     run(*finish, '--test-ticket', linked)
     check = cli('claim', linked)
+    run(binary, 'update', linked, '--add-tag', 'isolated', status=1)
     repair = add('repair', 'bug')
     run(binary, 'update', linked, '--depends-on', parent + ',' + repair)
     run(binary, 'done', linked, '--token', check['claim_token'], '--note', 'blocked',
@@ -112,4 +143,4 @@ with tempfile.TemporaryDirectory() as tmp:
     os.environ['HOME'] = tmp
     os.chdir(tmp)
     verify()
-print('Verification routing, parallel execution, dependencies and pending evidence passed')
+print('Coding, ordinary and isolated routing, parallel execution, dependencies and pending evidence passed')

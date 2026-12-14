@@ -138,11 +138,27 @@ In a second terminal, `agenticket swarm 2 --test --claude --herdr-desktop`
 runs up to two ready test tickets concurrently. Use `--once` to drain
 the selected queue and exit. Each worker has its own claim and worktree.
 
-Only the exact type `test` goes to the test swarm. A bug tagged `test` goes
-to the coding swarm. Use `list --available --type test` or
-`claim --next --type test` for manual test dispatch. The unfiltered versions
-of those two commands skip tests. `list` shows both queues. Explicit claims
-still respect dependencies. Restart old supervisors to pick up routing changes.
+| Worker command | Eligible work |
+| --- | --- |
+| `agenticket swarm 5` | All types except `test`, including repairs |
+| `agenticket swarm 2 --test` | Type `test` without the exact tag `isolated` |
+| `agenticket swarm 1 --test --isolated` | Type `test` with the exact tag `isolated` |
+
+Reserve performance measurements and hardware tests with
+`agenticket add --type test --tag isolated --depends-on "$id" --title "Measure frame times" --body "$plan"`.
+For an existing open test use `agenticket update "$test_id" --add-tag isolated`.
+A tag on a bug never changes its worker role. An active claim cannot switch queues.
+
+Start the isolated supervisor on a dedicated, idle machine with the required
+devices. The flag selects tickets. It does not reserve CPUs, move work to
+another host or confirm hardware availability. Use one worker for exclusive
+measurements. The normal priority, dependency and claim rules still apply.
+
+For manual dispatch use `list --available --type test` or
+`claim --next --type test` for ordinary tests. Append `--tag isolated` for
+dedicated work. Without a type these commands skip all tests.
+`list --type test` shows both test queues. Explicit claims still respect
+dependencies. Restart old supervisors to pick up routing changes.
 
 For a project where developers write regression tests and leave all execution
 to testers, commit `.agenticket-defer-tests` beside the shared `.tickets`
