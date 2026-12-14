@@ -43,7 +43,7 @@ agenticket swarm 3 --herdr-desktop --codex gpt-6.1-terra:max --claude sonnet
 agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 ```
 
-The selected queue needs **one ready ticket** to start, even with `--once`.
+The shared queue needs **one ready ticket** to start, even with `--once`.
 After syncing the launch branch, Agenticket checks the queue before contacting
 a model or opening a terminal. If nothing can start, it exits with status 1
 and explains whether the queue is empty, every ticket is claimed, or work
@@ -53,41 +53,36 @@ multiple harnesses or models, the swarm uses each once per round in shuffled ord
 ### Find what is blocking work
 
 Read the current local queue without fetching, claiming work or opening a window.
-You can run these commands while a supervisor is working.
+You can run this command while a supervisor is working.
 
 ```sh
 agenticket swarm --explain
-agenticket swarm --explain --test
-agenticket swarm --explain --test --isolated
 ```
 
-In this example, a single unclaimed bug is holding up two ordinary tests.
+Here, a worker is repairing an export. Two tickets depend on that repair.
 
 ```console
-$ agenticket swarm --explain --test
-ordinary tests   0 ready   2 blocked   0 claimed
+$ agenticket swarm --explain
+Tickets   0 ready   2 blocked   1 claimed
 All 2 blocked tickets depend on tk-123abc
+  tk-123abc  in progress by alex  Repair export
   tk-789abc  blocked, unclaimed  Check the export
-    -> tk-123abc  coding  ready, unclaimed  Repair export  (filed by tester)
+    -> tk-123abc  in progress by alex  Repair export  (filed by tester)
   tk-456abc  blocked, unclaimed  Sign off
-    -> tk-789abc  ordinary tests  blocked, unclaimed  Check the export  (filed by tester)
-Ready elsewhere   1 coding
+    -> tk-789abc  blocked, unclaimed  Check the export  (filed by tester)
 ```
 
-Each arrow points to an unfinished prerequisite. Follow the arrows across
-queues to find the work that can proceed. In this example a coding worker
-can take `tk-123abc`. When a ticket is claimed, the report names its current
-worker. The handoff and filing credits describe earlier actions. Use
+Each arrow points to an unfinished prerequisite. The report names the
+current worker. Handoff and filing credits describe earlier actions. Use
 `agenticket show ID` for the history, including who set the dependency list
 on new or updated tickets. Missing and cancelled prerequisites need review.
 
 After a swarm starts, it keeps watching even if every remaining ticket
-becomes blocked. The dashboard shows the blockers and work ready in other
-queues. On a short screen the first blocker and the number of others fit
-on one line. Use `--explain` to see the full list. Plain output reports
-changes as they happen. When a prerequisite closes, the supervisor can
-assign newly eligible work. A finite `--once` run exits after draining
-available work.
+becomes blocked. The dashboard shows the first blocker and the number
+of others on a short screen. Use `--explain` to see the full list. Plain
+output reports changes as they happen. When a prerequisite closes, the
+supervisor can assign newly eligible work. A finite `--once` run exits
+after draining available work.
 
 ### Choose workers
 
@@ -178,7 +173,7 @@ Run `agenticket init` to build or refresh the overview in an existing project, i
 
 Ticket commands: `add`, `list`, `show`, `deps`, `claim`, `workspace`, `heartbeat`, `release`, `done`, `cancel`, `reopen`, `update`, `comment`, `stats`, `reap`, `init`, `publish`. `agenticket <command> --help` lists the options. Every ticket command takes `--json`, and `add --json` also reads a ticket object from stdin.
 
-Types are free-form. The type `test` is reserved for execution. Other examples include `bug`, `improvement` and `task`. Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
+Types are descriptive. Examples include `bug`, `improvement`, `task` and `test`. Priorities are `low`, `medium`, `high` and `critical`. `claim --next` takes the highest priority first, then the oldest ticket.
 
 For review findings, `add --by codex --model astra-6.2 --tag durability` records the reporting agent, the model that found the issue and the kind of bug separately. JSON input accepts `"model":"astra-6.2"`. Omit the model if unknown: `show --json` and `list --all --json` return `null` for unattributed tickets. Older binaries discard the model on write; upgrade all writers first.
 
@@ -192,64 +187,26 @@ Dependencies live in the `depends_on:` header of `.tickets/<id>.md`. Legacy tick
 
 `claim` hands out a lease and a token. The lease lasts `--ttl` (default 30m), and `heartbeat` extends it. On a claimed ticket, `heartbeat`, `release`, `done` and `cancel` need the current token. If an agent dies, its lease runs out and the next `claim` can take the ticket. `reap` writes expired leases back to disk.
 
-### Separate coding and test workers
+### One ticket from implementation through verification
 
-`agenticket swarm 5 --claude --herdr-desktop` takes coding work.
-Once a test is ready, `agenticket swarm 2 --test --claude --herdr-desktop`
-runs up to two ready test tickets concurrently. Use `--once` to drain
-the selected queue and exit. Each worker has its own claim and worktree.
+`agenticket swarm 5`, `list --available` and `claim --next` use the same
+ready set. Types and tags describe the work. An existing `test` ticket
+or a ticket tagged `isolated` is eligible under the same dependency,
+priority and lease rules as any other ticket. Manual list and claim
+commands still support explicit filters such as `--type bug`.
 
-| Worker command | Eligible work |
-| --- | --- |
-| `agenticket swarm 5` | All types except `test`, including repairs |
-| `agenticket swarm 2 --test` | Type `test` without the exact tag `isolated` |
-| `agenticket swarm 1 --test --isolated` | Type `test` with the exact tag `isolated` |
+The worker implements the change, adds regression coverage and checks
+one representative operation. Pick a check that takes seconds, ideally
+under two minutes. If a suite is the only entry point, expose a focused
+case. Fix any failure, then record the command and observation in the
+original ticket. Reserve broad runs, benchmarks, dedicated hardware and
+isolation for explicit operator requests.
 
-Reserve performance measurements and hardware tests with
-`agenticket add --type test --tag isolated --depends-on "$id" --title "Measure frame times" --body "$plan"`.
-For an existing open test use `agenticket update "$test_id" --add-tag isolated`.
-A tag on a bug never changes its worker role. An active claim cannot switch queues.
-
-Start the isolated supervisor on a dedicated, idle machine with the required
-devices. The flag selects tickets. It does not reserve CPUs, move work to
-another host or confirm hardware availability. Use one worker for exclusive
-measurements. The normal priority, dependency and claim rules still apply.
-
-For manual dispatch use `list --available --type test` or
-`claim --next --type test` for ordinary tests. Append `--tag isolated` for
-dedicated work. Without a type these commands skip all tests.
-`list --type test` shows both test queues. Explicit claims still respect
-dependencies. Restart old supervisors to pick up routing changes.
-
-For a project where developers write regression tests and leave all execution
-to testers, commit `.agenticket-defer-tests` beside the shared `.tickets`
-directory. The following example assumes the implementation has been pushed.
-Reuse the open smoke ticket on a retry.
-
-```sh
-smoke=$(agenticket add --type test --depends-on "$id" --title "Smoke check for $id" \
-  --body "On $(git rev-parse HEAD), run ./check.sh reload. Expect the previous value after invalid input.") &&
-agenticket done "$id" --token "$token" --test-ticket "$smoke" \
-  --implemented '1=load_config rejects missing keys, covered by test_missing_key' \
-  --note "$(git rev-parse HEAD) published. Test pending." &&
-agenticket publish "$id,$smoke" --push
-```
-
-With this marker, a coding ticket requires an open test with a plan and a
-direct dependency on it. The CLI checks the link under the claim lock and
-records the pending test ID. Completing the coding ticket makes the test
-eligible. A test worker builds as needed, executes the checks, and records the
-revision, actions and observations. A passing test closes with `done --note`
-and any required per-item evidence. No second smoke ticket is needed.
-On failure, link a repair bug as an additional prerequisite, preserve the
-other dependencies and hand the test back with `release --blocked --note`.
-Publish both records. Keep release approval dependent on verification.
-
-Both test queues let healthy checks finish without adding a wall-clock limit.
-Workers start long jobs in the background, monitor progress and collect the
-original exit status. A poll can expire while the test continues. Preserve
-stall detection, operation timeouts and performance checks. Keep incomplete
-evidence open and diagnose failures before rerunning a case.
+When upgrading, move unrequested release exercises to a manual checklist.
+Remove obsolete role flags from launch scripts. The CLI rejects the old
+`--test` and `--isolated` swarm flags so a saved test command cannot start
+arbitrary work. The old deferral marker has no effect. Existing supervisors
+keep their original dispatch policy until the next launch.
 
 ### Require completion reports for one project
 

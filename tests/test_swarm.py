@@ -121,14 +121,14 @@ if full:
     assert guidance.count("unattended") == 1
     assert "Decide routine questions yourself" in guidance and "Default to yes" in guidance
     assert "Keep your claim during automatic rate-limit waits" in guidance
-    if "Test worker." in guidance:
-        assert "Run only the assigned checks" in guidance and "Implement every requirement" not in guidance
-    else:
-        assert "Implement every requirement" in guidance
+    assert "Implement every requirement" in guidance
     assert "release --blocked" in guidance
     assert "done --implemented" in guidance
-else:
-    assert not guidance
+if Path(sys.argv[0]).name != "launcher":
+    assert "smallest relevant smoke check yourself on this ticket" in guidance
+    assert "only on explicit user request" in guidance and "--test-ticket" not in guidance
+if not full:
+    assert "unattended" not in guidance
 if Path(sys.argv[0]).name == "claude" and os.isatty(0):
     directory = Path(os.environ["CLAUDE_CONFIG_DIR"])
     storage = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"]
@@ -518,7 +518,7 @@ def test_store_and_wait_states(base):
     assert "0 in progress | 1 of 1 slots free" in watch("1", signal.SIGHUP)
     err = watch("2", signal.SIGTERM)
     assert err.count("waiting for prerequisites") == 1, err
-    assert dependent in err and f"-> {held}  coding  in progress by" in err and token not in err
+    assert dependent in err and f"-> {held}  in progress by" in err and token not in err
     assert show(repo, dependent)["status"] == "open"
     run(repo, BIN, "done", held, "--token", token)
     run(nested, BIN, "swarm", "1", "--once")
@@ -933,12 +933,14 @@ def test_blocked_start(base):
         assert "dispatching from" not in p.stderr and "\x1b" not in p.stderr
         return p.stderr
 
-    assert "No open tickets" in refuse("--plain", "--test")
+    assert "No open tickets" in refuse("--plain")
     assert not (repo / ".tickets").exists()
     run(repo, BIN, "swarm", "--explain", "--isolated", status=2)
     run(repo, BIN, "swarm", "7", "--explain", status=2)
     root = run(repo, BIN, "add", "--type", "bug", "--title", "Fix rollback\x1b[2J", "--by", "reporter",
                "--depends-on", "").strip()
+    root_token = json.loads(run(repo, BIN, "claim", root, "--by", "builder", "--json"))["claim_token"]
+    assert "Other workers have claimed every ticket" in refuse("--plain")
     first = run(repo, BIN, "add", "--type", "test", "--title", "Exercise rollback", "--depends-on", "").strip()
     owner = json.loads(run(repo, BIN, "claim", first, "--by", "tester", "--json"))["claim_token"]
     subprocess.run([BIN, "update", first, "--depends-on", root], cwd=repo,
@@ -949,90 +951,82 @@ def test_blocked_start(base):
     isolated = run(repo, BIN, "add", "--type", "test", "--tag", "isolated",
                    "--title", "Measure", "--depends-on", root).strip()
     before = run(repo, BIN, "list", "--json")
-    view = run(repo, BIN, "swarm", "--explain", "--test")
-    assert f"All 2 blocked tickets depend on {root}" in view and "0 ready" in view, view
-    assert f"-> {first}  ordinary tests  blocked, unclaimed" in view and second in view
-    assert f"-> {root}  coding  ready, unclaimed  Fix rollback?[2J" in view
-    assert "handed off by tester" in view and "filed by reporter" in view and isolated not in view
+    view = run(repo, BIN, "swarm", "--explain")
+    assert f"All 3 blocked tickets depend on {root}" in view and "0 ready" in view, view
+    assert f"-> {first}  blocked, unclaimed" in view and second in view
+    assert f"-> {root}  in progress by builder  Fix rollback?[2J" in view
+    assert "handed off by tester" in view and "filed by reporter" in view and isolated in view
+    assert root_token not in view
     for backend in ("--herdr-desktop", "--herdr", "--tmux", "--plain"):
-        assert view in refuse("--test", backend)
-    assert view in refuse("--test", "--plain", "--once")
-    dedicated = refuse("--test", "--isolated", "--plain")
-    assert "cannot start isolated tests" in dedicated and isolated in dedicated and root in dedicated
-    assert first not in dedicated and second not in dedicated
+        assert view in refuse(backend)
+    assert view in refuse("--plain", "--once")
     assert run(repo, BIN, "list", "--json") == before
     assert not any("claimed" in line for line in show(repo, second)["log"])
 
-    # A coding prerequisite can itself depend on an isolated test. Follow it
-    # through the other queue once even when two ordinary tickets share it.
+    # A test prerequisite is eligible for the same worker, even with a legacy tag.
+    run(repo, BIN, "release", root, "--token", root_token)
     hardware = run(repo, BIN, "add", "--type", "test", "--tag", "isolated",
                    "--title", "Device check", "--depends-on", "").strip()
     run(repo, BIN, "update", root, "--depends-on", hardware, "--by", "coordinator")
-    assert "cannot start coding" in refuse("--plain")
-    detail = refuse("--test", "--plain")
-    assert f"All 2 blocked tickets depend on {hardware}" in detail and "Further prerequisites" in detail
-    assert detail.count(f"-> {hardware}  isolated tests  ready, unclaimed") == 1
-    assert "dedicated runner" in detail and isolated not in detail
-    token = json.loads(run(repo, BIN, "claim", hardware, "--by", "lab", "--json"))["claim_token"]
-    claimed = refuse("--plain", "--test")
+    detail = run(repo, BIN, "swarm", "--explain")
+    assert f"All 4 blocked tickets depend on {hardware}" in detail and "1 ready" in detail
+    assert detail.count(f"-> {hardware}  ready, unclaimed") == 1
+    token = json.loads(run(repo, BIN, "claim", "--next", "--by", "lab", "--json"))["claim_token"]
+    claimed = refuse("--plain")
     assert "in progress by lab" in claimed and token not in claimed
     assert "ready, unclaimed" not in claimed and "Ready elsewhere" not in claimed
     run(repo, BIN, "done", hardware, "--token", token, "--note", "Device confirmed")
     token = json.loads(run(repo, BIN, "claim", root, "--by", "builder", "--json"))["claim_token"]
-    assert "Other workers have claimed every ticket" in refuse("--plain")
-    assert "in progress by builder" in refuse("--plain", "--test")
+    assert "in progress by builder" in refuse("--plain")
     run(repo, BIN, "done", root, "--token", token)
-    assert "1 ready" in run(repo, BIN, "swarm", "--explain", "--test")
-    assert "1 ready" in run(repo, BIN, "swarm", "--explain", "--test", "--isolated")
+    assert "2 ready" in run(repo, BIN, "swarm", "--explain")
     assert not events() and show(repo, first)["available"]
+    run(repo, BIN, "done", isolated, "--note", "Fixture complete")
 
     missing, cancelled = ticket(repo, "Lost"), ticket(repo, "Retired")
     run(repo, BIN, "update", first, "--depends-on", ",".join((root, missing, cancelled)))
     run(repo, BIN, "cancel", cancelled)
     (repo / ".tickets" / (missing + ".md")).unlink()
-    detail = refuse("--test", "--plain")
-    assert f"-> {missing}  missing" in detail and f"-> {cancelled}  coding  cancelled" in detail
+    detail = refuse("--plain")
+    assert f"-> {missing}  missing" in detail and f"-> {cancelled}  cancelled" in detail
     assert f"-> {root}" not in detail and "All 2 blocked tickets depend on" not in detail
 
-    # One expired lease is enough to start. A finite run leaves unrelated
-    # blockers visible and never takes the available dedicated measurement.
+    # One expired lease is enough to start. Unrelated blockers stay visible.
     retry = run(repo, BIN, "add", "--type", "test", "--title", "Resume", "--depends-on", "").strip()
     run(repo, BIN, "claim", retry, "--ttl", "1s", "--by", "previous")
     wait_for(lambda: show(repo, retry)["lease_expired"], "claim did not expire")
-    detail = run(repo, BIN, "swarm", "--explain", "--test")
+    detail = run(repo, BIN, "swarm", "--explain")
     assert f"{retry}  ready, expired claim" in detail and "in progress by previous" not in detail
-    p = subprocess.run([BIN, "swarm", "7", "--test", "--plain", "--once"], cwd=repo,
+    p = subprocess.run([BIN, "swarm", "7", "--plain", "--once"], cwd=repo,
                        text=True, capture_output=True, timeout=15)
     assert p.returncode == 0 and missing in p.stderr and cancelled in p.stderr, p
-    assert show(repo, retry)["status"] == "done" and show(repo, isolated)["available"]
+    assert show(repo, retry)["status"] == "done" and not show(repo, first)["available"]
     assert [e[1] for e in events() if e[0] == "start"] == [retry]
 
 
 def test_blocked_dashboard(base):
     repo = repo_at(base, "wait after work")
     repair = ticket(repo, "Fix keyboard")
+    token = json.loads(run(repo, BIN, "claim", repair, "--by", "builder", "--json"))["claim_token"]
     check = run(repo, BIN, "add", "--type", "test", "--title", "Keyboard test", "--depends-on", repair).strip()
     first = run(repo, BIN, "add", "--type", "test", "--title", "Other test", "--depends-on", "").strip()
     env = dict(os.environ, TERM="xterm-256color", TMUX_PANE="%1")
-    p = TerminalSupervisor([BIN, "swarm", "7", "--test", "--supervise", "tmux"], cwd=repo,
+    p = TerminalSupervisor([BIN, "swarm", "7", "--supervise", "tmux"], cwd=repo,
                            env=env, dashboard=True)
     p.resize(22, 100)
     try:
         view = p.frame("1 done", "0 ready", "1 blocked", f"Waiting on {repair}", "Keyboard test",
-                       f"-> {repair}  coding  ready, unclaimed  Fix keyboard", "agenticket swarm --explain --test")
-        assert "Ready elsewhere   1 coding" in view and show(repo, first)["status"] == "done"
-        token = json.loads(run(repo, BIN, "claim", repair, "--by", "builder", "--json"))["claim_token"]
-        view = p.frame("1 done", "in progress by builder")
-        assert token not in view and "ready, unclaimed" not in view and "Ready elsewhere" not in view
+                       f"-> {repair}  in progress by builder  Fix keyboard", "agenticket swarm --explain")
+        assert show(repo, first)["status"] == "done" and token not in view
         p.resize(5, 40)
         view = p.frame(f"Blocked by {repair}", "Ctrl-C drain")
         assert all(len(line) <= 40 for line in view.splitlines())
         p.resize(22, 100)
-        run(repo, BIN, "done", repair, "--token", token)
-        view = p.frame("2 done", "Waiting for tickets")
+        run(repo, BIN, "release", repair, "--token", token)
+        view = p.frame("3 done", "Waiting for tickets")
         assert "Blocked" not in view and repair not in view
-        assert show(repo, check)["status"] == "done"
-        assert [e[1] for e in events() if e[0] == "start"] == [first, check]
+        assert show(repo, repair)["status"] == "done" and show(repo, check)["status"] == "done"
+        assert [e[1] for e in events() if e[0] == "start"] == [first, repair, check]
     finally:
         p.close_terminal()
 
@@ -1057,7 +1051,7 @@ def test_live_dashboard(base):
         assert local not in rows and queued not in rows and "0 failed" not in view
         assert re.search(r"pause dashboard +\d+s +Haiku 5\.5 +Waiting", view), view
         assert rows.count("pause dashboard") == 1 and "Finishing" not in view, view
-        assert f"-> {local}  coding  waiting in this swarm  pause dashboard" in view, view
+        assert f"-> {local}  waiting in this swarm  pause dashboard" in view, view
         assert "/tmp/" not in view and "assigned to" not in view
         p.resize(9, 32)
         view = p.frame("Running  1/2", "Blocked", local, "Ctrl-C drain", "Ctrl-K cancel")
@@ -1503,7 +1497,7 @@ def test_blocked_worker(base):
 def check_drain(base, repo, env, flags):
     gate = base / "finish-worker"
     env = dict(env, HERDR_CALLS=str(repo / "calls"))
-    kind = "test" if "--test" in flags else "task"
+    kind = "test" if "--claude" in flags else "task"
     def add(title):
         return run(repo, BIN, "add", "--type", kind, "--title", title, "--depends-on", "").strip()
     tid = add("stop drain")
@@ -1548,10 +1542,10 @@ def test_supervisor_keys(base):
                    HC_TERMINAL_ID="t-supervisor")
         flags = ["--plain"] if mode in ("plain", "crash") else ["--supervise", mode]
         if mode != "crash":
-            drain_flags = [*flags, "--test", "--claude"] if mode == "herdr-desktop" else flags
+            drain_flags = [*flags, "--claude"] if mode == "herdr-desktop" else flags
             check_drain(base, repo_at(base, "drain " + mode), env, drain_flags)
         if mode == "herdr-desktop":
-            flags.extend(("--test", "--omp"))
+            flags.append("--omp")
             tid = run(repo, BIN, "add", "--type", "test", "--title", "stop test", "--depends-on", "").strip()
         else:
             tid = ticket(repo, "stop stubborn" if mode == "plain" else "stop worker")

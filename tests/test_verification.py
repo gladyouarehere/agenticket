@@ -1,4 +1,4 @@
-"""Exercise all three worker queues in a local repository, without model calls."""
+"""Exercise one mixed queue and same-ticket completion in a local repository, without model calls."""
 import json
 import os
 from pathlib import Path
@@ -34,29 +34,16 @@ token = os.environ['AGENTICKET_CLAIM_TOKEN']
 ticket = json.loads(subprocess.check_output([cli, 'show', tid, '--json']))
 # Exclusive creation catches duplicate assignments across workers.
 Path('started-' + tid).touch(exist_ok=False)
-if ticket['type'] == 'test':
-    assert 'Test worker.' in prompt and 'Implement every requirement' not in prompt
-    assert 'Never add a shell timeout or tool deadline' in prompt
-    assert 'background jobs' in prompt and 'actual exit status' in prompt
-    assert 'stall detection, operation timeouts and performance assertions' in prompt
-    assert 'retry an unchanged failure' in prompt and 'release --blocked' in prompt
-    assert ('Isolated queue.' in prompt) == ('isolated' in ticket['tags'])
-    assert ('Ordinary queue.' in prompt) == ('isolated' not in ticket['tags'])
-    extra = []
-    if ticket['title'].startswith('parallel'):
-        Path('ready-' + tid).touch()
-        limit = time.monotonic() + 8
-        while len(list(Path.cwd().glob('ready-*'))) < 2:
-            assert time.monotonic() < limit, 'the two test workers never overlapped'
-            time.sleep(.025)
-else:
-    assert 'Coding worker.' in prompt and 'Do not run tests' in prompt
-    assert 'background jobs' not in prompt
-    check = subprocess.check_output([cli, 'add', '--type', 'test', '--title', 'Smoke check',
-        '--body', 'On abc123 run check.sh and expect green', '--depends-on', tid], text=True).strip()
-    extra = ['--test-ticket', check]
+assert 'Test worker.' not in prompt and 'Coding worker.' not in prompt
+assert '--test-ticket' not in prompt
+if ticket['title'].startswith('parallel'):
+    Path('ready-' + tid).touch()
+    limit = time.monotonic() + 8
+    while len(list(Path.cwd().glob('ready-*'))) < 2:
+        assert time.monotonic() < limit, 'mixed assignments never overlapped'
+        time.sleep(.025)
 subprocess.run([cli, 'done', tid, '--token', token, '--note', 'abc123 fixture',
-                '--implemented', '1=fixture evidence', *extra], check=True)
+                '--implemented', '1=fixture evidence'], check=True)
 '''
 
 
@@ -71,74 +58,48 @@ def verify():
     harness.chmod(0o755)
     swarm = (binary, 'swarm', '2', '--worker', str(harness), '--plain', '--once')
     help_text = run(binary, 'swarm', '--help')
-    assert '--test' in help_text and '--isolated' in help_text
-    run(*swarm, '--test=yes', status=2)
-    run(*swarm, '--isolated', status=2)
-    run(*swarm, '--test', '--isolated=yes', status=2)
-    first, second = [add('parallel ' + name, 'test') for name in ('one', 'two')]
-    change = add('Fix failing smoke test', 'bug')
-    run(binary, 'update', change, '--add-tag', 'test,isolated')
-    run(binary, 'update', first, '--add-tag', 'performance,isolated-example')
-    dedicated = add('Dedicated measurement', 'test')
-    reserved = add('Wait for a build', 'test', change)
-    for check in (dedicated, reserved):
-        run(binary, 'update', check, '--add-tag', 'isolated')
-    isolated = ('--type', 'test', '--tag', 'isolated')
-    pending = add('blocked', 'test', change)
-    assert [t['id'] for t in cli('list', '--available', *isolated)] == [dedicated]
-    assert len(cli('list', '--type', 'test')) == 5
-    assert [t['id'] for t in cli('list', '--available')] == [change]
-    assert {t['id'] for t in cli('list', '--available', '--type', 'test')} == {first, second}
-    run(*swarm, '--test')
-    assert {p.name[8:] for p in Path.cwd().glob('started-*')} == {first, second}
-    assert cli('show', pending)['status'] == cli('show', change)['status'] == 'open'
-    run(binary, 'claim', '--next', '--type', 'test', status=2)
-    run(*swarm, '--isolated', '--test')
-    assert cli('show', dedicated)['status'] == 'done'
-    assert cli('show', reserved)['status'] == 'open'
-    assert cli('show', change)['status'] == 'open'
+    assert '--test' not in help_text and '--isolated' not in help_text
+    for flag in ('--test', '--isolated', '--test=yes'):
+        run(*swarm, flag, status=2)
+    first = add('parallel change', 'bug')
+    second = add('parallel check', 'test')
+    run(binary, 'update', second, '--add-tag', 'isolated')
+    follow = add('follow-up', 'task', first + ',' + second)
+    plain = add('regular check', 'test', follow)
+    ready = {first, second}
+    assert {t['id'] for t in cli('list', '--available')} == ready
+    assert [t['id'] for t in cli('list', '--available', '--type', 'test')] == [second]
+    assert [t['id'] for t in cli('list', '--available', '--tag', 'isolated')] == [second]
+    run(binary, 'claim', plain, status=1)
     run(*swarm)
-    assert cli('show', change)['status'] == 'done'
-    assert cli('show', reserved)['status'] == 'open'
-    todo = cli('list', '--available', '--type', 'test')
-    assert len(todo) == 2 and all(t['depends_on'] == [change] for t in todo)
-    assert 'tests NOT RUN, pending tk-' in cli('show', change)['log'][-1]
-    run(binary, 'claim', '--next', status=2)
-    run(*swarm, '--test', '--isolated')
-    assert cli('show', reserved)['status'] == 'done'
-    assert len(cli('list', '--available', '--type', 'test')) == 2
-    run(*swarm, '--test')
+    expected = ready | {follow, plain}
+    assert {p.name[8:] for p in Path.cwd().glob('started-*')} == expected
+    assert {t['id'] for t in cli('list', '--all')} == expected
     assert not cli('list')
+    for key in expected:
+        ticket = cli('show', key)
+        assert ticket['status'] == 'done' and 'fixture evidence' in ticket['log'][-1]
 
-    pinned = add('Manual isolation', 'test')
-    run(binary, 'update', pinned, '--add-tag', 'isolated')
-    manual = cli('claim', '--next', *isolated)
-    assert manual['id'] == pinned
-    run(binary, 'update', pinned, '--rm-tag', 'isolated', status=1)
-    run(binary, 'done', pinned, '--token', manual['claim_token'],
-        '--note', 'Fixture checked', '--implemented', '1=manual queue selection')
-
-    parent = add('parent')
+    # A legacy marker or a type change must never require a second ticket.
+    key = add('manual', 'test')
+    run(binary, 'update', key, '--add-tag', 'isolated')
     claim = cli('claim', '--next')
-    assert claim['id'] == parent
-    run(binary, 'update', parent, '--type', 'test', status=1)
-    finish = (binary, 'done', parent, '--token', claim['claim_token'],
-              '--note', 'abc123', '--implemented', '1=source and regression')
+    assert claim['id'] == key
+    run(binary, 'update', key, '--type', 'task', '--rm-tag', 'isolated')
+    finish = (binary, 'done', key, '--token', claim['claim_token'])
     run(*finish, status=1)
-    for wrong in (add('other', 'test'), add('wrong type', 'bug', parent),
-                  add('empty', 'test', parent, ''), add('blank', 'test', parent, '  '), first):
-        run(*finish, '--test-ticket', wrong, status=1)
-    assert cli('show', parent)['status'] == 'in_progress'
-    linked = add('check parent', 'test', parent)
-    run(binary, 'claim', linked, status=1)
-    run(*finish, '--test-ticket', linked)
-    check = cli('claim', linked)
-    run(binary, 'update', linked, '--add-tag', 'isolated', status=1)
+    finish += ('--note', 'abc123 smoke passed', '--implemented', '1=source and regression')
+    run(*finish, '--test-ticket', first, status=1)
     repair = add('repair', 'bug')
-    run(binary, 'update', linked, '--depends-on', parent + ',' + repair)
-    run(binary, 'done', linked, '--token', check['claim_token'], '--note', 'blocked',
-        '--implemented', '1=not yet', status=1)
-    assert cli('show', linked)['status'] == 'in_progress'
+    run(binary, 'update', key, '--depends-on', repair)
+    run(*finish, status=1)
+    assert cli('show', key)['status'] == 'in_progress'
+    manual = cli('claim', '--next', '--type', 'bug')
+    assert manual['id'] == repair
+    run(binary, 'done', repair, '--token', manual['claim_token'], '--note', 'checked',
+        '--implemented', '1=repair verified')
+    run(*finish)
+    assert 'pending' not in cli('show', key)['log'][-1]
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -148,4 +109,4 @@ with tempfile.TemporaryDirectory() as tmp:
     os.environ['HOME'] = tmp
     os.chdir(tmp)
     verify()
-print('Coding, ordinary and isolated routing, parallel execution, dependencies and pending evidence passed')
+print('Mixed dispatch, dependency order and same-ticket completion passed')

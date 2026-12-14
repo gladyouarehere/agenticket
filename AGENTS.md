@@ -6,7 +6,7 @@ Before editing code, documentation or tickets, switch to the topic branch for th
 
 Start a swarm from the intended topic branch. When working on this repository, each worker prepares its own linked worktree and integrates completed changes on that topic branch. Commit the ticket records and generated `TICKETS.md` on the same topic branch.
 
-After each completed change, run the relevant checks and push to the matching remote topic branch. On the first push, set its upstream. Verify the destination before each push, including when a local worker branch already tracks `origin/main`. When the topic is ready, push it directly to remote `main` as a fast-forward with `agenticket push origin HEAD:main`, which locks both push URLs; no pull request is needed.
+Before closing a ticket, run the smallest relevant smoke check yourself and record the actual result on that ticket. Aim for seconds and keep it under two minutes where practical. Run full suites, benchmarks, hardware checks or isolated runs only on explicit request. Push to the matching remote topic branch. On the first push, set its upstream. Verify the destination before each push, including when a local worker branch already tracks `origin/main`. When the topic is ready, push it directly to remote `main` as a fast-forward with `agenticket push origin HEAD:main`, which locks both push URLs; no pull request is needed.
 
 Review the diff and stage only the intended changes. Do not include unrelated work or force-push. If checks, the commit, or the push fail, report what failed and what remains uncommitted or unpushed.
 

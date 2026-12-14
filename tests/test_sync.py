@@ -175,6 +175,9 @@ def test_dispatch(base, dirty):
 def test_launch_dependencies(base):
     repo, other, first = checkout(base)
     test = cli(other, 'add', '--title', 'Check the release', '--type', 'test', '--depends-on', '')['id']
+    # A ready test would be dispatched too. Use an unresolved cancelled
+    # prerequisite so a clean upstream revision can resolve it later.
+    cli(other, 'cancel', test, '--note', 'Waiting on a replacement')
     cli(other, 'update', first, '--depends-on', test)
     git(other, 'add', '.tickets', 'TICKETS.md')
     blocked = commit(other, 'gated')
@@ -184,9 +187,10 @@ def test_launch_dependencies(base):
     assert '1 ready' in run(repo, BIN, 'swarm', '--explain').stdout
     assert snapshot(repo) == before
     err = run(repo, *swarm, ok=False).stderr
-    assert 'cannot start coding' in err and first in err and test in err and 'ordinary tests' in err
+    assert 'cannot start' in err and first in err and test in err and 'cancelled' in err
     assert git(repo, 'rev-parse', 'HEAD') == blocked and not (base / 'observations').exists()
     assert not any('claimed' in line for line in cli(repo, 'show', first)['log'])
+    cli(other, 'reopen', test)
     cli(other, 'done', test, '--note', 'Release checked')
     git(other, 'add', '.tickets', 'TICKETS.md')
     commit(other, 'ungated')
@@ -258,8 +262,12 @@ if __name__ == '__main__':
     for role in ('AUTHOR', 'COMMITTER'):
         os.environ[f'GIT_{role}_NAME'] = 'Sync Test'
         os.environ[f'GIT_{role}_EMAIL'] = 'sync@example.invalid'
-    for test in (test_checkout, test_unavailable, test_launch_dependencies, test_conflicts, test_protected_files, test_untracked,
-                 lambda p: test_dispatch(p, False), lambda p: test_dispatch(p, True)):
+    tests = (test_checkout, test_unavailable, test_launch_dependencies, test_conflicts, test_protected_files,
+             test_untracked, lambda p: test_dispatch(p, False), lambda p: test_dispatch(p, True))
+    if sys.argv[2:]:
+        named = {test.__name__: test for test in tests if test.__name__.startswith('test_')}
+        tests = [named[name] for name in sys.argv[2:]]
+    for test in tests:
         with tempfile.TemporaryDirectory(prefix='agenticket sync ') as tmp:
             base = Path(tmp)
             os.environ['HOME'] = str(base)

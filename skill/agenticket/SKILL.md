@@ -11,17 +11,13 @@ description: Manage local, git-friendly tickets with the agenticket CLI. Use thi
 
 The swarm supervisor is built into the C99 CLI. It uses Git and the selected harness executables. When asked to keep N workers processing tickets, run `agenticket swarm N` from the intended Git branch. Select built-in harnesses with `--codex` (default), `--omp`, `--pi`, `--claude` or `--antigravity` (alias `--agy`). Each accepts an optional `MODEL[:LEVEL]` and can be repeated. For example, `agenticket swarm 5 --codex gpt-6.2-sol:high --omp --claude sonnet` mixes three selections. The supervisor shuffles each cycle and waits for new tickets when idle. Use `--once` for a finite run or `--worker /path/to/launcher[:MODEL]` for a custom launcher.
 
-Use `agenticket swarm N --test` for ordinary test tickets and `agenticket swarm 1 --test --isolated` on a dedicated runner for tests marked `--type test --tag isolated`. Mark measurements and hardware checks that require a dedicated environment at creation. The flag selects a queue only. Confirm machine availability and required devices before measuring. Never launch isolated work on a shared worker host.
+One swarm handles every ticket. Types (including `test`) and tags describe the work. Use `agenticket list --available` or `agenticket claim --next` for the same ready set. Only narrow by type or tag when the user requests it. Keep genuine dependencies and respect active claims.
 
-Normal swarms, `claim --next` and `list --available` skip all test tickets. For manual dispatch add `--type test` for ordinary checks or `--type test --tag isolated` for dedicated checks. Only exact type `test` enters either test queue. Keep implementation, writing regressions and repairs on normal tickets, even when they concern performance.
+At least one ticket must be ready at startup. Otherwise the command exits with status 1 before opening a supervisor or contacting a model. Use `agenticket swarm --explain` for local blockers and owners without fetching or claiming. Follow each arrow to its prerequisite. Check missing or cancelled prerequisites and use `agenticket show ID` for the history. Once started, the supervisor resumes when work becomes available. A finite `--once` run drains available work.
 
-Launching a swarm requires one ready ticket in the selected queue. When nothing can start, the command exits with status 1 before opening a supervisor or contacting a model. Inspect the local queue with `agenticket swarm --explain`, `agenticket swarm --explain --test` or `agenticket swarm --explain --test --isolated`. These commands never fetch or claim work. Follow each arrow from a blocked ticket to its prerequisite. Check the owner, queue, handoff and any missing or cancelled prerequisites. Use `agenticket show ID` for the history. Preserve genuine dependencies. A running supervisor shows new blockers and waits for work to become available unless launched with `--once`.
+**Check your own change on the same ticket.** Write the regressions and run the smallest meaningful smoke check yourself. Exercise just the changed operation, usually in seconds and ideally under two minutes. If only a large suite covers it, expose a focused case. Fix failures, then record the command, revision and observed behavior on the original ticket. Never generate a separate test ticket for normal development.
 
-**When the project has `.agenticket-defer-tests` beside its shared store**, coding workers implement every requirement, author the regressions, review and publish. Defer all test execution, including smoke checks, even when older tickets request a run. Create or reuse an open ticket with `--type test --depends-on "$id"` and give the revision, setup, exact check and expected observations in its body. Complete the coding ticket with `done "$id" --test-ticket "$smoke"`, applicable evidence flags and a note stating that verification is pending. Publish both with `agenticket publish "$id,$smoke" --push`. This replaces the development smoke instructions below.
-
-**Test workers** run only the assigned verification and record real evidence. No product or test code edits. Close a successful test with a note covering the revision, checks and observations and any required per-item evidence. No recursive smoke ticket. On failure create or reuse a bug, add it to the test's dependencies without losing existing prerequisites, record the failure and hand off via `release --blocked --note`. Publish both records. Leave missing evidence open.
-
-Let healthy tests finish regardless of elapsed time. Start long checks as background jobs without a shell `timeout` or tool deadline. Keep the job ID and log, check progress periodically and collect the test's own exit status. If a poll expires, keep watching the original job. Preserve the runner's stall detection, operation timeouts and performance assertions. On a suspected hang, inspect the last checkpoint and child activity. Record a confirmed stall or interruption as incomplete. Reuse valid passes and never retry an unchanged failure.
+Run full suites, benchmarks, isolated checks or hardware exercises only when the user explicitly requests them. A legacy ticket or tag alone does not request these runs. Let active checks finish. Preserve stall detection, operation timeouts, assertions and evidence of interruptions. For an explicitly requested long check, start a tracked job and collect its own exit status.
 
 Each supervisor runs up to N workers of its own. Supervisors share the ticket queue and claim tickets atomically. Use a trusted checkout. Built-in workers run unattended with full access by default. Decide routine questions yourself and default to yes for setup relevant to the ticket. `--no-full-access` keeps the harness's configured approval policy. Custom launchers manage their own permissions.
 
@@ -42,7 +38,7 @@ A closed ticket's record must reach the upstream branch: run `agenticket publish
 ## Every open ticket is actionable work
 
 - **`.tickets/` holds concrete work meant to be implemented (`bug`, `improvement`, `task`), not unworkable wishlists.** Rough or unscheduled ideas belong in the project's design document (`DESIGN.md` or roadmap) — do **not** file open `--type idea` tickets that workers are forbidden to claim. Only create a ticket once it is concrete, self-contained work that an implementing agent can pick up and finish.
-- **Any available open ticket in your assigned queue may be claimed.** Respect `depends_on` (never bypass unfinished prerequisites) and any explicit `--type` or `--tag` filter the user asks for. Never invent extra tag or type filters (such as a retired release tag) that hide ready open tickets and leave workers idle.
+- **Any available open ticket in the shared queue may be claimed.** Respect `depends_on` (never bypass unfinished prerequisites) and any explicit `--type` or `--tag` filter the user asks for. Never invent extra tag or type filters (such as a retired release tag) that hide ready open tickets and leave workers idle.
 - **Only wait when nothing in your queue is truly available** (every remaining open ticket is claimed by another worker or blocked by `depends_on`). Never enter a polling loop on an empty tag filter while open tickets sit unclaimed.
 
 ## Use one Git worktree per working agent, not per ticket
@@ -165,7 +161,7 @@ format=$(agenticket add --title "Share project validation between editor and ind
 agenticket add --title "Keep the current project open on validation failure" --depends-on "$format" \
   --body 'In editor.py open_project, call project.read_project before replacing the current model. Display the ProjectError path on failure. Extend tests/test_editor.py and run python3 -m unittest tests.test_editor. Open A, edit it, then open an unsupported version B. A must retain the edit. A valid B must still open.'
 agenticket add --title "Skip invalid projects during indexing" --depends-on "$format" \
-  --body 'In indexer.py scan, use project.read_project for each file. Catch ProjectError per file and report its path once. Extend tests/test_indexer.py and run python3 -m unittest tests.test_indexer. Scan valid A, malformed B, valid C in order. Only A and C should be searchable.'
+  --body 'In indexer.py scan, use project.read_project for each file. Catch ProjectError per file and report its path once. Extend tests/test_indexer.py and run python3 -m unittest tests.test_indexer.IndexTests.test_malformed_file. Scan valid A, malformed B, valid C in order. Only A and C should be searchable.'
 ```
 
 Use `update <id> --depends-on ID[,ID...]` to replace the entire list on an existing ticket (`''` clears it). Dependencies mentioned only in a design document or ticket body are **not** enforced.
@@ -178,7 +174,7 @@ agenticket add \
   --type bug \
   --priority high \
   --title "Reject an empty key without crashing" \
-  --body 'In src/parser.c parse_key, reject =value with ERR_EMPTY_KEY before reading the first key byte. Add both =value and a=value to tests/parser.c. Run make test and verify the first returns the error without crashing and the second still parses.' \
+  --body 'In src/parser.c parse_key, reject =value with ERR_EMPTY_KEY before reading the first key byte. Add both =value and a=value to tests/parser.c. Run the parse_key case and verify the first returns the error without crashing and the second still parses.' \
   --tag parser,crash \
   --by "${AGENTICKET_AGENT:-agent}" \
   --json
