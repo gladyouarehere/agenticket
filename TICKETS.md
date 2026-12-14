@@ -28,6 +28,7 @@ No active tickets.
 | [tk-0f4422](.tickets/tk-0f4422.md) | done | high | improvement | Cancel assigned swarm workers and return their tickets on supervisor Ctrl+C |  |
 | [tk-9d6266](.tickets/tk-9d6266.md) | done | high | improvement | Keep test swarms from adding time limits to healthy checks |  |
 | [tk-5af0f4](.tickets/tk-5af0f4.md) | done | high | bug | Keep Claude swarm workers connected to the selected account across token refresh and login |  |
+| [tk-8438b0](.tickets/tk-8438b0.md) | done | high | improvement | Remove the duplicate swarm supervisor shortcut |  |
 | [tk-50e3ea](.tickets/tk-50e3ea.md) | done | medium | improvement | Document repo-relative path and no-PII rules in SKILL.md and README.md |  |
 | [tk-784271](.tickets/tk-784271.md) | done | medium | improvement | Claude Code can bypass the worktree workflow when delegating ticket work |  |
 | [tk-9d4651](.tickets/tk-9d4651.md) | done | medium | improvement | Require a successful ticket claim before creating a worktree |  |
