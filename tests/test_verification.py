@@ -36,6 +36,10 @@ ticket = json.loads(subprocess.check_output([cli, 'show', tid, '--json']))
 Path('started-' + tid).touch(exist_ok=False)
 if ticket['type'] == 'test':
     assert 'Test worker.' in prompt and 'Implement every requirement' not in prompt
+    assert 'Never add a shell timeout or tool deadline' in prompt
+    assert 'background jobs' in prompt and 'actual exit status' in prompt
+    assert 'stall detection, operation timeouts and performance assertions' in prompt
+    assert 'retry an unchanged failure' in prompt and 'release --blocked' in prompt
     assert ('Isolated queue.' in prompt) == ('isolated' in ticket['tags'])
     assert ('Ordinary queue.' in prompt) == ('isolated' not in ticket['tags'])
     extra = []
@@ -47,6 +51,7 @@ if ticket['type'] == 'test':
             time.sleep(.025)
 else:
     assert 'Coding worker.' in prompt and 'Do not run tests' in prompt
+    assert 'background jobs' not in prompt
     check = subprocess.check_output([cli, 'add', '--type', 'test', '--title', 'Smoke check',
         '--body', 'On abc123 run check.sh and expect green', '--depends-on', tid], text=True).strip()
     extra = ['--test-ticket', check]

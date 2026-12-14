@@ -5099,7 +5099,12 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
                         prompt, s->base);
     if (s->queue != QUEUE_CODE) {
         prompt = sw_fmt("%s\nTest worker. %s Run only the assigned checks and record the revision, commands and "
-                        "observations. Do not edit product code or tests. Only close after a pass. On failure "
+                        "observations. Do not edit product code or tests. Let healthy checks finish. Never add a "
+                        "shell timeout or tool deadline to a test. Start long checks as background jobs from the "
+                        "outset, monitor progress and collect the actual exit status. A polling timeout is not "
+                        "a test failure. Keep stall detection, operation timeouts and performance assertions. "
+                        "Preserve evidence on a stall or interruption. Never restart a running check or retry "
+                        "an unchanged failure. Only close after a pass. On failure "
                         "file or reuse a bug for a coding worker, add it to this ticket's dependencies, "
                         "preserve existing dependencies, publish the records and hand off with release --blocked "
                         "--note. Never create a follow-up smoke test for a test ticket.", prompt,

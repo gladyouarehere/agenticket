@@ -197,6 +197,12 @@ On failure, link a repair bug as an additional prerequisite, preserve the
 other dependencies and hand the test back with `release --blocked --note`.
 Publish both records. Keep release approval dependent on verification.
 
+Both test queues let healthy checks finish without adding a wall-clock limit.
+Workers start long jobs in the background, monitor progress and collect the
+original exit status. A poll can expire while the test continues. Preserve
+stall detection, operation timeouts and performance checks. Keep incomplete
+evidence open and diagnose failures before rerunning a case.
+
 ### Require completion reports for one project
 
 Commit a file named `.agenticket-require-completion` beside the shared `.tickets` directory. This enables checks for manual and swarm work, including linked worktrees. Write requirements as top-level lines beginning with `1. `, `2. ` or `3) `. Review all requirements against the implementation and regression code, then record distinct evidence for each number. For an unnumbered ticket use 1 for the whole scope.
