@@ -25,7 +25,9 @@ Interactive launches open Herdr by default. Use `--herdr-desktop` for the deskto
 
 The supervisor fetches the launch branch's upstream before each dispatch batch. It fast-forwards that checkout when safe and shows the result on the dashboard. Each worker gets the selected commit in `AGENTICKET_BASE`, even when local changes hold the checkout back. A fetch failure with a known upstream or diverged history pauses new assignments. Never reset, stash or clean the launch checkout to get past a warning.
 
-Ctrl-C in the supervisor stops new assignments. The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
+In the **Supervisor** tab or `--plain` terminal, use `Ctrl-C` to stop this swarm's workers and return their unfinished tickets. Use `Ctrl-\` to stop new assignments and let current workers finish. Keys in a worker tab go to the harness. A crash or interruption preserves the registered branch and last checkpoint. Check the handoff and existing worktree before resuming. If the supervisor reports unconfirmed shutdown, verify that the worker and its tools have stopped before reusing the checkout.
+
+The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
 
 Keep your claim during an automatic rate-limit wait. The swarm renews the original lease. A live worker with an ordinary release appears as `Waiting` and still holds a slot. An explicit `release --blocked` is final. It frees the slot and shows `Handed off` even while the interactive session stays open for publication and idle cleanup. Never resume that assignment.
 

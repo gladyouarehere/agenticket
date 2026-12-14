@@ -68,6 +68,19 @@ swarm: codex model '6.2-sol' not found.
        Did you mean --codex gpt-6.2-sol:high?
 ```
 
+### Stopping a swarm
+
+Use the **Supervisor** tab or the terminal running `--plain`. Keys in a worker tab go to that agent.
+
+| Key | Effect on this swarm |
+| --- | --- |
+| `Ctrl+C` | Stop dispatch, shut down the workers in parallel and return their unfinished tickets to the shared queue. |
+| `Ctrl+\` | Stop dispatch and let assigned workers finish. The supervisor exits and their leases keep renewing. |
+
+These controls apply to coding and test swarms. A worker crash also returns the assignment. A stopped worker's registered branch, edits and last checkpoint remain available for the next claim. Completed tickets, explicit handoffs and other workers' claims are preserved. Other supervisors can take returned tickets immediately. If shutdown cannot be confirmed, check the worker log and the worktree before resuming.
+
+The supervisor handles `SIGINT` as `Ctrl+C` and `SIGQUIT` as `Ctrl+\`. Sending `SIGTERM` or hanging up the supervisor lets assigned workers finish. Killing the whole process tree with `SIGKILL` can prevent cleanup and leave a lease until it expires.
+
 Workers waiting for a rate limit to reset keep their claims and slots. The swarm renews each original claim during the wait. A plain release can also resume, so its live session still occupies a slot. If a concrete blocker prevents further work, use `release --blocked --note "blocker, attempts, progress and next action"`, publish the record and exit. This is a final handoff. The ticket stays open and the slot becomes available even if Herdr keeps the tab open. The supervisor leaves the blocker for review in this run unless it is waiting on a prerequisite.
 
 On the dashboard, **Running** counts occupied slots. **Waiting** marks a live worker whose ticket is open. **Handed off** and **Finishing** have free slots. The time beside the title is the age of the assignment. In Herdr and Herdr Desktop, a finishing or handed-off tab stays open for follow-ups until it has been idle for 10 minutes. After 30 minutes the supervisor leaves any remaining finishing tab open.

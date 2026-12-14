@@ -4135,8 +4135,15 @@ static int cmd_stats(const char *opt_dir, int argc, char **argv) {
     return 0;
 }
 
-/* Native swarm supervisor. Each assignment forks a lease keeper so a terminal
- * interrupt can stop dispatch independently of work already under way. */
+/* Each assignment has a detached lease keeper. On cancellation the supervisor
+ * signals its own keepers, which stop their harnesses before returning work. */
+static volatile sig_atomic_t sw_stop;
+static bool sw_keeper;
+
+static void sw_interrupt(int sig) {
+    if (sw_stop != SIGINT) sw_stop = sig;
+}
+
 typedef struct SwAlloc {
     void *ptr;
     struct SwAlloc *older;
@@ -4295,7 +4302,11 @@ static int sw_run_input(const char *cwd, const char *const *args, const StrBuf *
     return n < 0 || !written ? 1 : rc;
 }
 
+static int sw_run_bounded(const char *cwd, const char *const *args, int seconds, StrBuf *out, bool quiet);
+
 static int sw_run_io(const char *cwd, const char *const *args, StrBuf *out, bool quiet) {
+    /* A hung terminal launcher or heartbeat must not swallow a cancellation. */
+    if (sw_keeper) return sw_stop ? 1 : sw_run_bounded(cwd, args, 20, out, quiet);
     return sw_run_input(cwd, args, NULL, out, quiet);
 }
 
@@ -4531,18 +4542,31 @@ static SwWorker *sw_next(Swarm *s) {
     return &s->workers[s->rotation];
 }
 
-static bool sw_owned(Swarm *s, const Ticket *t, const char *cwd, const char *action, const char *option,
-                     const char *value) {
-    bool stopped = !strcmp(action, "release") && completion_required(s->store);
-    const char *args[] = {s->cli,    "--dir",        s->store, action, t->id,
-                          "--token", t->claim_token, option,   value,  stopped ? "--blocked" : NULL, NULL};
-    int rc = sw_run(cwd, args, NULL);
-    return rc == 0 || rc == 3;
-}
+enum { SW_UNCONFIRMED = 5, SW_RETURNED = 6 };
 
-static void sw_release(Swarm *s, const Ticket *t) {
-    sw_owned(s, t, s->root, "release", "--note",
-             "Swarm stopped before completion.");
+/* A supervisor returning an interrupted assignment is independent of the
+ * worker's completion policy. Check both identifiers under the write lock.
+ * The lifecycle entry must not shadow the last real checkpoint in handoff. */
+static int sw_return(const Swarm *s, const SwJob *job, const char *log) {
+    int lock = acquire_lock(s->store);
+    if (lock < 0) return SW_UNCONFIRMED;
+    Ticket t;
+    int result = 1; /* Another owner or a final transition won the race. */
+    if (!load_ticket_file(s->store, job->id, true, &t)) result = SW_UNCONFIRMED;
+    else if (t.status == STATUS_IN_PROGRESS && *job->token && *job->assignment_id &&
+             !strcmp(t.claim_token, job->token) && !strcmp(t.assignment_id, job->assignment_id)) {
+        ticket_record_handoff(&t, sw_stop ? "interrupted" : "worker_exit");
+        ticket_clear_claim(&t);
+        t.status = STATUS_OPEN;
+        t.updated_at = time(NULL);
+        const char *reason = sw_stop ? "Swarm interrupted" : "Worker stopped before completion";
+        ticket_append_log(&t, t.updated_at, "swarm",
+                          sw_fmt("%s. Ticket returned.%s%s", reason, log ? " Log " : "", log ? sw_basename(log) : ""));
+        result = save_ticket_and_refresh(s->store, &t) ? SW_RETURNED : SW_UNCONFIRMED;
+    }
+    ticket_free(&t);
+    release_lock(lock);
+    return result;
 }
 
 static bool sw_char(JsonParser *jp, char c) {
@@ -5019,10 +5043,14 @@ static bool sw_renew(Swarm *s, const Ticket *t, time_t *renew) {
     if (now < *renew) return true;
     *renew = now + 60;
     if (sw_assignment_status(s, t, NULL) != STATUS_IN_PROGRESS) return true;
-    if (sw_owned(s, t, s->root, "heartbeat", "--ttl", "30m")) return true;
+    int rc = SW_RUN(s->root, s->cli, "--dir", s->store, "heartbeat", t->id,
+                    "--token", t->claim_token, "--ttl", "30m");
+    if (!rc || rc == 3) return true;
     /* A release or close can race the heartbeat. */
     return sw_assignment_status(s, t, NULL) != STATUS_IN_PROGRESS;
 }
+
+static bool sw_end_tree(pid_t harness, int *status);
 
 static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
     time_t renew = time(NULL) + 60;
@@ -5031,17 +5059,15 @@ static int sw_monitor_harness(pid_t pid, const Ticket *t, Swarm *s) {
         pid_t ended = waitpid(pid, &status, WNOHANG);
         if (ended == pid) {
             kill(-pid, SIGKILL);
+            if (!sw_end_tree(0, &status)) return SW_UNCONFIRMED;
             if (WIFEXITED(status) && !WEXITSTATUS(status)) return 0;
             fprintf(stderr, "swarm: worker exited with status %d\n",
                     WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
             return 1;
         }
-        if (ended < 0 && errno != EINTR) return 1;
-        if (!sw_renew(s, t, &renew)) {
-            kill(-pid, SIGKILL);
-            sw_wait(pid);
-            return 1;
-        }
+        if (ended < 0 && errno != EINTR) return SW_UNCONFIRMED;
+        if (sw_stop || !sw_renew(s, t, &renew))
+            return sw_end_tree(pid, &status) ? 1 : SW_UNCONFIRMED;
         sw_pause(200);
     }
 }
@@ -5158,7 +5184,12 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     }
     if (agy) args[n++] = s->supervise ? "-i" : "-p";
     args[n] = prompt;
+    if (sw_stop) return 1;
     if (s->supervise) return sw_interactive(t, w, s, args);
+#ifdef __linux__
+    /* A plain worker can also leave background tools in separate sessions. */
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1);
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
@@ -5170,8 +5201,6 @@ static int sw_harness(const Ticket *t, const SwWorker *w, Swarm *s) {
     (void)setpgid(pid, pid);
     return sw_monitor_harness(pid, t, s);
 }
-
-static volatile sig_atomic_t sw_stop;
 
 static void sw_quote(StrBuf *b, const char *s) {
     sb_append(b, " '");
@@ -5274,7 +5303,7 @@ static const char *sw_desktop_create(const char *const *args) {
             fprintf(stderr, "swarm: Herdr Desktop %s failed (exit %d): %s\n", args[2], rc,
                     error ? error : reply.len ? reply.data : "no response");
         sb_free(&reply);
-        if (!retry) return NULL;
+        if (!retry || sw_stop) return NULL;
         sw_pause(100);
     }
 }
@@ -5350,6 +5379,18 @@ static int sw_readable(int fd, int milliseconds) {
     return ready;
 }
 
+/* Bound the race between checking the signal flag and entering poll, even
+ * when the mux hasn't connected yet or the idle polling interval is long. */
+static int sw_wait_pane(int fd, int milliseconds) {
+    while (!sw_stop && milliseconds > 0) {
+        int slice = milliseconds > 200 ? 200 : milliseconds;
+        int ready = sw_readable(fd, slice);
+        if (ready) return ready;
+        milliseconds -= slice;
+    }
+    return 0;
+}
+
 static int sw_pane_socket(const char *path, bool server) {
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
@@ -5369,6 +5410,15 @@ static int sw_pane_socket(const char *path, bool server) {
  * follow-ups without holding a slot. */
 #define SW_CLOSE 'C'
 static bool sw_unpublished;
+
+/* Closing the socket alone would race the pane's process-tree cleanup. */
+static int sw_close_pane(int fd) {
+    char request = SW_CLOSE, ack;
+    (void)sw_transfer(fd, &request, 1, true);
+    if (sw_readable(fd, 5500) > 0 && sw_transfer(fd, &ack, 1, false) &&
+        (ack == '0' || ack == '1')) return 0;
+    return SW_UNCONFIRMED;
+}
 
 static double sw_now(void) {
     struct timespec now;
@@ -5401,6 +5451,8 @@ static void sw_drain(int fd, StrBuf *out) {
 /* Run a bounded command without credential prompts. Without out, its output
  * is discarded. With out, stdout is captured and stderr is kept unless quiet. */
 static int sw_run_bounded(const char *cwd, const char *const *args, int seconds, StrBuf *out, bool quiet) {
+    sig_atomic_t initial_stop = sw_stop; /* Allow bounded cleanup after a stop. */
+    if (initial_stop && !sw_keeper) return -1;
     int fd[2] = {-1, -1};
     if (out && pipe(fd)) return -1;
     pid_t pid = fork();
@@ -5438,12 +5490,12 @@ static int sw_run_bounded(const char *cwd, const char *const *args, int seconds,
             break;
         }
         if (ended < 0 && errno != EINTR) break;
-        if (sw_now() >= deadline) {
+        if (sw_stop != initial_stop || sw_now() >= deadline) {
             kill(-pid, SIGKILL);
             (void)sw_wait(pid);
             break;
         }
-        sw_pause(100);
+        sw_pause(sw_keeper ? 20 : 100);
     }
     if (out) {
         sw_drain(fd[0], out);
@@ -5555,7 +5607,11 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
     int published = 2; /* Not checked yet. */
     bool reminded = false;
     for (;;) {
-        int ready = sw_readable(fd, (int)(interval * 1000));
+        int ready = sw_wait_pane(fd, (int)(interval * 1000));
+        if (sw_stop) {
+            (void)sw_close_pane(fd);
+            return false;
+        }
         if (ready != 0) {
             char result;
             if (ready > 0) (void)sw_transfer(fd, &result, 1, false);
@@ -5580,6 +5636,11 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         if (now - idle < grace) continue;
         SwAlloc *mark = sw_allocations;
         published = sw_record_published(s, t, &record);
+        if (sw_stop) {
+            sw_clear(mark);
+            (void)sw_close_pane(fd);
+            return false;
+        }
         if (!published && !reminded) {
             reminded = true;
             idle = -1;
@@ -5607,6 +5668,7 @@ static bool sw_finish(int fd, const Ticket *t, const SwWorker *w, const Swarm *s
         fprintf(stderr, "swarm: %s session closed after %.0fs idle\n", t->id, grace);
         break;
     }
+    if (sw_stop) return detached;
     if (published == 2) published = sw_record_published(s, t, &record);
     if (published < 0)
         fprintf(stderr, "swarm: branch %s has no upstream; skipped the ticket publication check\n", s->branch);
@@ -5627,7 +5689,8 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
     int listener = sw_pane_socket(path, true);
     int fd = -1;
     if (listener >= 0) {
-        if (sw_open_worker(s, t, w, path, &desktop_terminal, &pane) && sw_readable(listener, 20000) > 0) {
+        if (!sw_stop && sw_open_worker(s, t, w, path, &desktop_terminal, &pane) &&
+            sw_wait_pane(listener, 20000) > 0) {
             do { fd = accept(listener, NULL, NULL); } while (fd < 0 && errno == EINTR);
         }
         close(listener);
@@ -5635,7 +5698,8 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
     unlink(path);
     rmdir(dir);
     if (fd < 0) {
-        if (desktop_terminal && *desktop_terminal) SW_RUN(NULL, "hc", "kill", desktop_terminal);
+        if (desktop_terminal && *desktop_terminal)
+            sw_run_bounded(NULL, SW_ARGS("hc", "kill", desktop_terminal), 2, NULL, true);
         fprintf(stderr, "swarm: could not start the interactive worker pane\n");
         return 1;
     }
@@ -5652,17 +5716,22 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
         sb_append_char(&packet, 0);
     }
     uint32_t length = (uint32_t)packet.len;
-    bool ok = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && length == packet.len &&
+    bool ok = !sw_stop && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && length == packet.len &&
               sw_transfer(fd, &length, sizeof(length), true) && sw_transfer(fd, packet.data, length, true);
     sb_free(&packet);
     time_t renew = time(NULL) + 60;
     bool detached = false;
     int result = 1;
     while (ok) {
-        int ready = sw_readable(fd, 200);
+        int ready = sw_wait_pane(fd, 200);
         if (ready != 0) {
             char status;
-            if (ready > 0 && sw_transfer(fd, &status, 1, false) && status == '0') result = 0;
+            if (ready < 0 || !sw_transfer(fd, &status, 1, false) || status == '?') result = SW_UNCONFIRMED;
+            else if (status == '0') result = 0;
+            break;
+        }
+        if (sw_stop || !sw_renew(s, t, &renew)) {
+            result = sw_close_pane(fd);
             break;
         }
         bool blocked;
@@ -5680,11 +5749,11 @@ static int sw_interactive(const Ticket *t, const SwWorker *w, Swarm *s, const ch
             detached = sw_transfer(fd, &finish, 1, true);
             break;
         }
-        if (!sw_renew(s, t, &renew)) break;
     }
     close(fd);
     /* Desktop-created tabs return to a shell when their command exits. */
-    if (!detached && desktop_terminal) sw_run_io(NULL, SW_ARGS("hc", "kill", desktop_terminal), NULL, true);
+    if (!detached && desktop_terminal)
+        sw_run_bounded(NULL, SW_ARGS("hc", "kill", desktop_terminal), 2, NULL, true);
     if (result) fprintf(stderr, "swarm: interactive worker disconnected or exited unsuccessfully\n");
     return result;
 }
@@ -5792,12 +5861,13 @@ static bool sw_collect(pid_t harness, int *status) {
 
 /* Terminate the harness (when still running), its process group and every
  * descendant of the pane worker. Survivors get SIGKILL after about 3 s. */
-static void sw_end_tree(pid_t harness, int *status) {
+static bool sw_end_tree(pid_t harness, int *status) {
     SwProc *procs;
     size_t count = sw_descendants(getpid(), &procs);
     bool running = harness > 0;
     if (running) kill(-harness, SIGTERM);
-    for (size_t i = 0; i < count; i++) kill(procs[i].pid, SIGTERM);
+    for (size_t i = 0; i < count; i++)
+        if (sw_still_running(&procs[i])) kill(procs[i].pid, SIGTERM);
     for (int wait = 0; wait < 30; wait++) {
         if (sw_collect(running ? harness : 0, status)) running = false;
         bool left = running;
@@ -5809,22 +5879,18 @@ static void sw_end_tree(pid_t harness, int *status) {
     for (size_t i = 0; i < count; i++)
         if (sw_still_running(&procs[i])) kill(procs[i].pid, SIGKILL);
     free(procs);
-    /* Processes started during the grace period. */
-    count = sw_descendants(getpid(), &procs);
-    for (size_t i = 0; i < count; i++) kill(procs[i].pid, SIGKILL);
-    free(procs);
-    if (running) {
-        while (waitpid(harness, status, 0) < 0 && errno == EINTR) {}
-    }
+    /* Include children created during shutdown. Don't acknowledge a stop
+     * while a tool might still be writing to the worker's checkout. */
     for (int wait = 0; wait < 10; wait++) {
-        (void)sw_collect(0, status);
-        if (!sw_descendants(getpid(), &procs)) {
-            free(procs);
-            break;
-        }
+        if (sw_collect(running ? harness : 0, status)) running = false;
+        count = sw_descendants(getpid(), &procs);
+        for (size_t i = 0; i < count; i++)
+            if (sw_still_running(&procs[i])) kill(procs[i].pid, SIGKILL);
         free(procs);
+        if (!running && !count) return true;
         sw_pause(100);
     }
+    return false;
 }
 
 static volatile sig_atomic_t sw_pane_stopped;
@@ -5866,6 +5932,16 @@ static bool sw_claude_command(const char *root, const char *const *args, const c
     return true;
 }
 
+/* Explicitly acknowledge an aborted launch. A disconnect without a result
+ * after dispatch can't tell the keeper whether a tool is still running. */
+static int sw_no_harness(int fd) {
+    char result = '1';
+    signal(SIGPIPE, SIG_IGN);
+    (void)sw_transfer(fd, &result, 1, true);
+    close(fd);
+    return 1;
+}
+
 static int sw_run_pane(const char *path, const char *desktop_agent, char **temporary) {
     if (!isatty(0) || !isatty(1) || !isatty(2)) {
         fprintf(stderr, "swarm: worker requires an interactive terminal\n");
@@ -5876,29 +5952,27 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
     uint32_t length;
     long limit = sysconf(_SC_ARG_MAX);
     if (!sw_transfer(fd, &length, sizeof(length), false) || !length ||
-        length > (limit > 0 ? limit : 2097152L)) { close(fd); return 1; }
+        length > (limit > 0 ? limit : 2097152L)) return sw_no_harness(fd);
     char *packet = sw_keep(malloc(length));
-    if (!sw_transfer(fd, packet, length, false) || packet[length-1]) { close(fd); return 1; }
+    if (!sw_transfer(fd, packet, length, false) || packet[length-1]) return sw_no_harness(fd);
     const char *fields[36] = {0};
     size_t n = 0;
     for (size_t pos = 0; pos < length; pos += strlen(packet + pos) + 1) {
-        if (n + 1 == sizeof(fields)/sizeof(fields[0])) { close(fd); return 1; }
+        if (n + 1 == sizeof(fields)/sizeof(fields[0])) return sw_no_harness(fd);
         fields[n++] = packet + pos;
     }
-    if (n < 4 || setenv("AGENTICKET_DIR", fields[0], 1) || setenv("PATH", fields[1], 1)) {
-        close(fd);
-        return 1;
-    }
+    if (n < 4 || setenv("AGENTICKET_DIR", fields[0], 1) || setenv("PATH", fields[1], 1))
+        return sw_no_harness(fd);
 
     /* An already running supervisor can still send the original packet. */
     size_t command = 3;
     if (!fields[3][0]) {
         if (n < 7 || setenv("AGENTICKET_CLAIM_TOKEN", fields[4], 1) ||
-            setenv("AGENTICKET_CLI", fields[5], 1)) { close(fd); return 1; }
+            setenv("AGENTICKET_CLI", fields[5], 1)) return sw_no_harness(fd);
         command = 6;
         if (n >= 10 && !strcmp(fields[6], "AGENTICKET_BASE")) {
             if (setenv("AGENTICKET_BASE", fields[7], 1) ||
-                setenv("AGENTICKET_WORKTREE", fields[8], 1)) { close(fd); return 1; }
+                setenv("AGENTICKET_WORKTREE", fields[8], 1)) return sw_no_harness(fd);
             command = 9;
         } else {
             unsetenv("AGENTICKET_BASE");
@@ -5916,12 +5990,11 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
     if (!strcmp(args[0], "env")) {
         if (!sw_claude_command(fields[2], args, claude, temporary)) {
             fprintf(stderr, "swarm: could not prepare private Claude session\n");
-            close(fd);
-            return 1;
+            return sw_no_harness(fd);
         }
         args = claude;
     }
-    if (sw_pane_stopped) { close(fd); return 1; }
+    if (sw_pane_stopped || sw_readable(fd, 0) != 0) return sw_no_harness(fd);
     if (desktop_agent) {
         /* Publish initial sidebar state. The harness can report its own next state. */
         if (strspn(desktop_agent, "abcdefghijklmnopqrstuvwxyz") != strlen(desktop_agent)) desktop_agent = "worker";
@@ -5944,7 +6017,7 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
         signal(SIGTTOU, SIG_DFL);
         sw_exec(fields[2], args);
     }
-    if (pid < 0) { close(fd); return 1; }
+    if (pid < 0) return sw_no_harness(fd);
     (void)setpgid(pid, pid);
     signal(SIGPIPE, SIG_IGN);
     int status = 0;
@@ -5953,7 +6026,7 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
         if (sw_collect(pid, &status)) {
             if (WIFEXITED(status) && WEXITSTATUS(status) == 0) result = '0';
             /* End tools the harness left behind. */
-            sw_end_tree(0, &status);
+            if (!sw_end_tree(0, &status)) result = '?';
             break;
         }
         int ready = sw_readable(fd, 200);
@@ -5969,7 +6042,7 @@ static int sw_run_pane(const char *path, const char *desktop_agent, char **tempo
             }
             if (stop == 'D' || stop == SW_CLOSE) result = '0';
         }
-        sw_end_tree(pid, &status);
+        if (!sw_end_tree(pid, &status)) result = '?';
         break;
     }
     kill(-pid, SIGKILL);
@@ -6145,8 +6218,6 @@ static int sw_terminal(Swarm *s, int argc, char **argv) {
     return 1;
 }
 
-static void sw_interrupt(int sig) { sw_stop = sig; }
-
 static void sw_event(Swarm *s, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -6184,6 +6255,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     sigset_t mask, old;
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGQUIT);
     sigaddset(&mask, SIGHUP);
     sigaddset(&mask, SIGTERM);
     sigprocmask(SIG_BLOCK, &mask, &old);
@@ -6194,14 +6266,16 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         int nullfd = open("/dev/null", O_RDONLY);
         if (nullfd < 0 || dup2(nullfd, 0) < 0) _exit(1);
         close(nullfd);
-        /* Discard terminal signals received between fork and setsid. */
-        signal(SIGINT, SIG_IGN);
+        sw_keeper = true;
+        /* Keep SIGINT pending across fork/setsid. The supervisor might
+         * already have requested cancellation. Discard drain requests. */
+        signal(SIGQUIT, SIG_IGN);
         signal(SIGHUP, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
         sigprocmask(SIG_SETMASK, &old, NULL);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGHUP, sw_interrupt);
+        signal(SIGTERM, sw_interrupt);
         fprintf(stderr, "swarm: %s | %s | %s\n", t->id, w->label, s->root);
         /* A suggestion only. The worker must check for a handoff first. */
         const char *home = getenv("HOME");
@@ -6209,7 +6283,10 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         random_hex(suffix, 8);
         s->worktree = sw_fmt("%s/%s/%s/%s-%s", home && *home == '/' ? home : s->run_dir,
                              ".worktrees", sw_basename(s->root), t->id, suffix);
-        sw_harness(t, w, s);
+        if (sw_harness(t, w, s) == SW_UNCONFIRMED) {
+            fprintf(stderr, "swarm: could not confirm worker shutdown for %s\n", t->id);
+            _exit(SW_UNCONFIRMED);
+        }
         bool blocked;
         TicketStatus status = sw_assignment_status(s, t, &blocked);
         if (blocked) {
@@ -6217,8 +6294,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
             _exit(4);
         }
         bool ok = status == STATUS_DONE;
-        if (status == STATUS_IN_PROGRESS)
-            sw_owned(s, t, s->root, "release", "--note", sw_fmt("Worker stopped before completion. See %s.", log));
+        if (status == STATUS_IN_PROGRESS) _exit(sw_return(s, job, log));
         fprintf(stderr, "swarm: %s %s\n", t->id, ok ? "completed" : "stopped");
         _exit(!ok ? 1 : sw_unpublished ? 3 : 0);
     }
@@ -6257,9 +6333,20 @@ static bool sw_reap(Swarm *s) {
         ended = true;
         s->active--;
         *link = job->next;
+        /* An uncatchable signal to the keeper itself gives no evidence that
+         * its tools stopped. An ordinary worker crash is handled by the keeper. */
+        int code = pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : SW_UNCONFIRMED;
+        if (code == 1) code = sw_return(s, job, NULL); /* Failure before harness setup. */
+        if (code == SW_UNCONFIRMED)
+            fprintf(stderr, "swarm: check %s before resuming, shutdown or ticket return unconfirmed\n", job->id);
+        if (sw_stop == SIGINT) {
+            if (code == SW_RETURNED) fprintf(stderr, "swarm: %s returned\n", job->id);
+            free(job);
+            continue;
+        }
         /* Exit status 3: completed, but the ticket record is not on the upstream. */
-        bool unpublished = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 3;
-        if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 4) {
+        bool unpublished = code == 3;
+        if (code == 4) {
             /* A newly linked prerequisite can make this ticket ready again.
              * Otherwise leave it for review instead of immediately looping. */
             Ticket current;
@@ -6278,16 +6365,10 @@ static bool sw_reap(Swarm *s) {
             }
             continue;
         }
-        if (pid < 0 || (status && !unpublished)) {
+        if (code && !unpublished) {
             s->failures++;
             if (s->dashboard) sw_event(s, "Failed: %s", job->id);
             else sw_event(s, "%s failed; see %s/%s.log", job->id, s->run_dir, job->id);
-            /* A killed lease keeper cannot run its normal release path. */
-            Ticket current;
-            if (load_ticket_file(s->store, job->id, false, &current) &&
-                current.status == STATUS_IN_PROGRESS && !strcmp(current.claim_token, job->token))
-                sw_release(s, &current);
-            ticket_free(&current);
             job->next = s->skipped;
             s->skipped = job;
             s->failed = true;
@@ -6479,7 +6560,8 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     if (!queued && !running) sw_line(&screen, "Waiting for tickets", NULL);
     if (roomy) sw_line(&screen, "", NULL);
     if (s->notice[0]) sw_line(&screen, s->notice, screen.color ? "\033[33m" : NULL);
-    sw_line(&screen, "Ctrl-C stops dispatch", NULL);
+    sw_line(&screen, screen.width >= 64 ? "Ctrl-C stops workers and returns tickets  Ctrl-\\ lets them finish"
+                                       : "Ctrl-C cancel  Ctrl-\\ finish", NULL);
     sb_append(&screen.output, "\033[J");
     fwrite(screen.output.data, 1, screen.output.len, stderr);
     sb_free(&screen.output);
@@ -6573,10 +6655,10 @@ static bool sw_scan(Swarm *s, bool refresh) {
             }
             continue;
         }
+        copy_str(job->token, sizeof(job->token), claimed.claim_token);
+        copy_str(job->assignment_id, sizeof(job->assignment_id), claimed.assignment_id);
         bool started = !sw_stop && sw_launch(s, &claimed, w, job);
         if (started) {
-            copy_str(job->token, sizeof(job->token), claimed.claim_token);
-            copy_str(job->assignment_id, sizeof(job->assignment_id), claimed.assignment_id);
             /* Keep this scan's dashboard consistent with the successful claim. */
             ticket_free(t);
             *t = claimed;
@@ -6585,7 +6667,8 @@ static bool sw_scan(Swarm *s, bool refresh) {
                 s->failures++;
                 sw_event(s, "%s could not start; check the worker log", t->id);
             }
-            sw_release(s, &claimed);
+            if (sw_return(s, job, NULL) == SW_UNCONFIRMED)
+                fprintf(stderr, "swarm: could not return %s after launch failure\n", job->id);
             ticket_free(&claimed);
         }
         if (started) {
@@ -6614,6 +6697,20 @@ static bool sw_scan(Swarm *s, bool refresh) {
     return ok;
 }
 
+static void sw_cancel_jobs(Swarm *s) {
+    fprintf(stderr, "swarm: dispatch stopped | cancelling %d worker(s)\n", s->active);
+    /* Each PID is our own unreaped child. Signal the entire batch before
+     * waiting so even stubborn workers share a single shutdown interval. */
+    for (SwJob *job = s->jobs; job; job = job->next)
+        if (kill(job->pid, SIGINT) && errno != ESRCH) perror("swarm cancel");
+    double deadline = sw_now() + 8;
+    while (s->jobs && sw_now() < deadline) {
+        if (!sw_reap(s)) sw_pause(50);
+    }
+    for (SwJob *job = s->jobs; job; job = job->next)
+        fprintf(stderr, "swarm: %s still stopping, check the worker log before resuming\n", job->id);
+}
+
 static int sw_dispatch(Swarm *s) {
     if (s->supervise && !strcmp(s->supervise, "herdr-desktop")) {
         const char *id = getenv("HC_TERMINAL_ID");
@@ -6628,17 +6725,19 @@ static int sw_dispatch(Swarm *s) {
     }
     struct sigaction action = {0};
     action.sa_handler = sw_interrupt;
-    sigemptyset(&action.sa_mask);
+    sigfillset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL);
+    sigaction(SIGQUIT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
+    signal(SIGCHLD, SIG_DFL);
     if (s->claude_env[0] && !sw_prepare_claude(s)) return 1;
     const char *term = getenv("TERM");
     s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
     if (s->dashboard) {
         setlocale(LC_CTYPE, "");
     } else {
-        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | Ctrl-C stops dispatch\n",
+        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | Ctrl-C cancels and returns tickets | Ctrl-\\ drains\n",
                 s->root, *s->branch ? s->branch : "detached HEAD", s->limit,
                 s->queue == QUEUE_ISOLATED ? " | isolated tests only" :
                 s->queue == QUEUE_TEST ? " | tests only" : "");
@@ -6666,7 +6765,9 @@ static int sw_dispatch(Swarm *s) {
         fputc('\n', stderr);
         if (s->run_dir[0]) fprintf(stderr, "swarm: worker logs in %s\n", s->run_dir);
     }
-    if (sw_stop || s->active)
+    if (sw_stop == SIGINT)
+        sw_cancel_jobs(s);
+    else if (sw_stop || s->active)
         fprintf(stderr, "swarm: dispatch stopped | %d assigned ticket(s) continue to completion\n",
                 s->active);
     else
@@ -6712,7 +6813,8 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
-                 "Ctrl-C stops dispatch and lets assigned workers finish. --once drains ready work.\n"
+                 "In the supervisor, Ctrl-C stops workers and returns their unfinished tickets.\n"
+                 "Ctrl-\\ stops dispatch and lets assigned workers finish. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
                  "Built-in workers run unattended with full access by default. Use trusted\n"
                  "checkouts only. Claude can start project MCP servers and installed language\n"
@@ -6866,6 +6968,10 @@ static bool push_lock(Pusher *u, double wait) {
     fl.l_whence = SEEK_SET;
     double start = sw_now(), deadline = start + wait;
     while (fcntl(fd, F_SETLK, &fl) == -1) {
+        if (sw_stop) {
+            close(fd);
+            return push_fail(u, "interrupted while waiting for the push lock");
+        }
         if (errno != EACCES && errno != EAGAIN && errno != EINTR) {
             int err = errno;
             close(fd);
@@ -7995,6 +8101,7 @@ static const char *sync_advance(const char *root, const char *branch, const char
     sigset_t mask, old;
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGQUIT);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGHUP);
     sigprocmask(SIG_BLOCK, &mask, &old);

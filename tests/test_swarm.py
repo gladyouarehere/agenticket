@@ -76,7 +76,11 @@ if full:
     assert guidance.count("unattended") == 1
     assert "Decide routine questions yourself" in guidance and "Default to yes" in guidance
     assert "Keep your claim during automatic rate-limit waits" in guidance
-    assert "Implement every requirement" in guidance and "release --blocked" in guidance
+    if "Test worker." in guidance:
+        assert "Run only the assigned checks" in guidance and "Implement every requirement" not in guidance
+    else:
+        assert "Implement every requirement" in guidance
+    assert "release --blocked" in guidance
     assert "done --implemented" in guidance
 else:
     assert not guidance
@@ -144,6 +148,16 @@ if os.isatty(0):
     reply = input()
     assert reply == "Use the revised title"
     if title == "leave the session": sys.exit(0)
+if title.startswith("stop "):
+    # Model a background build that has left the worker's process group.
+    if title == "stop stubborn":
+        import signal
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    with events.open("a") as f:
+        print(json.dumps(["background", tid, Path(sys.argv[0]).name, [], str(Path.cwd()), child.pid]), file=f)
+    time.sleep(30)
+    sys.exit(7)
 if title.startswith("pause"):
     subprocess.run([cli, "release", tid, "--token", token, "--note", "Checkpoint"], check=True)
     emit("released")
@@ -786,6 +800,7 @@ def test_live_dashboard(base):
         raise AssertionError(data[-2000:])
     try:
         view = frame("Running  1/2", "Haiku 5.5", "Waiting", "Queue  1", "Blocked")
+        assert "returns tickets" in view and "Ctrl-\\ lets them finish" in view, view
         assert "no upstream" in view
         assert "external-worker" not in view and "External assignment" not in view
         rows = view.split("could not open log window")[0]
@@ -843,16 +858,20 @@ def test_competing_supervisors(base):
         assert all(Path(e[4]) == repo for e in starts)
         assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
         assert json.loads(run(repo, BIN, "stats", "--json"))["in_progress"] == 8
-        # The remaining supervisor can refill its own slots as workers finish.
+        # Only the first swarm's workers and claims are cancelled.
         supervisors[0].send_signal(signal.SIGINT)
         _, err = supervisors[0].communicate(timeout=10)
-        assert supervisors[0].returncode == 130 and "4 assigned ticket(s)" in err, err
+        assert supervisors[0].returncode == 130 and err.count(" returned") == 4, err
+        for i, event in enumerate(starts):
+            assert alive(event[-1]) == (i >= 4)
+            assert show(repo, event[1])["status"] == ("open" if i < 4 else "in_progress")
+        # The other supervisor can take the four returned tickets.
         gate.touch()
         until = time.monotonic() + 20
         while sum(show(repo, tid)["status"] == "done" for tid in ids) < 9 and time.monotonic() < until:
             time.sleep(.1)
         assert all(show(repo, tid)["status"] == "done" for tid in ids)
-        assert sorted(e[1] for e in events() if e[0] == "start") == sorted(ids)
+        assert sorted(e[1] for e in events() if e[0] == "start") == sorted(ids + [e[1] for e in starts[:4]])
     finally:
         gate.touch()
         for p in supervisors:
@@ -862,7 +881,7 @@ def test_competing_supervisors(base):
         gate.unlink()
 
 
-def test_watch_interrupt(base):
+def test_watch_drain(base):
     repo = repo_at(base, "watch")
     p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stderr=subprocess.PIPE, text=True)
     try:
@@ -874,9 +893,9 @@ def test_watch_interrupt(base):
             time.sleep(0.1)
         pid = events()[0][-1]
         queued = ticket(repo, "leave this queued")
-        p.send_signal(signal.SIGINT)
+        p.send_signal(signal.SIGQUIT)
         _, err = p.communicate(timeout=10)
-        assert p.returncode == 130 and "dispatch stopped" in err, err
+        assert p.returncode == 131 and "continue to completion" in err, err
         assert err.count("No open tickets. Waiting...") == 1, err
         assert show(repo, tid)["status"] == "in_progress"
         os.kill(pid, 0)
@@ -891,6 +910,7 @@ def test_watch_interrupt(base):
         assert show(repo, tid)["status"] == "done" and (worker_tree(tid) / "hang").is_file()
         assert show(repo, queued)["status"] == "done"
     finally:
+        (base / "finish-worker").unlink(missing_ok=True)
         if p.poll() is None:
             p.kill()
             p.wait()
@@ -1218,6 +1238,129 @@ def test_blocked_worker(base):
         session.stop()
 
 
+def test_cancel(base):
+    stubs = base / "cancel stubs"
+    stubs.mkdir()
+    for exe, text in (("herdr", HERDR), ("herdr-app", DESKTOP_APP), ("hc", DESKTOP_CORE)):
+        (stubs / exe).write_text(text)
+        (stubs / exe).chmod(0o755)
+    for mode in ("plain", "herdr-desktop", "herdr", "tmux", "crash"):
+        repo = repo_at(base, "cancel " + mode)
+        (repo / ".agenticket-require-completion").touch()
+        state = repo / "state"
+        state.write_text(json.dumps({"window": True, "focused": False, "agent": "codex",
+                                     "session": "cancel", "status": "working"}))
+        env = dict(os.environ, PATH=str(stubs) + os.pathsep + os.environ["PATH"], TMUX_PANE="%1",
+                   HERDR_WORKSPACE_ID="workspace", HERDR_CALLS=str(repo / "calls"), PANE_STATE=str(state),
+                   HC_TERMINAL_ID="t-supervisor")
+        flags = ["--plain"] if mode in ("plain", "crash") else ["--supervise", mode]
+        if mode == "herdr-desktop":
+            flags.extend(("--test", "--omp"))
+            tid = run(repo, BIN, "add", "--type", "test", "--title", "stop test", "--depends-on", "").strip()
+        else:
+            tid = ticket(repo, "stop stubborn" if mode == "plain" else "stop worker")
+        p = subprocess.Popen([BIN, "swarm", "1", "--once", *flags], cwd=repo, env=env,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_for(lambda: p.poll() is not None or any(e[:2] == ["background", tid] for e in events()),
+                     f"{mode} worker did not launch")
+            assert p.poll() is None, (mode, p.stderr.read())
+            harness, child = [e[-1] for e in events() if e[1] == tid]
+            token = show(repo, tid)["claim_token"]
+            if mode != "herdr-desktop":
+                tree = base / ("work " + mode)
+                run(repo, "git", "worktree", "add", "-qb", "agent/wip", str(tree))
+                run(tree, BIN, "workspace", tid, "--token", token)
+                (tree / "unfinished").write_text("keep this")
+            run(repo, BIN, "comment", tid, "Preserve my checkpoint")
+            if mode == "crash":
+                os.kill(harness, signal.SIGKILL)
+            else:
+                p.send_signal(signal.SIGINT)
+            _, err = p.communicate(timeout=10)
+            assert p.returncode == (1 if mode == "crash" else 130), (mode, err)
+            assert not alive(harness) and not alive(child), (mode, err)
+            info = show(repo, tid)
+            assert info["status"] == "open" and info["available"] and not info["claimed_by"], (mode, err)
+            handoff = json.loads(run(repo, BIN, "claim", tid, "--json"))["handoff"]
+            assert handoff["reason"] == ("worker_exit" if mode == "crash" else "interrupted")
+            assert handoff["last_note"].endswith("Preserve my checkpoint"), handoff
+            if mode != "herdr-desktop":
+                assert handoff["branch"] == "agent/wip" and (tree / "unfinished").read_text() == "keep this"
+            else:
+                assert '["hc", "kill", "t-worker"]' in (repo / "calls").read_text()
+        finally:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+                p.communicate(timeout=10)
+
+
+def test_cancel_finished(base):
+    session = DesktopSession(base, "cancel finishing", "linger published", AGENTICKET_SWARM_POLL_INTERVAL="30")
+    try:
+        record = session.repo / ".tickets" / (session.tid + ".md")
+        saved = record.read_bytes()
+        session.supervisor.send_signal(signal.SIGINT)
+        status, err, _ = session.finish()
+        assert status == 130 and " returned" not in err, err
+        assert record.read_bytes() == saved and show(session.repo, session.tid)["status"] == "done"
+        assert not alive(session.harness) and not alive(session.background)
+        assert session.called("hc", "kill", "t-worker")
+    finally:
+        session.stop()
+
+
+def test_cancel_startup(base):
+    # Stop while the launcher is stuck and while waiting for a pane connection.
+    for label, action in (("slow launch", "exec sleep 30"), ("no pane", "exit 0")):
+        check_cancel_startup(repo_at(base, label), action)
+
+
+def check_cancel_startup(repo, action):
+    mux = repo / "tmux"
+    mux.write_text(f'#!/bin/sh\ncase "$1" in display-message) echo session;; new-window) touch launched; {action};; esac\n')
+    mux.chmod(0o755)
+    tid = ticket(repo, "no worker yet")
+    env = dict(os.environ, PATH=str(repo) + os.pathsep + os.environ["PATH"], TMUX_PANE="%1")
+    p = subprocess.Popen([BIN, "swarm", "1", "--supervise", "tmux"], cwd=repo, env=env,
+                         stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for((repo / "launched").exists, "missing window request")
+        queued = ticket(repo, "never dispatch")
+        time.sleep(.1)
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=4)
+        assert p.returncode == 130 and show(repo, tid)["available"], err
+        assert not events() and not any("claimed" in line for line in show(repo, queued)["log"])
+    finally:
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+            p.communicate(timeout=10)
+
+
+def test_cancel_ownership(base):
+    repo = repo_at(base, "ownership")
+    first, second, third = [ticket(repo, "hang " + x) for x in ("finished", "reclaimed", "blocked")]
+    p = subprocess.Popen([BIN, "swarm", "3", "--plain"], cwd=repo, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: len(events()) == 3, "missing workers")
+        run(repo, BIN, "done", first, "--token", show(repo, first)["claim_token"])
+        run(repo, BIN, "claim", second, "--force", "--by", "replacement")
+        run(repo, BIN, "release", third, "--token", show(repo, third)["claim_token"],
+            "--blocked", "--note", "Device unavailable")
+        records = [repo / ".tickets" / (tid + ".md") for tid in (first, second, third)]
+        saved = [record.read_bytes() for record in records]
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=10)
+        assert p.returncode == 130 and " returned" not in err, err
+        assert all(not alive(e[-1]) for e in events())
+        assert saved == [record.read_bytes() for record in records]
+    finally:
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+            p.communicate(timeout=10)
+
+
 def test_waiting_workers(base):
     gate = base / "finish-worker"
     stubs = base / "waiting stubs"
@@ -1304,7 +1447,8 @@ if __name__ == "__main__":
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
                      test_desktop_session_close, test_desktop_session_focused, test_desktop_session_slot,
                      test_desktop_session_cap, test_blocked_dependency, test_blocked_worker, test_waiting_workers,
-                     test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_interrupt):
+                     test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_drain,
+                     test_cancel, test_cancel_finished, test_cancel_startup, test_cancel_ownership):
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")
