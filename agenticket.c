@@ -38,6 +38,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -4141,7 +4142,7 @@ static volatile sig_atomic_t sw_stop;
 static bool sw_keeper;
 
 static void sw_interrupt(int sig) {
-    if (sw_stop != SIGINT) sw_stop = sig;
+    if (!sw_stop) sw_stop = sig;
 }
 
 typedef struct SwAlloc {
@@ -4364,7 +4365,7 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed, dashboard, restricted;
+    bool once, failed, dashboard, restricted, keyboard, cancel;
     WorkerQueue queue;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
@@ -6286,6 +6287,7 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     sigaddset(&mask, SIGQUIT);
     sigaddset(&mask, SIGHUP);
     sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGUSR1);
     sigprocmask(SIG_BLOCK, &mask, &old);
     pid_t pid = sw_stop ? -1 : fork();
     if (pid == 0) {
@@ -6295,12 +6297,16 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         if (nullfd < 0 || dup2(nullfd, 0) < 0) _exit(1);
         close(nullfd);
         sw_keeper = true;
-        /* Keep SIGINT pending across fork/setsid. The supervisor might
-         * already have requested cancellation. Discard drain requests. */
+        /* Discard terminal signals received before setsid, including Ctrl-C.
+         * Only a targeted cancellation must survive the launch window. */
+        signal(SIGINT, SIG_IGN);
         signal(SIGQUIT, SIG_IGN);
         signal(SIGHUP, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
+        signal(SIGUSR1, sw_interrupt);
+        sigdelset(&old, SIGUSR1);
         sigprocmask(SIG_SETMASK, &old, NULL);
+        signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGHUP, sw_interrupt);
         signal(SIGTERM, sw_interrupt);
@@ -6367,7 +6373,7 @@ static bool sw_reap(Swarm *s) {
         if (code == 1) code = sw_return(s, job, NULL); /* Failure before harness setup. */
         if (code == SW_UNCONFIRMED)
             fprintf(stderr, "swarm: check %s before resuming, shutdown or ticket return unconfirmed\n", job->id);
-        if (sw_stop == SIGINT) {
+        if (s->cancel) {
             if (code == SW_RETURNED) fprintf(stderr, "swarm: %s returned\n", job->id);
             free(job);
             continue;
@@ -6516,6 +6522,12 @@ static void sw_task_row(SwScreen *screen, int title_width, const char *title,
     sb_append(&screen->output, "\033[K");
 }
 
+static const char *sw_controls(const Swarm *s, int width) {
+    if (!s->keyboard) return "Ctrl-C stops dispatch";
+    return width >= 58 ? "Ctrl-C stops dispatch  Ctrl-K cancels this swarm's workers"
+                       : "Ctrl-C drain  Ctrl-K cancel";
+}
+
 static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     struct winsize size = {0};
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
@@ -6588,8 +6600,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     if (!queued && !running) sw_line(&screen, "Waiting for tickets", NULL);
     if (roomy) sw_line(&screen, "", NULL);
     if (s->notice[0]) sw_line(&screen, s->notice, screen.color ? "\033[33m" : NULL);
-    sw_line(&screen, screen.width >= 64 ? "Ctrl-C stops workers and returns tickets  Ctrl-\\ lets them finish"
-                                       : "Ctrl-C cancel  Ctrl-\\ finish", NULL);
+    sw_line(&screen, sw_controls(s, screen.width), NULL);
     sb_append(&screen.output, "\033[J");
     fwrite(screen.output.data, 1, screen.output.len, stderr);
     sb_free(&screen.output);
@@ -6612,6 +6623,25 @@ static bool sw_refresh(Swarm *s) {
     copy_str(s->tracking, sizeof(s->tracking), r.tip ? r.tip : "");
     s->retry = !r.base || r.held ? sw_now() + 30 : 0;
     return r.base != NULL;
+}
+
+/* Read Ctrl-K immediately in the foreground supervisor only. Keep ISIG so
+ * Ctrl-C and Ctrl-\ can still interrupt a busy supervisor. Never read a pipe. */
+static bool sw_keyboard(struct termios *saved) {
+    if (tcgetpgrp(STDIN_FILENO) != getpgrp() || tcgetattr(STDIN_FILENO, saved)) return false;
+    struct termios mode = *saved;
+    mode.c_lflag &= ~(ICANON | ECHO);
+    mode.c_cc[VMIN] = mode.c_cc[VTIME] = 0;
+    return tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
+}
+
+static bool sw_stopping(Swarm *s) {
+    if (!sw_stop && !s->cancel && s->keyboard && tcgetpgrp(STDIN_FILENO) == getpgrp()) {
+        char keys[256];
+        ssize_t n = read(STDIN_FILENO, keys, sizeof(keys));
+        if (n > 0 && !sw_stop && memchr(keys, '\013', (size_t)n)) s->cancel = true;
+    }
+    return sw_stop || s->cancel;
 }
 
 static bool sw_scan(Swarm *s, bool refresh) {
@@ -6644,7 +6674,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
         if (!sw_queued(s, t) || sw_seen(s->skipped, t->id)) continue;
         resolve_dependencies(s->store, t, now, list, count);
         if (!ticket_is_available(t)) continue;
-        if (!s->base[0]) break;
+        if (!s->base[0] || sw_stopping(s)) break;
         if (!refresh) {
             /* The fetch may change the queue. Read it again before claiming. */
             for (size_t j = 0; j < count; j++) ticket_free(&list[j]);
@@ -6715,7 +6745,7 @@ static bool sw_scan(Swarm *s, bool refresh) {
     const char *state = s->busy >= s->limit ? "All slots are in use. Waiting..."
                         : !open          ? (s->queue != QUEUE_CODE ? "No open test tickets. Waiting..." : "No open tickets. Waiting...")
                                          : "Open tickets are waiting for prerequisites.";
-    if (!s->dashboard && !s->once && !sw_stop && (!s->waiting || strcmp(s->waiting, state)))
+    if (!s->dashboard && !s->once && !sw_stop && !s->cancel && (!s->waiting || strcmp(s->waiting, state)))
         fprintf(stderr, "swarm: %s\n", state);
     s->waiting = state;
     if (s->dashboard && ok) sw_dashboard(s, list, count, time(NULL));
@@ -6730,7 +6760,7 @@ static void sw_cancel_jobs(Swarm *s) {
     /* Each PID is our own unreaped child. Signal the entire batch before
      * waiting so even stubborn workers share a single shutdown interval. */
     for (SwJob *job = s->jobs; job; job = job->next)
-        if (kill(job->pid, SIGINT) && errno != ESRCH) perror("swarm cancel");
+        if (kill(job->pid, SIGUSR1) && errno != ESRCH) perror("swarm cancel");
     double deadline = sw_now() + 8;
     while (s->jobs && sw_now() < deadline) {
         if (!sw_reap(s)) sw_pause(50);
@@ -6760,18 +6790,20 @@ static int sw_dispatch(Swarm *s) {
     sigaction(SIGHUP, &action, NULL);
     signal(SIGCHLD, SIG_DFL);
     if (s->claude_env[0] && !sw_prepare_claude(s)) return 1;
+    struct termios saved;
+    s->keyboard = sw_keyboard(&saved);
     const char *term = getenv("TERM");
     s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
     if (s->dashboard) {
         setlocale(LC_CTYPE, "");
     } else {
-        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | Ctrl-C cancels and returns tickets | Ctrl-\\ drains\n",
+        fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | %s\n",
                 s->root, *s->branch ? s->branch : "detached HEAD", s->limit,
                 s->queue == QUEUE_ISOLATED ? " | isolated tests only" :
-                s->queue == QUEUE_TEST ? " | tests only" : "");
+                s->queue == QUEUE_TEST ? " | tests only" : "", sw_controls(s, INT_MAX));
     }
     int ticks = 0;
-    while (!sw_stop) {
+    while (!sw_stopping(s)) {
         bool ended = sw_reap(s);
         /* Scan even with every slot taken: a finished ticket frees its slot
          * before the worker's session closes. */
@@ -6787,13 +6819,15 @@ static int sw_dispatch(Swarm *s) {
             ticks = 10;
         }
         if (ticks) ticks--;
-        if (!sw_stop) sw_pause(200);
+        if (!sw_stop && !s->cancel) sw_pause(200);
     }
+    if (s->keyboard)
+        while (tcsetattr(STDIN_FILENO, TCSANOW, &saved) && errno == EINTR) {}
     if (s->dashboard) {
         fputc('\n', stderr);
         if (s->run_dir[0]) fprintf(stderr, "swarm: worker logs in %s\n", s->run_dir);
     }
-    if (sw_stop == SIGINT)
+    if (s->cancel)
         sw_cancel_jobs(s);
     else if (sw_stop || s->active)
         fprintf(stderr, "swarm: dispatch stopped | %d assigned ticket(s) continue to completion\n",
@@ -6810,6 +6844,7 @@ static int sw_dispatch(Swarm *s) {
         s->skipped = j->next;
         free(j);
     }
+    if (s->cancel) return 130;
     return sw_stop ? 128 + sw_stop : (int)s->failed;
 }
 
@@ -6841,8 +6876,9 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
-                 "In the supervisor, Ctrl-C stops workers and returns their unfinished tickets.\n"
-                 "Ctrl-\\ stops dispatch and lets assigned workers finish. --once drains ready work.\n"
+                 "In the supervisor, Ctrl-C or Ctrl-\\ stops dispatch and lets workers finish.\n"
+                 "Ctrl-K cancels this swarm's workers and returns their unfinished tickets.\n"
+                 "Keys in a worker tab go to that agent. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"
                  "Built-in workers run unattended with full access by default. Use trusted\n"
                  "checkouts only. Claude can start project MCP servers and installed language\n"

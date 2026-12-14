@@ -61,5 +61,5 @@ echo 'Two real Claude Haiku workers will process four tickets using your configu
 echo 'Workers should start their tickets without a permission prompt. Open a tab to type a follow-up.'
 echo 'Watch the two running tickets, a ready ticket and a blocked summary.'
 echo 'When all four finish, summary.txt should contain "3 trails, 19 km".'
-echo 'In Supervisor, Ctrl-C cancels workers and returns tickets. Ctrl-\ lets assigned workers finish.'
+echo 'In Supervisor, Ctrl-C stops dispatch and lets workers finish. Ctrl-K cancels workers and returns tickets.'
 exec "$cli" swarm 2 "--$backend" --claude claude-haiku-5-5
