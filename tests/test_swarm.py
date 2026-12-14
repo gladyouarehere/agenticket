@@ -935,6 +935,9 @@ def test_live_dashboard(base):
         assert re.search(r"pause dashboard +[1-9]\d*s", view), view
         for line in view.splitlines():
             assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
+        # The former shortcut must leave the running assignment and dispatch
+        # intact so the supervisor can still start its dependent ticket.
+        p.press(b"\x1c")
         resize(20, 100)
         gate.touch()
         view = frame("2 done", "Waiting for tickets")
@@ -999,28 +1002,23 @@ def test_competing_supervisors(base):
 
 
 def test_watch_drain(base):
-    for sig in (signal.SIGINT, signal.SIGQUIT):
-        check_watch_drain(base, sig)
-
-
-def check_watch_drain(base, sig):
-    repo = repo_at(base, "watch " + sig.name)
+    repo = repo_at(base, "watch")
     p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         time.sleep(2.4)
         assert p.poll() is None
         tid = ticket(repo, "hang")
-        deadline = time.monotonic() + 10
-        while not any(e[1] == tid for e in events()) and time.monotonic() < deadline:
-            time.sleep(0.1)
+        wait_for(lambda: any(e[1] == tid for e in events()), "missing worker", 10)
         pid = next(e[-1] for e in events() if e[1] == tid)
         queued = ticket(repo, "leave this queued")
         p.stdin.write("\x0b")  # Piped input must never cancel workers.
         p.stdin.flush()
+        p.send_signal(signal.SIGQUIT)
         time.sleep(.5)
-        p.send_signal(sig)
+        assert p.poll() is None
+        p.send_signal(signal.SIGINT)
         _, err = p.communicate(timeout=10)
-        assert p.returncode == 128 + sig and "continue to completion" in err and "Ctrl-K" not in err, err
+        assert p.returncode == 130 and "continue to completion" in err and "Ctrl-K" not in err, err
         assert err.count("No open tickets. Waiting...") == 1, err
         assert show(repo, tid)["status"] == "in_progress"
         os.kill(pid, 0)
@@ -1399,6 +1397,7 @@ def check_drain(base, repo, env, flags):
 
 
 def test_supervisor_keys(base):
+    assert re.findall(r"Ctrl-.", run(base, BIN, "swarm", "--help")) == ["Ctrl-C", "Ctrl-K"]
     stubs = base / "cancel stubs"
     stubs.mkdir()
     for exe, text in (("herdr", HERDR), ("herdr-app", DESKTOP_APP), ("hc", DESKTOP_CORE)):

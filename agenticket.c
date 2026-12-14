@@ -6284,7 +6284,6 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     sigset_t mask, old;
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGQUIT);
     sigaddset(&mask, SIGHUP);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGUSR1);
@@ -6300,7 +6299,6 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
         /* Discard terminal signals received before setsid, including Ctrl-C.
          * Only a targeted cancellation must survive the launch window. */
         signal(SIGINT, SIG_IGN);
-        signal(SIGQUIT, SIG_IGN);
         signal(SIGHUP, SIG_IGN);
         signal(SIGTERM, SIG_IGN);
         signal(SIGUSR1, sw_interrupt);
@@ -6626,7 +6624,7 @@ static bool sw_refresh(Swarm *s) {
 }
 
 /* Read Ctrl-K immediately in the foreground supervisor only. Keep ISIG so
- * Ctrl-C and Ctrl-\ can still interrupt a busy supervisor. Never read a pipe. */
+ * Ctrl-C can still interrupt a busy supervisor. Never read a pipe. */
 static bool sw_keyboard(struct termios *saved) {
     if (tcgetpgrp(STDIN_FILENO) != getpgrp() || tcgetattr(STDIN_FILENO, saved)) return false;
     struct termios mode = *saved;
@@ -6785,7 +6783,7 @@ static int sw_dispatch(Swarm *s) {
     action.sa_handler = sw_interrupt;
     sigfillset(&action.sa_mask);
     sigaction(SIGINT, &action, NULL);
-    sigaction(SIGQUIT, &action, NULL);
+    signal(SIGQUIT, SIG_IGN);  /* No supervisor action or default core dump. */
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
     signal(SIGCHLD, SIG_DFL);
@@ -6876,7 +6874,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
                  "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
-                 "In the supervisor, Ctrl-C or Ctrl-\\ stops dispatch and lets workers finish.\n"
+                 "In the supervisor, Ctrl-C stops dispatch and lets workers finish.\n"
                  "Ctrl-K cancels this swarm's workers and returns their unfinished tickets.\n"
                  "Keys in a worker tab go to that agent. --once drains ready work.\n"
                  "Interactive sessions open in Herdr by default; redirected sessions use plain output.\n"

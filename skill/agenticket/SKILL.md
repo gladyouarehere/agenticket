@@ -27,7 +27,7 @@ Interactive launches open Herdr by default. Use `--herdr-desktop` for the deskto
 
 The supervisor fetches the launch branch's upstream before each dispatch batch. It fast-forwards that checkout when safe and shows the result on the dashboard. Each worker gets the selected commit in `AGENTICKET_BASE`, even when local changes hold the checkout back. A fetch failure with a known upstream or diverged history pauses new assignments. Never reset, stash or clean the launch checkout to get past a warning.
 
-In the **Supervisor** tab or `--plain` terminal, use `Ctrl-C` or `Ctrl-\` to stop new assignments and let current workers finish. Use `Ctrl-K` to cancel all workers in this swarm and return their unfinished tickets. Keys in a worker tab go to the harness. A crash or interruption preserves the registered branch and last checkpoint. Check the handoff and existing worktree before resuming. If the supervisor reports unconfirmed shutdown, verify that the worker and its tools have stopped before reusing the checkout.
+In the **Supervisor** tab or `--plain` terminal, use `Ctrl-C` to stop new assignments and let current workers finish. Use `Ctrl-K` to cancel all workers in this swarm and return their unfinished tickets. Keys in a worker tab go to the harness. A crash or interruption preserves the registered branch and last checkpoint. Check the handoff and existing worktree before resuming. If the supervisor reports unconfirmed shutdown, verify that the worker and its tools have stopped before reusing the checkout.
 
 The worker receives a normal claim, its token in `AGENTICKET_CLAIM_TOKEN`, and the CLI path in `AGENTICKET_CLI`. Follow the target project's instructions for testing, Git, and ticket completion as you would after a manual claim.
 
