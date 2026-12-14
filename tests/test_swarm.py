@@ -51,6 +51,22 @@ class TerminalSupervisor(subprocess.Popen):
     def press(self, key):
         os.write(self.master, key)
 
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def frame(self, *markers):
+        data = b""
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            if select.select([self.master], [], [], .2)[0]:
+                data += os.read(self.master, 65536)
+                raw = data.rsplit(b"\x1b[H", 1)[-1]
+                if b"\x1b[J" in raw:
+                    view = re.sub(rb"\x1b\[[0-9;]*[mKJ]", b"", raw).decode()
+                    if all(marker in view for marker in markers):
+                        return view
+        raise AssertionError(data[-2000:])
+
     def close_terminal(self):
         try:
             if self.poll() is None:
@@ -316,7 +332,7 @@ def test_rotation(base):
     assert (repo / "first").is_file()
     assert (repo / "needs predecessor").exists()
     assert run(repo, "git", "worktree", "list", "--porcelain").count("worktree ") == 1
-    run(repo, BIN, "swarm", "1", "--once", "--no-full-access")
+    run(repo, BIN, "swarm", "1", "--once", "--no-full-access", status=1)
     assert len(events()) == 8
 
 
@@ -482,29 +498,33 @@ def test_store_and_wait_states(base):
     run(repo, "git", "worktree", "add", "-qb", "linked", str(other))
     nested = other / "nested"
     nested.mkdir()
-    run(nested, BIN, "swarm", "1", "--once")
+    run(nested, BIN, "swarm", "1", "--once", status=1)
     store = os.path.relpath(repo / ".tickets", nested)
-    run(nested, BIN, "--dir", store, "swarm", "1", "--once")
+    run(nested, BIN, "--dir", store, "swarm", "1", "--once", status=1)
     run(nested, BIN, "swarm", "1", "--once", "--dir", ".", status=1)
     held = ticket(repo, "held")
     token = json.loads(run(repo, BIN, "claim", held, "--json"))["claim_token"]
     dependent = ticket(repo, "dependent", held)
     def watch(limit, sig):
+        seed = ticket(repo, "start watching " + limit)
         p = subprocess.Popen([BIN, "swarm", limit, "--plain"], cwd=nested,
                              stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: show(repo, seed)["status"] == "done", "initial job never ran")
         time.sleep(2.4)
         p.send_signal(sig)
         _, err = p.communicate(timeout=10)
         assert p.returncode == 128 + sig, err
         return err
     assert "0 in progress | 1 of 1 slots free" in watch("1", signal.SIGHUP)
-    assert "waiting for prerequisites" in watch("2", signal.SIGTERM)
+    err = watch("2", signal.SIGTERM)
+    assert err.count("waiting for prerequisites") == 1, err
+    assert dependent in err and f"-> {held}  coding  in progress by" in err and token not in err
     assert show(repo, dependent)["status"] == "open"
     run(repo, BIN, "done", held, "--token", token)
     run(nested, BIN, "swarm", "1", "--once")
     assert (worker_tree(dependent) / "dependent").is_file() and not (repo / "dependent").exists()
     run(other, "git", "switch", "--detach")
-    run(other, BIN, "swarm", "1", "--once")
+    run(other, BIN, "swarm", "1", "--once", status=1)
 
 
 def test_dispatch_with_registered_worktree(base):
@@ -838,9 +858,10 @@ else:
         assert show(repo, tid)["status"] == "done"
         assert (worker_tree(tid) / name).read_text() == "Use the revised title"
     assert not (base / "desktop profile" / ".claude.json").exists()
+    extra = ticket(repo, "Window closed")
     p = subprocess.run([BIN, "swarm", "4", "--herdr-desktop", "--once", "--codex", "--claude",
                         "--omp", "--claude"], cwd=repo, env=env, capture_output=True, timeout=30)
-    assert p.returncode == 0, p.stderr
+    assert p.returncode == 0 and show(repo, extra)["status"] == "done", p.stderr
     names = screen.with_suffix(".names").read_text().splitlines()
     assert len(names) == 3 and names[0] != names[1], names
     for label, harnesses in zip(names, ["1 Claude", "1 Claude", "4 Codex-Claude-OMP"]):
@@ -894,6 +915,128 @@ esac
     assert p.returncode == 1 and show(repo, no_pane)["status"] == "open"
 
 
+def test_blocked_start(base):
+    repo = repo_at(base, "nothing ready")
+    marker = repo / "tool-called"
+    for name in ("herdr-app", "hc", "tmux", "herdr", "claude"):
+        stub = repo / name
+        stub.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 1\n')
+        stub.chmod(0o755)
+    env = dict(os.environ, PATH=str(repo) + os.pathsep + os.environ["PATH"], MARKER=str(marker))
+
+    def refuse(*flags):
+        args = [BIN, "swarm", "7", "--claude", "sonnet:high", *flags]
+        p = subprocess.run(args, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                           text=True, capture_output=True, timeout=10)
+        assert p.returncode == 1 and "cannot start" in p.stderr, p
+        assert not marker.exists() and not events() and not p.stdout
+        assert "dispatching from" not in p.stderr and "\x1b" not in p.stderr
+        return p.stderr
+
+    assert "No open tickets" in refuse("--plain", "--test")
+    assert not (repo / ".tickets").exists()
+    run(repo, BIN, "swarm", "--explain", "--isolated", status=2)
+    run(repo, BIN, "swarm", "7", "--explain", status=2)
+    root = run(repo, BIN, "add", "--type", "bug", "--title", "Fix rollback\x1b[2J", "--by", "reporter",
+               "--depends-on", "").strip()
+    first = run(repo, BIN, "add", "--type", "test", "--title", "Exercise rollback", "--depends-on", "").strip()
+    owner = json.loads(run(repo, BIN, "claim", first, "--by", "tester", "--json"))["claim_token"]
+    subprocess.run([BIN, "update", first, "--depends-on", root], cwd=repo,
+                   env=dict(env, AGENTICKET_CLAIM_TOKEN=owner), capture_output=True, check=True)
+    run(repo, BIN, "release", first, "--token", owner, "--blocked", "--note", "See failure report")
+    assert any(f"[tester] updated depends_on to {root}" in line for line in show(repo, first)["log"])
+    second = run(repo, BIN, "add", "--type", "test", "--title", "Sign off", "--depends-on", first).strip()
+    isolated = run(repo, BIN, "add", "--type", "test", "--tag", "isolated",
+                   "--title", "Measure", "--depends-on", root).strip()
+    before = run(repo, BIN, "list", "--json")
+    view = run(repo, BIN, "swarm", "--explain", "--test")
+    assert f"All 2 blocked tickets depend on {root}" in view and "0 ready" in view, view
+    assert f"-> {first}  ordinary tests  blocked, unclaimed" in view and second in view
+    assert f"-> {root}  coding  ready, unclaimed  Fix rollback?[2J" in view
+    assert "handed off by tester" in view and "filed by reporter" in view and isolated not in view
+    for backend in ("--herdr-desktop", "--herdr", "--tmux", "--plain"):
+        assert view in refuse("--test", backend)
+    assert view in refuse("--test", "--plain", "--once")
+    dedicated = refuse("--test", "--isolated", "--plain")
+    assert "cannot start isolated tests" in dedicated and isolated in dedicated and root in dedicated
+    assert first not in dedicated and second not in dedicated
+    assert run(repo, BIN, "list", "--json") == before
+    assert not any("claimed" in line for line in show(repo, second)["log"])
+
+    # A coding prerequisite can itself depend on an isolated test. Follow it
+    # through the other queue once even when two ordinary tickets share it.
+    hardware = run(repo, BIN, "add", "--type", "test", "--tag", "isolated",
+                   "--title", "Device check", "--depends-on", "").strip()
+    run(repo, BIN, "update", root, "--depends-on", hardware, "--by", "coordinator")
+    assert "cannot start coding" in refuse("--plain")
+    detail = refuse("--test", "--plain")
+    assert f"All 2 blocked tickets depend on {hardware}" in detail and "Further prerequisites" in detail
+    assert detail.count(f"-> {hardware}  isolated tests  ready, unclaimed") == 1
+    assert "dedicated runner" in detail and isolated not in detail
+    token = json.loads(run(repo, BIN, "claim", hardware, "--by", "lab", "--json"))["claim_token"]
+    claimed = refuse("--plain", "--test")
+    assert "in progress by lab" in claimed and token not in claimed
+    assert "ready, unclaimed" not in claimed and "Ready elsewhere" not in claimed
+    run(repo, BIN, "done", hardware, "--token", token, "--note", "Device confirmed")
+    token = json.loads(run(repo, BIN, "claim", root, "--by", "builder", "--json"))["claim_token"]
+    assert "Other workers have claimed every ticket" in refuse("--plain")
+    assert "in progress by builder" in refuse("--plain", "--test")
+    run(repo, BIN, "done", root, "--token", token)
+    assert "1 ready" in run(repo, BIN, "swarm", "--explain", "--test")
+    assert "1 ready" in run(repo, BIN, "swarm", "--explain", "--test", "--isolated")
+    assert not events() and show(repo, first)["available"]
+
+    missing, cancelled = ticket(repo, "Lost"), ticket(repo, "Retired")
+    run(repo, BIN, "update", first, "--depends-on", ",".join((root, missing, cancelled)))
+    run(repo, BIN, "cancel", cancelled)
+    (repo / ".tickets" / (missing + ".md")).unlink()
+    detail = refuse("--test", "--plain")
+    assert f"-> {missing}  missing" in detail and f"-> {cancelled}  coding  cancelled" in detail
+    assert f"-> {root}" not in detail and "All 2 blocked tickets depend on" not in detail
+
+    # One expired lease is enough to start. A finite run leaves unrelated
+    # blockers visible and never takes the available dedicated measurement.
+    retry = run(repo, BIN, "add", "--type", "test", "--title", "Resume", "--depends-on", "").strip()
+    run(repo, BIN, "claim", retry, "--ttl", "1s", "--by", "previous")
+    wait_for(lambda: show(repo, retry)["lease_expired"], "claim did not expire")
+    detail = run(repo, BIN, "swarm", "--explain", "--test")
+    assert f"{retry}  ready, expired claim" in detail and "in progress by previous" not in detail
+    p = subprocess.run([BIN, "swarm", "7", "--test", "--plain", "--once"], cwd=repo,
+                       text=True, capture_output=True, timeout=15)
+    assert p.returncode == 0 and missing in p.stderr and cancelled in p.stderr, p
+    assert show(repo, retry)["status"] == "done" and show(repo, isolated)["available"]
+    assert [e[1] for e in events() if e[0] == "start"] == [retry]
+
+
+def test_blocked_dashboard(base):
+    repo = repo_at(base, "wait after work")
+    repair = ticket(repo, "Fix keyboard")
+    check = run(repo, BIN, "add", "--type", "test", "--title", "Keyboard test", "--depends-on", repair).strip()
+    first = run(repo, BIN, "add", "--type", "test", "--title", "Other test", "--depends-on", "").strip()
+    env = dict(os.environ, TERM="xterm-256color", TMUX_PANE="%1")
+    p = TerminalSupervisor([BIN, "swarm", "7", "--test", "--supervise", "tmux"], cwd=repo,
+                           env=env, dashboard=True)
+    p.resize(22, 100)
+    try:
+        view = p.frame("1 done", "0 ready", "1 blocked", f"Waiting on {repair}", "Keyboard test",
+                       f"-> {repair}  coding  ready, unclaimed  Fix keyboard", "agenticket swarm --explain --test")
+        assert "Ready elsewhere   1 coding" in view and show(repo, first)["status"] == "done"
+        token = json.loads(run(repo, BIN, "claim", repair, "--by", "builder", "--json"))["claim_token"]
+        view = p.frame("1 done", "in progress by builder")
+        assert token not in view and "ready, unclaimed" not in view and "Ready elsewhere" not in view
+        p.resize(5, 40)
+        view = p.frame(f"Blocked by {repair}", "Ctrl-C drain")
+        assert all(len(line) <= 40 for line in view.splitlines())
+        p.resize(22, 100)
+        run(repo, BIN, "done", repair, "--token", token)
+        view = p.frame("2 done", "Waiting for tickets")
+        assert "Blocked" not in view and repair not in view
+        assert show(repo, check)["status"] == "done"
+        assert [e[1] for e in events() if e[0] == "start"] == [first, check]
+    finally:
+        p.close_terminal()
+
+
 def test_live_dashboard(base):
     repo = repo_at(base, "dashboard")
     held = ticket(repo, "External assignment")
@@ -904,45 +1047,34 @@ def test_live_dashboard(base):
     env = dict(os.environ, TERM="xterm-256color", TMUX_PANE="%1")
     p = TerminalSupervisor([BIN, "swarm", "2", "--supervise", "tmux", "--claude", "claude-haiku-5-5"],
                            cwd=repo, env=env, dashboard=True)
-    def resize(rows, cols):
-        fcntl.ioctl(p.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    resize(20, 100)
-    def frame(*markers):
-        data = b""
-        until = time.monotonic() + 8
-        while time.monotonic() < until:
-            if select.select([p.master], [], [], .2)[0]:
-                data += os.read(p.master, 65536)
-                raw = data.rsplit(b"\x1b[H", 1)[-1]
-                if b"\x1b[J" in raw:
-                    view = re.sub(rb"\x1b\[[0-9;]*[mKJ]", b"", raw).decode()
-                    if all(marker in view for marker in markers):
-                        return view
-        raise AssertionError(data[-2000:])
+    p.resize(20, 100)
     try:
-        view = frame("Running  1/2", "Haiku 5.5", "Waiting", "Queue  1", "Blocked")
+        view = p.frame("Running  1/2", "Haiku 5.5", "Waiting", "Queue  1", "Blocked", local, queued)
         assert "Ctrl-C stops dispatch" in view and "Ctrl-K cancels this swarm's workers" in view, view
         assert "no upstream" in view
         assert "external-worker" not in view and "External assignment" not in view
-        rows = view.split("could not open log window")[0]
+        rows = view.split("Queue  1")[0]
         assert local not in rows and queued not in rows and "0 failed" not in view
         assert re.search(r"pause dashboard +\d+s +Haiku 5\.5 +Waiting", view), view
-        assert view.count("pause dashboard") == 1 and "Finishing" not in view, view
+        assert rows.count("pause dashboard") == 1 and "Finishing" not in view, view
+        assert f"-> {local}  coding  waiting in this swarm  pause dashboard" in view, view
         assert "/tmp/" not in view and "assigned to" not in view
-        resize(9, 32)
-        view = frame("Running  1/2", "Blocked", "Ctrl-C drain", "Ctrl-K cancel")
-        assert local not in view and queued not in view
+        p.resize(9, 32)
+        view = p.frame("Running  1/2", "Blocked", local, "Ctrl-C drain", "Ctrl-K cancel")
+        assert local not in view.split("Queue  1")[0]
         assert re.search(r"pause dashboard +[1-9]\d*s", view), view
         for line in view.splitlines():
             assert sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in line) <= 32
         # The former shortcut must leave the running assignment and dispatch
         # intact so the supervisor can still start its dependent ticket.
         p.press(b"\x1c")
-        resize(20, 100)
+        p.resize(20, 100)
         gate.touch()
-        view = frame("2 done", "Waiting for tickets")
+        view = p.frame("2 done", "Claimed by other workers", "external-worker", held)
         assert "Queue  " not in view
         assert show(repo, queued)["status"] == "done"
+        run(repo, BIN, "done", held, "--token", show(repo, held)["claim_token"])
+        p.frame("2 done", "Waiting for tickets")
     finally:
         gate.touch()
         p.press(b"\x03")
@@ -1003,8 +1135,10 @@ def test_competing_supervisors(base):
 
 def test_watch_drain(base):
     repo = repo_at(base, "watch")
+    seed = ticket(repo, "initial job")
     p = subprocess.Popen([BIN, "swarm", "1"], cwd=repo, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
+        wait_for(lambda: show(repo, seed)["status"] == "done", "initial job never ran")
         time.sleep(2.4)
         assert p.poll() is None
         tid = ticket(repo, "hang")
@@ -1612,15 +1746,20 @@ if __name__ == "__main__":
             path.chmod(0o755)
         os.environ["PATH"] = str(base) + os.pathsep + os.environ["PATH"]
         install_pane_fixture(base)
-        for test in (test_native_sessions, test_native_full_access, test_claude_trust, test_claude_old_supervisor,
+        tests = (test_native_sessions, test_native_full_access, test_claude_trust, test_claude_old_supervisor,
                      test_desktop_sessions, test_rotation,
                      test_model_selection, test_full_access, test_model_preflight, test_failures, test_project_git_policy,
                      test_store_and_wait_states, test_dispatch_with_registered_worktree, test_dispatch_with_unavailable_upstream, test_terminal_helpers,
                      test_herdr_session_close, test_herdr_session_published, test_herdr_session_cap,
                      test_desktop_session_close, test_desktop_session_focused, test_desktop_session_slot,
                      test_desktop_session_cap, test_blocked_dependency, test_blocked_worker, test_waiting_workers,
-                     test_live_dashboard, test_shared_capacity, test_competing_supervisors, test_watch_drain,
-                     test_supervisor_keys, test_drain_finishing, test_cancel_finished, test_cancel_startup, test_cancel_ownership):
+                     test_blocked_start, test_blocked_dashboard, test_live_dashboard,
+                     test_shared_capacity, test_competing_supervisors, test_watch_drain,
+                     test_supervisor_keys, test_drain_finishing, test_cancel_finished, test_cancel_startup, test_cancel_ownership)
+        if sys.argv[2:]:
+            by_name = {test.__name__: test for test in tests}
+            tests = [by_name[name] for name in sys.argv[2:]]
+        for test in tests:
             os.environ["EVENTS"] = str(base / (test.__name__ + ".log"))
             test(base)
     print("Swarm integration tests passed")

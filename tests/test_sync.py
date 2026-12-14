@@ -172,6 +172,30 @@ def test_dispatch(base, dirty):
         assert git(repo, 'status', '--porcelain') == ''
 
 
+def test_launch_dependencies(base):
+    repo, other, first = checkout(base)
+    test = cli(other, 'add', '--title', 'Check the release', '--type', 'test', '--depends-on', '')['id']
+    cli(other, 'update', first, '--depends-on', test)
+    git(other, 'add', '.tickets', 'TICKETS.md')
+    blocked = commit(other, 'gated')
+    swarm = (BIN, 'swarm', '3', '--plain', '--once', '--worker', str(base / 'worker'))
+    # Inspection is local. Launch must refresh before deciding whether work exists.
+    before = snapshot(repo)
+    assert '1 ready' in run(repo, BIN, 'swarm', '--explain').stdout
+    assert snapshot(repo) == before
+    err = run(repo, *swarm, ok=False).stderr
+    assert 'cannot start coding' in err and first in err and test in err and 'ordinary tests' in err
+    assert git(repo, 'rev-parse', 'HEAD') == blocked and not (base / 'observations').exists()
+    assert not any('claimed' in line for line in cli(repo, 'show', first)['log'])
+    cli(other, 'done', test, '--note', 'Release checked')
+    git(other, 'add', '.tickets', 'TICKETS.md')
+    commit(other, 'ungated')
+    assert '0 ready' in run(repo, BIN, 'swarm', '--explain').stdout
+    run(repo, *swarm)
+    assert (base / 'observations').read_text().splitlines() == [first + ' ungated']
+    assert cli(repo, 'show', first)['status'] == 'done'
+
+
 def test_conflicts(base):
     repo, other, tid = checkout(base)
     cli(repo, 'comment', tid, 'local history')
@@ -234,7 +258,7 @@ if __name__ == '__main__':
     for role in ('AUTHOR', 'COMMITTER'):
         os.environ[f'GIT_{role}_NAME'] = 'Sync Test'
         os.environ[f'GIT_{role}_EMAIL'] = 'sync@example.invalid'
-    for test in (test_checkout, test_unavailable, test_conflicts, test_protected_files, test_untracked,
+    for test in (test_checkout, test_unavailable, test_launch_dependencies, test_conflicts, test_protected_files, test_untracked,
                  lambda p: test_dispatch(p, False), lambda p: test_dispatch(p, True)):
         with tempfile.TemporaryDirectory(prefix='agenticket sync ') as tmp:
             base = Path(tmp)

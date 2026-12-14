@@ -43,7 +43,53 @@ agenticket swarm 3 --herdr-desktop --codex gpt-6.1-terra:max --claude sonnet
 agenticket swarm 3 --tmux --omp openrouter/minimax/minimax-m4
 ```
 
-If you select multiple harnesses or models, the swarm uses each once per round in shuffled order.
+The selected queue needs **one ready ticket** to start, even with `--once`.
+After syncing the launch branch, Agenticket checks the queue before contacting
+a model or opening a terminal. If nothing can start, it exits with status 1
+and explains whether the queue is empty, every ticket is claimed, or work
+is waiting on prerequisites. A larger worker count is fine. If you select
+multiple harnesses or models, the swarm uses each once per round in shuffled order.
+
+### Find what is blocking work
+
+Read the current local queue without fetching, claiming work or opening a window.
+You can run these commands while a supervisor is working.
+
+```sh
+agenticket swarm --explain
+agenticket swarm --explain --test
+agenticket swarm --explain --test --isolated
+```
+
+In this example, a single unclaimed bug is holding up two ordinary tests.
+
+```console
+$ agenticket swarm --explain --test
+ordinary tests   0 ready   2 blocked   0 claimed
+All 2 blocked tickets depend on tk-123abc
+  tk-789abc  blocked, unclaimed  Check the export
+    -> tk-123abc  coding  ready, unclaimed  Repair export  (filed by tester)
+  tk-456abc  blocked, unclaimed  Sign off
+    -> tk-789abc  ordinary tests  blocked, unclaimed  Check the export  (filed by tester)
+Ready elsewhere   1 coding
+```
+
+Each arrow points to an unfinished prerequisite. Follow the arrows across
+queues to find the work that can proceed. In this example a coding worker
+can take `tk-123abc`. When a ticket is claimed, the report names its current
+worker. The handoff and filing credits describe earlier actions. Use
+`agenticket show ID` for the history, including who set the dependency list
+on new or updated tickets. Missing and cancelled prerequisites need review.
+
+After a swarm starts, it keeps watching even if every remaining ticket
+becomes blocked. The dashboard shows the blockers and work ready in other
+queues. On a short screen the first blocker and the number of others fit
+on one line. Use `--explain` to see the full list. Plain output reports
+changes as they happen. When a prerequisite closes, the supervisor can
+assign newly eligible work. A finite `--once` run exits after draining
+available work.
+
+### Choose workers
 
 Built-in workers run unattended with your account's full rights. Use a checkout you trust. Workers decide routine questions themselves and default to yes for setup within the ticket's scope. Use `--no-full-access` to keep the harness's configured approval policy and omit these instructions.
 
@@ -149,7 +195,7 @@ Dependencies live in the `depends_on:` header of `.tickets/<id>.md`. Legacy tick
 ### Separate coding and test workers
 
 `agenticket swarm 5 --claude --herdr-desktop` takes coding work.
-In a second terminal, `agenticket swarm 2 --test --claude --herdr-desktop`
+Once a test is ready, `agenticket swarm 2 --test --claude --herdr-desktop`
 runs up to two ready test tickets concurrently. Use `--once` to drain
 the selected queue and exit. Each worker has its own claim and worktree.
 

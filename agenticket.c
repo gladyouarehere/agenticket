@@ -635,6 +635,18 @@ static void ticket_append_log(Ticket *t, time_t now, const char *actor, const ch
     sb_append_char(&t->log, '\n');
 }
 
+static void ticket_log_dependencies(Ticket *t, time_t now, const char *actor, const char *action) {
+    StrBuf change = {0};
+    sb_append(&change, action);
+    for (size_t i = 0; i < t->deps.count; i++) {
+        sb_append(&change, i ? ", " : " ");
+        sb_append(&change, t->deps.items[i].id);
+    }
+    if (!t->deps.count) sb_append(&change, " (none)");
+    ticket_append_log(t, now, actor, change.data);
+    sb_free(&change);
+}
+
 static void ticket_record_handoff(Ticket *t, const char *reason) {
     copy_str(t->handoff_reason, sizeof(t->handoff_reason), reason);
     copy_str(t->handoff_by, sizeof(t->handoff_by), t->claimed_by);
@@ -1428,6 +1440,12 @@ static bool load_all_tickets(const char *dir, bool full, Ticket **out_list, size
     return true;
 }
 
+static const Ticket *ticket_by_id(const Ticket *list, size_t count, const char *id) {
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(list[i].id, id)) return &list[i];
+    return NULL;
+}
+
 /* Queue scans already have the effective statuses; individual commands read only their predecessors. */
 static void resolve_dependencies(const char *dir, Ticket *t, time_t now, const Ticket *list, size_t count) {
     char host[MAX_SMALL_LEN] = "";
@@ -1436,11 +1454,8 @@ static void resolve_dependencies(const char *dir, Ticket *t, time_t now, const T
         if (d->status) continue;
         d->status = "missing";
         if (list) {
-            for (size_t j = 0; j < count; j++) {
-                if (strcmp(list[j].id, d->id) != 0) continue;
-                d->status = status_to_str(ticket_effective_status(&list[j]));
-                break;
-            }
+            const Ticket *dep = ticket_by_id(list, count, d->id);
+            if (dep) d->status = status_to_str(ticket_effective_status(dep));
         } else {
             Ticket dep;
             if (load_ticket_file(dir, d->id, false, &dep)) {
@@ -2235,6 +2250,7 @@ static void print_usage(void) {
         "  claim      [<id> | --next]     Atomically claim a ticket with TTL lease\n"
         "  sync       [--base-only]       Fetch upstream and safely fast-forward the checkout\n"
         "  swarm      N [options]         Run up to N ticket workers in parallel\n"
+        "  swarm      --explain [--test [--isolated]]  Show local work, owners and blockers\n"
         "  workspace  <id> --token TOKEN  Register the current linked worktree branch\n"
         "  deps       <id> [--json]       List direct prerequisites and their statuses\n"
         "  heartbeat  <id> [options]      Extend lease TTL on a claimed ticket (alias: renew)\n"
@@ -2553,7 +2569,8 @@ static int cmd_add(const char *opt_dir, int argc, char **argv) {
     t.created_at = now;
     t.updated_at = now;
     t.status     = STATUS_OPEN;
-    ticket_append_log(&t, now, t.created_by, "created");
+    if (t.deps.count) ticket_log_dependencies(&t, now, t.created_by, "created with depends_on");
+    else ticket_append_log(&t, now, t.created_by, "created");
 
     bool saved = save_ticket_and_refresh(dir, &t);
     release_lock(lock_fd);
@@ -3801,7 +3818,13 @@ static int cmd_update(const char *opt_dir, int argc, char **argv) {
 
     time_t now = time(NULL);
     t.updated_at = now;
-    ticket_append_log(&t, now, actor, "updated");
+    if (deps_arg) {
+        const char *claim = getenv("AGENTICKET_CLAIM_TOKEN");
+        const char *agent = getenv("AGENTICKET_AGENT");
+        if (!by_arg && (!agent || !*agent) && claim && *claim && !strcmp(claim, t.claim_token))
+            copy_str(actor, sizeof(actor), t.claimed_by);
+        ticket_log_dependencies(&t, now, actor, "updated depends_on to");
+    } else ticket_append_log(&t, now, actor, "updated");
 
     bool saved = save_ticket_and_refresh(dir, &t);
     release_lock(lock_fd);
@@ -4365,14 +4388,15 @@ typedef struct SwJob {
 
 typedef struct {
     int limit, busy, active;
-    bool once, failed, dashboard, restricted, keyboard, cancel;
+    bool once, failed, dashboard, restricted, keyboard, cancel, explain;
     WorkerQueue queue;
     size_t completed, failures;
     char notice[MAX_PATH_BUF + MAX_FIELD_LEN];
     char base[65], tracking[65], sync[MAX_FIELD_LEN];
     double retry;
     const char *cli, *root, *branch, *store, *backend, *supervise;
-    const char *waiting, *desktop_space, *claude_dir, *worktree;
+    StrBuf waiting;
+    const char *desktop_space, *claude_dir, *worktree;
     const char *claude_env[6];
     char run_dir[MAX_PATH_BUF];
     SwWorker *workers;
@@ -4419,11 +4443,6 @@ static bool sw_worker(Swarm *s, const char *name, const char *selection, bool le
             level = suffix;
         }
     }
-    char *binary = sw_executable(name);
-    if (!binary) {
-        fprintf(stderr, "swarm: missing worker executable: %s\n", name);
-        return false;
-    }
     const char *label = *selection ? sw_fmt("%s:%s", name, selection) : name;
     const char *display = *selection ? label : sw_basename(name);
     if (!strcmp(name, "claude")) {
@@ -4451,7 +4470,7 @@ static bool sw_worker(Swarm *s, const char *name, const char *selection, bool le
         }
         if (*level) display = sw_fmt("%s / %s", display, level);
     }
-    s->workers[s->nworkers++] = (SwWorker){name, binary, model, level, label, display, title};
+    s->workers[s->nworkers++] = (SwWorker){name, NULL, model, level, label, display, title};
     return true;
 }
 
@@ -4474,7 +4493,10 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
             arg = sw_fmt("%.*s", (int)(value - arg), arg);
             value++;
         }
-        if (!strcmp(arg, "--test")) {
+        if (!strcmp(arg, "--explain")) {
+            if (value) return false;
+            s->explain = true;
+        } else if (!strcmp(arg, "--test")) {
             if (value) return false;
             test = true;
         } else if (!strcmp(arg, "--isolated")) {
@@ -4527,6 +4549,8 @@ static bool sw_parse(Swarm *s, int argc, char **argv, const char **dir) {
         return false;
     }
     s->queue = isolated ? QUEUE_ISOLATED : test ? QUEUE_TEST : QUEUE_CODE;
+    if (s->explain)
+        return !s->limit && !s->nworkers && !s->backend && !s->supervise && !mode && !access;
     return s->limit && (s->nworkers || sw_worker(s, "codex", "", false));
 }
 
@@ -6345,10 +6369,10 @@ static bool sw_launch(Swarm *s, const Ticket *t, const SwWorker *w, SwJob *job) 
     return true;
 }
 
-static bool sw_seen(const SwJob *list, const char *id) {
+static const SwJob *sw_find_job(const SwJob *list, const char *id) {
     for (; list; list = list->next)
-        if (!strcmp(list->id, id)) return true;
-    return false;
+        if (!strcmp(list->id, id)) return list;
+    return NULL;
 }
 
 static bool sw_reap(Swarm *s) {
@@ -6419,13 +6443,9 @@ static bool sw_reap(Swarm *s) {
 
 /* Only an explicit final handoff frees a live worker's open ticket. */
 static TicketStatus sw_job_status(const SwJob *job, const Ticket *list, size_t count, bool *blocked) {
-    *blocked = false;
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(list[i].id, job->id)) continue;
-        *blocked = sw_blocked(&list[i], job->assignment_id);
-        return ticket_effective_status(&list[i]);
-    }
-    return STATUS_OPEN;
+    const Ticket *t = ticket_by_id(list, count, job->id);
+    *blocked = t && sw_blocked(t, job->assignment_id);
+    return t ? ticket_effective_status(t) : STATUS_OPEN;
 }
 
 static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
@@ -6439,7 +6459,135 @@ static int sw_working(const Swarm *s, const Ticket *list, size_t count) {
 
 static bool sw_queued(const Swarm *s, const Ticket *t) {
     return ticket_queue(t) == s->queue && ticket_effective_status(t) == STATUS_OPEN &&
-           !sw_seen(s->jobs, t->id);
+           !sw_find_job(s->jobs, t->id);
+}
+
+static bool sw_snapshot(const Swarm *s, Ticket **list, size_t *count, time_t now) {
+    if (!load_all_tickets(s->store, false, list, count) && errno != ENOENT) {
+        perror(s->store);
+        return false;
+    }
+    char host[MAX_SMALL_LEN];
+    get_local_host_id(host, sizeof(host));
+    for (size_t i = 0; i < *count; i++)
+        ticket_eval_lease(&(*list)[i], now, host);
+    if (*count) qsort(*list, *count, sizeof(Ticket), compare_tickets_priority);
+    return true;
+}
+
+typedef struct {
+    int ready[QUEUE_ISOLATED + 1];
+    int blocked, review, held;
+    const Ticket **items;
+    size_t selected, total;
+    const char *cause;
+} SwQueue;
+
+/* Walk the unfinished graph once, including across queues. A shared
+ * prerequisite needs one explanation even when many tickets lead to it. */
+static void sw_trace(SwQueue *q, const Ticket *list, size_t count) {
+    bool *seen = sw_keep(calloc(count, sizeof(*seen)));
+    for (size_t i = 0; i < q->selected; i++) seen[q->items[i] - list] = true;
+    Dependencies roots = {0};
+    for (size_t i = 0; i < q->total; i++) {
+        const Ticket *t = q->items[i];
+        if (ticket_effective_status(t) != STATUS_OPEN) continue;
+        for (size_t j = 0; j < t->deps.count; j++) {
+            const Dependency *d = &t->deps.items[j];
+            if (!strcmp(d->status, "done")) continue;
+            const Ticket *dep = ticket_by_id(list, count, d->id);
+            if (dep && ticket_effective_status(dep) == STATUS_OPEN && !dependencies_done(dep)) {
+                if (!seen[dep - list]) {
+                    q->items[q->total++] = dep;
+                    seen[dep - list] = true;
+                }
+            } else if (!add_dependency(&roots, d->id, strlen(d->id))) {
+                perror("swarm prerequisites");
+                exit(1);
+            }
+        }
+    }
+    if (roots.count) {
+        StrBuf cause = {0};
+        sb_append(&cause, roots.count == 1 && q->blocked > 1 ?
+                  sw_fmt("All %d blocked tickets depend on ", q->blocked) : "Waiting on ");
+        for (size_t i = 0; i < roots.count; i++) {
+            if (i) sb_append(&cause, ", ");
+            sb_append(&cause, roots.items[i].id);
+        }
+        q->cause = sw_keep(cause.data);
+    } else q->cause = "No reachable prerequisite can run. Check the dependency graph for cycles.";
+    free(roots.items);
+}
+
+/* Describe the store after local claims, including work routed to other swarms.
+ * A live pane and a ticket set aside for review are not dispatch candidates. */
+static SwQueue sw_summary(const Swarm *s, Ticket *list, size_t count, time_t now) {
+    SwQueue q = {0};
+    if (count) q.items = sw_keep(calloc(count, sizeof(*q.items)));
+    for (size_t i = 0; i < count; i++) {
+        Ticket *t = &list[i];
+        TicketStatus status = ticket_effective_status(t);
+        if (!status_is_active(status)) continue;
+        if (status == STATUS_OPEN) resolve_dependencies(s->store, t, now, list, count);
+        /* A blocked handoff frees its slot while Herdr keeps the pane open.
+         * Surface its dependencies immediately, without dispatching it twice. */
+        const SwJob *job = sw_find_job(s->jobs, t->id);
+        if (job && (!sw_blocked(t, job->assignment_id) || dependencies_done(t))) continue;
+        WorkerQueue queue = ticket_queue(t);
+        if (queue == s->queue) q.items[q.selected++] = t;
+        if (status == STATUS_IN_PROGRESS) {
+            if (queue == s->queue) q.held++;
+        } else if (sw_find_job(s->skipped, t->id)) {
+            if (queue == s->queue) q.review++;
+        } else if (ticket_is_available(t)) q.ready[queue]++;
+        else if (queue == s->queue) q.blocked++;
+    }
+    q.total = q.selected;
+    if (q.blocked) sw_trace(&q, list, count);
+    return q;
+}
+
+static const char *sw_queue_name(WorkerQueue queue) {
+    return queue == QUEUE_CODE ? "coding" : queue == QUEUE_TEST ? "ordinary tests" : "isolated tests";
+}
+
+static const char *sw_elsewhere(const Swarm *s, const SwQueue *q) {
+    const char *other = "";
+    for (WorkerQueue queue = QUEUE_CODE; queue <= QUEUE_ISOLATED; queue++) {
+        if (queue == s->queue || !q->ready[queue]) continue;
+        other = sw_fmt("%s%s%d %s%s", other, *other ? ", " : "Ready elsewhere   ",
+                       q->ready[queue], sw_queue_name(queue),
+                       queue == QUEUE_ISOLATED ? " (dedicated runner)" : "");
+    }
+    return other;
+}
+
+static const char *sw_details_command(const Swarm *s) {
+    return s->queue == QUEUE_CODE ? "agenticket swarm --explain" :
+           s->queue == QUEUE_TEST ? "agenticket swarm --explain --test" :
+                                    "agenticket swarm --explain --test --isolated";
+}
+
+/* The dependency status cached before a claim can still say open. Look up
+ * the current owner in the same scan, never in another copy of the store. */
+static const char *sw_condition(const Swarm *s, const Ticket *t) {
+    if (!t) return "missing";
+    if (t->status == STATUS_CANCELLED) return "cancelled";
+    if (ticket_effective_status(t) == STATUS_IN_PROGRESS)
+        return sw_fmt("in progress by %s", *t->claimed_by ? t->claimed_by : "unknown");
+    const SwJob *job = sw_find_job(s->jobs, t->id);
+    if (job && !sw_blocked(t, job->assignment_id)) return "waiting in this swarm";
+    if (sw_find_job(s->skipped, t->id))
+        return !strcmp(t->handoff_reason, "blocked") ? "review blocked handoff" : "review worker failure";
+    if (!dependencies_done(t)) return "blocked, unclaimed";
+    return t->lease_expired ? "ready, expired claim" : "ready, unclaimed";
+}
+
+static const char *sw_prerequisite(const Swarm *s, const Dependency *d, const Ticket *dep) {
+    if (!dep) return sw_fmt("    -> %s  missing", d->id);
+    return sw_fmt("    -> %s  %s  %s  %s", d->id, sw_queue_name(ticket_queue(dep)),
+                  sw_condition(s, dep), dep->title);
 }
 
 static void sw_capacity(Swarm *s, int busy) {
@@ -6486,6 +6634,87 @@ static int sw_clip(StrBuf *out, const char *text, int width) {
     return used;
 }
 
+static void sw_report_line(StrBuf *out, const char *line) {
+    sw_clip(out, line, INT_MAX);
+    sb_append_char(out, '\n');
+}
+
+/* Keep arbitrary notes, claim tokens and host IDs out of the report. */
+static void sw_reasons(const Swarm *s, const SwQueue *q, const Ticket *list, size_t count, StrBuf *out) {
+    sw_report_line(out, sw_fmt("%s   %d ready   %d blocked   %d claimed%s", sw_queue_name(s->queue),
+                   q->ready[s->queue], q->blocked, q->held, q->review ? sw_fmt("   %d for review", q->review) : ""));
+    if (q->cause) sw_report_line(out, q->cause);
+    for (size_t i = 0; i < q->total; i++) {
+        const Ticket *t = q->items[i];
+        if (i == q->selected) sw_report_line(out, "Further prerequisites");
+        const char *handoff = ticket_effective_status(t) == STATUS_OPEN && *t->handoff_by ?
+                              sw_fmt("  (handed off by %s)", t->handoff_by) : "";
+        sw_report_line(out, sw_fmt("  %s  %s%s  %s", t->id, sw_condition(s, t), handoff, t->title));
+        if (ticket_effective_status(t) != STATUS_OPEN) continue;
+        for (size_t j = 0; j < t->deps.count; j++) {
+            const Dependency *d = &t->deps.items[j];
+            if (!strcmp(d->status, "done")) continue;
+            const Ticket *dep = ticket_by_id(list, count, d->id);
+            const char *line = sw_prerequisite(s, d, dep);
+            if (dep && *dep->created_by) line = sw_fmt("%s  (filed by %s)", line, dep->created_by);
+            sw_report_line(out, line);
+        }
+    }
+    const char *other = sw_elsewhere(s, q);
+    if (*other) sw_report_line(out, other);
+}
+
+static void sw_refuse_start(const Swarm *s, const SwQueue *q, const Ticket *list, size_t count) {
+    const char *why = q->blocked ? "No ticket is ready. Finish the prerequisites below." :
+                      q->held ? "Other workers have claimed every ticket." :
+                                "No open tickets in this queue.";
+    fprintf(stderr, "swarm: cannot start %s. %s\n", sw_queue_name(s->queue), why);
+    StrBuf report = {0};
+    sw_reasons(s, q, list, count, &report);
+    fputs(report.data, stderr);
+    sb_free(&report);
+}
+
+/* Check before resolving harnesses, creating a terminal or starting a keeper.
+ * The launch snapshot is advisory. Dispatch still checks every claim under lock. */
+static int sw_inspect_queue(const Swarm *s) {
+    Ticket *list = NULL;
+    size_t count = 0;
+    time_t now = time(NULL);
+    if (!sw_snapshot(s, &list, &count, now)) return 1;
+    SwQueue q = sw_summary(s, list, count, now);
+    bool refuse = !s->explain && !q.ready[s->queue];
+    if (s->explain) {
+        StrBuf report = {0};
+        sw_reasons(s, &q, list, count, &report);
+        fputs(report.data, stdout);
+        sb_free(&report);
+    } else if (refuse) {
+        if (s->retry) fprintf(stderr, "swarm: %s\n", s->sync);
+        sw_refuse_start(s, &q, list, count);
+    }
+    for (size_t i = 0; i < count; i++) ticket_free(&list[i]);
+    free(list);
+    return refuse ? 1 : 0;
+}
+
+static void sw_plain_wait(Swarm *s, const SwQueue *q, const Ticket *list, size_t count) {
+    StrBuf report = {0};
+    if (s->busy >= s->limit) {
+        if (!s->once) sw_report_line(&report, "swarm: All slots are in use. Waiting...");
+    } else if (s->once || q->blocked || q->review || q->held || q->ready[s->queue] || *sw_elsewhere(s, q)) {
+        if (q->blocked) sw_report_line(&report, "swarm: Open tickets are waiting for prerequisites.");
+        sw_reasons(s, q, list, count, &report);
+    } else {
+        sw_report_line(&report, s->queue == QUEUE_CODE ? "swarm: No open tickets. Waiting..." :
+                                                      "swarm: No open test tickets. Waiting...");
+    }
+    if (report.len && (!s->waiting.data || strcmp(s->waiting.data, report.data)))
+        fputs(report.data, stderr);
+    sb_free(&s->waiting);
+    s->waiting = report;
+}
+
 typedef struct {
     StrBuf output;
     int width, height, rows;
@@ -6526,21 +6755,55 @@ static const char *sw_controls(const Swarm *s, int width) {
                        : "Ctrl-C drain  Ctrl-K cancel";
 }
 
-static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
+static void sw_blocked_row(SwScreen *screen, const Swarm *s, const Ticket *t, const Ticket *list,
+                           size_t count, int title_width, int *extra) {
+    const Dependency *first = NULL;
+    size_t pending = 0;
+    for (size_t i = 0; i < t->deps.count; i++) {
+        const Dependency *d = &t->deps.items[i];
+        if (!strcmp(d->status, "done")) continue;
+        if (!first) first = d;
+        pending++;
+    }
+    if (!first) return;
+    const char *color = screen->color ? "\033[33m" : NULL;
+    if (pending <= (size_t)*extra) {
+        sw_task_row(screen, title_width, t->title, sw_fmt("Blocked  %s%s", t->id,
+                    *t->handoff_by ? sw_fmt("  from %s", t->handoff_by) : ""), color);
+        for (size_t i = 0; i < t->deps.count; i++) {
+            const Dependency *d = &t->deps.items[i];
+            if (!strcmp(d->status, "done")) continue;
+            sw_line(screen, sw_prerequisite(s, d, ticket_by_id(list, count, d->id)), NULL);
+            (*extra)--;
+        }
+        return;
+    }
+    /* A short screen must still identify the first blocker. */
+    const Ticket *dep = ticket_by_id(list, count, first->id);
+    const char *detail = sw_fmt("Blocked by %s%s  %s%s", first->id,
+                         pending > 1 ? sw_fmt(" +%zu", pending - 1) : "",
+                         dep ? sw_fmt("%s  ", sw_queue_name(ticket_queue(dep))) : "", sw_condition(s, dep));
+    int available = screen->width - (screen->width >= 42 ? 4 : 2);
+    int width = available - (screen->width >= 58 ? 40 : 23);
+    if (width < 4) sw_line(screen, detail, color);
+    else sw_task_row(screen, width < title_width ? width : title_width, t->title, detail, color);
+}
+
+static void sw_dashboard(Swarm *s, const SwQueue *q, const Ticket *list, size_t count, time_t now) {
     struct winsize size = {0};
     ioctl(STDERR_FILENO, TIOCGWINSZ, &size);
     SwScreen screen = {.width = size.ws_col ? size.ws_col : 80, .height = size.ws_row ? size.ws_row : 24,
                        .color = !getenv("NO_COLOR")};
     if (screen.width > 1) screen.width--; /* Avoid terminal autowrap at the last column. */
-    int running = s->active, queued = 0, title_width = 0;
+    int running = s->active, queued = q->ready[s->queue] + q->review + q->blocked, title_width = 0;
     int max_title = screen.width >= 42 ? screen.width - 24 : screen.width * 2 / 3;
     if (max_title > 56) max_title = 56;
     StrBuf measure = {0};
-    for (size_t i = 0; i < count; i++) {
-        if (!sw_queued(s, &list[i])) continue;
-        queued++;
+    for (size_t i = 0; i < q->selected; i++) {
+        const Ticket *t = q->items[i];
+        if (ticket_effective_status(t) != STATUS_OPEN) continue;
         measure.len = 0;
-        int n = sw_clip(&measure, list[i].title, max_title);
+        int n = sw_clip(&measure, t->title, max_title);
         if (n > title_width) title_width = n;
     }
     for (SwJob *job = s->jobs; job; job = job->next) {
@@ -6563,10 +6826,18 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     if (running) fixed++;
     if (queued) fixed++;
     if (roomy && running && queued) fixed++;
+    const char *other = s->busy < s->limit && !q->ready[s->queue] ? sw_elsewhere(s, q) : "";
+    bool details = roomy && (q->blocked || q->review || q->held);
+    if (details) fixed++;
+    bool stalled = q->cause && !q->ready[s->queue] && !s->busy && screen.height > fixed + 1;
+    if (stalled) fixed++;
+    if (*other && screen.height > fixed + 2) fixed++;
+    else other = "";
     int space = screen.height > fixed ? screen.height - fixed : 0;
     int active_rows = running < space ? running : space;
     if (queued && space > 1 && active_rows == space) active_rows--;
     int queue_rows = space - active_rows;
+    int extra = queue_rows > queued ? queue_rows - queued : 0;
 
     if (roomy) sw_line(&screen, "", NULL);
     if (running) sw_line(&screen, sw_fmt("Running  %d/%d%s", s->busy, s->limit, running > active_rows ?
@@ -6583,20 +6854,37 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
     }
 
     if (roomy && running && queued) sw_line(&screen, "", NULL);
-    if (queued) sw_line(&screen, sw_fmt("Queue  %d%s", queued, queued > queue_rows ?
-                       sw_fmt("   +%d more", queued - queue_rows) : ""), heading);
-    for (size_t i = 0; i < count && queue_rows; i++) {
-        Ticket *t = &list[i];
-        if (!sw_queued(s, t)) continue;
+    if (stalled) sw_line(&screen, q->cause, screen.color ? "\033[33m" : NULL);
+    if (queued) sw_line(&screen, sw_fmt("Queue  %d%s   %d ready%s%s", queued, queued > queue_rows ?
+                       sw_fmt("   +%d more", queued - queue_rows) : "", q->ready[s->queue],
+                       q->blocked ? sw_fmt("   %d blocked", q->blocked) : "",
+                       q->review ? sw_fmt("   %d for review", q->review) : ""), heading);
+    for (size_t i = 0; i < q->selected && queue_rows; i++) {
+        const Ticket *t = q->items[i];
+        if (ticket_effective_status(t) != STATUS_OPEN) continue;
         queue_rows--;
-        resolve_dependencies(s->store, t, now, list, count);
-        const char *state = sw_seen(s->skipped, t->id) ? "Review" : !dependencies_done(t) ? "Blocked"
+        bool review = sw_find_job(s->skipped, t->id) != NULL;
+        if (!review && !dependencies_done(t)) {
+            sw_blocked_row(&screen, s, t, list, count, title_width, &extra);
+            continue;
+        }
+        const char *state = review ? sw_fmt("Review  %s  %s", t->id,
+                                   !strcmp(t->handoff_reason, "blocked") ? "blocked handoff" : "worker failure")
                           : t->workspace_branch[0] || t->lease_expired ? "Handoff" : "Ready";
         const char *color = !strcmp(state, "Ready") ? "\033[32m" : "\033[33m";
         sw_task_row(&screen, title_width, t->title, state, screen.color ? color : NULL);
     }
-    if (!queued && !running) sw_line(&screen, "Waiting for tickets", NULL);
+    if (!queued && !running && q->held) {
+        sw_line(&screen, sw_fmt("Claimed by other workers  %d", q->held), heading);
+        for (size_t i = 0; i < q->selected && space > 1; i++) {
+            const Ticket *t = q->items[i];
+            sw_line(&screen, sw_fmt("  %s  %s  %s", t->id, t->claimed_by, t->title), NULL);
+            space--;
+        }
+    } else if (!queued && !running) sw_line(&screen, "Waiting for tickets", NULL);
     if (roomy) sw_line(&screen, "", NULL);
+    if (*other) sw_line(&screen, other, NULL);
+    if (details) sw_line(&screen, sw_details_command(s), NULL);
     if (s->notice[0]) sw_line(&screen, s->notice, screen.color ? "\033[33m" : NULL);
     sw_line(&screen, sw_controls(s, screen.width), NULL);
     sb_append(&screen.output, "\033[J");
@@ -6607,7 +6895,7 @@ static void sw_dashboard(Swarm *s, Ticket *list, size_t count, time_t now) {
 /* Check the network at startup, before a batch of claims and on completion.
  * While waiting, only check the local tracking ref. A publish from a still
  * open pane can advance it after that pane has already freed its slot. */
-static bool sw_refresh(Swarm *s) {
+static bool sw_refresh(Swarm *s, bool announce) {
     SyncResult r = sync_resolve(s->root, s->branch, true);
     if (!r.base && r.offline_base) {
         /* Preserve offline operation for a branch that has never been fetched. */
@@ -6615,7 +6903,7 @@ static bool sw_refresh(Swarm *s) {
         r.status = sw_fmt("%s, no tracking ref, using local %.10s", r.status, r.base);
     }
     const char *status = r.base ? r.status : sw_fmt("dispatch paused: %s", r.status);
-    if (!s->dashboard && strcmp(s->sync, status)) sw_event(s, "%s", status);
+    if (announce && !s->dashboard && strcmp(s->sync, status)) sw_event(s, "%s", status);
     copy_str(s->sync, sizeof(s->sync), status);
     copy_str(s->base, sizeof(s->base), r.base ? r.base : "");
     copy_str(s->tracking, sizeof(s->tracking), r.tip ? r.tip : "");
@@ -6642,42 +6930,34 @@ static bool sw_stopping(Swarm *s) {
     return sw_stop || s->cancel;
 }
 
-static bool sw_scan(Swarm *s, bool refresh) {
-    if (!refresh && s->retry && sw_now() >= s->retry) refresh = true;
-    if (!refresh && s->tracking[0] && !s->retry) {
+typedef enum { SW_START, SW_POLL, SW_FETCH } SwScan;
+
+static bool sw_scan(Swarm *s, SwScan mode) {
+    /* Startup has already refreshed this checkout before opening the UI. */
+    if (mode == SW_POLL && s->retry && sw_now() >= s->retry) mode = SW_FETCH;
+    if (mode == SW_POLL && s->tracking[0] && !s->retry) {
         const char *tracked = sw_capture(s->root, SW_ARGS("git", "rev-parse", "--verify", "@{upstream}"), true);
-        if (tracked && strcmp(tracked, s->tracking)) refresh = true;
+        if (tracked && strcmp(tracked, s->tracking)) mode = SW_FETCH;
     }
-    if (refresh && !sw_refresh(s) && s->once) return false;
+    if (mode == SW_FETCH && !sw_refresh(s, true) && s->once) return false;
 
     Ticket *list = NULL;
     size_t count = 0;
-    if (!load_all_tickets(s->store, false, &list, &count) && errno != ENOENT) {
-        perror(s->store);
-        return false;
-    }
     time_t now = time(NULL);
-    char host[MAX_SMALL_LEN];
-    get_local_host_id(host, sizeof(host));
-    size_t open = 0;
+    if (!sw_snapshot(s, &list, &count, now)) return false;
     bool ok = true;
-    for (size_t i = 0; i < count; i++) {
-        ticket_eval_lease(&list[i], now, host);
-        if (sw_queued(s, &list[i])) open++;
-    }
     sw_capacity(s, sw_working(s, list, count));
-    if (count) qsort(list, count, sizeof(*list), compare_tickets_priority);
     for (size_t i = 0; i < count && s->busy < s->limit && !sw_stop; i++) {
         Ticket *t = &list[i];
-        if (!sw_queued(s, t) || sw_seen(s->skipped, t->id)) continue;
+        if (!sw_queued(s, t) || sw_find_job(s->skipped, t->id)) continue;
         resolve_dependencies(s->store, t, now, list, count);
         if (!ticket_is_available(t)) continue;
         if (!s->base[0] || sw_stopping(s)) break;
-        if (!refresh) {
+        if (mode == SW_POLL) {
             /* The fetch may change the queue. Read it again before claiming. */
             for (size_t j = 0; j < count; j++) ticket_free(&list[j]);
             free(list);
-            return sw_scan(s, true);
+            return sw_scan(s, SW_FETCH);
         }
         SwJob *job = calloc(1, sizeof(*job));
         if (!job) {
@@ -6700,15 +6980,21 @@ static bool sw_scan(Swarm *s, bool refresh) {
             Ticket current;
             bool loaded = load_ticket_file(s->store, t->id, false, &current);
             if (loaded) {
+                char host[MAX_SMALL_LEN];
+                get_local_host_id(host, sizeof(host));
                 ticket_eval_lease(&current, time(NULL), host);
                 resolve_dependencies(s->store, &current, time(NULL), NULL, 0);
             }
             bool available = loaded && ticket_queue(&current) == s->queue && ticket_is_available(&current);
-            ticket_free(&current);
             if (available) {
+                ticket_free(&current);
                 ok = false;
                 break;
             }
+            if (loaded) {
+                ticket_free(t);
+                *t = current;
+            } else ticket_free(&current);
             continue;
         }
         copy_str(job->token, sizeof(job->token), claimed.claim_token);
@@ -6733,20 +7019,21 @@ static bool sw_scan(Swarm *s, bool refresh) {
             s->jobs = job;
             s->active++;
             sw_capacity(s, s->busy + 1);
-            open--;
             continue;
         }
         s->failed = true;
         job->next = s->skipped;
         s->skipped = job;
     }
-    const char *state = s->busy >= s->limit ? "All slots are in use. Waiting..."
-                        : !open          ? (s->queue != QUEUE_CODE ? "No open test tickets. Waiting..." : "No open tickets. Waiting...")
-                                         : "Open tickets are waiting for prerequisites.";
-    if (!s->dashboard && !s->once && !sw_stop && !s->cancel && (!s->waiting || strcmp(s->waiting, state)))
-        fprintf(stderr, "swarm: %s\n", state);
-    s->waiting = state;
-    if (s->dashboard && ok) sw_dashboard(s, list, count, time(NULL));
+    if (ok && !sw_stop && !s->cancel) {
+        SwQueue q = sw_summary(s, list, count, now);
+        if (mode == SW_START && !s->active && !s->failed && !q.ready[s->queue]) {
+            /* A competing supervisor can win the last claim during setup. */
+            sw_refuse_start(s, &q, list, count);
+            ok = false;
+        } else if (s->dashboard) sw_dashboard(s, &q, list, count, time(NULL));
+        else sw_plain_wait(s, &q, list, count);
+    }
     for (size_t i = 0; i < count; i++)
         ticket_free(&list[i]);
     free(list);
@@ -6792,22 +7079,23 @@ static int sw_dispatch(Swarm *s) {
     s->keyboard = sw_keyboard(&saved);
     const char *term = getenv("TERM");
     s->dashboard = s->supervise && isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
-    if (s->dashboard) {
-        setlocale(LC_CTYPE, "");
-    } else {
+    if (!s->dashboard) {
         fprintf(stderr, "swarm: dispatching from %s on %s | limit %d%s | %s\n",
                 s->root, *s->branch ? s->branch : "detached HEAD", s->limit,
                 s->queue == QUEUE_ISOLATED ? " | isolated tests only" :
                 s->queue == QUEUE_TEST ? " | tests only" : "", sw_controls(s, INT_MAX));
+        sw_event(s, "%s", s->sync);
     }
     int ticks = 0;
+    bool first = true;
     while (!sw_stopping(s)) {
         bool ended = sw_reap(s);
         /* Scan even with every slot taken: a finished ticket frees its slot
          * before the worker's session closes. */
         if (!ticks || ended) {
             SwAlloc *mark = sw_allocations;
-            bool ok = sw_scan(s, !s->sync[0] || ended);
+            bool ok = sw_scan(s, first ? SW_START : ended ? SW_FETCH : SW_POLL);
+            first = false;
             sw_clear(mark);
             if (!ok) {
                 s->failed = true;
@@ -6842,6 +7130,7 @@ static int sw_dispatch(Swarm *s) {
         s->skipped = j->next;
         free(j);
     }
+    sb_free(&s->waiting);
     if (s->cancel) return 130;
     return sw_stop ? 128 + sw_stop : (int)s->failed;
 }
@@ -6867,13 +7156,16 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
                  "                         [--antigravity [MODEL[:LEVEL]]] (alias: --agy)\n"
                  "                         [--worker PATH[:MODEL]] [--dir PATH]\n"
                  "                         [--herdr | --herdr-desktop | --tmux | --plain] [--once]\n"
-                 "                         [--test [--isolated]] [--no-full-access]\n\n"
+                 "                         [--test [--isolated]] [--no-full-access]\n"
+                 "       agenticket swarm --explain [--test [--isolated]]\n\n"
+                 "Explain the local queue, owners and unfinished prerequisites without dispatch or fetch.\n"
                  "Default swarms skip tests. --test takes ordinary --type test tickets.\n"
                  "--test --isolated takes only tests tagged isolated. Run it on a dedicated machine.\n"
                  "Keep up to N workers active in this swarm. Repeat harness flags to mix models.\n"
                  "Fetch upstream before dispatch, fast-forward when safe and pin AGENTICKET_BASE.\n"
                  "A waiting worker holds its slot until it exits or its ticket closes.\n"
-                 "Each cycle shuffles the selected workers. Idle dispatch waits for new tickets.\n"
+                 "A launch needs one ready ticket. A running swarm waits and explains blockers.\n"
+                 "Each cycle shuffles the selected workers.\n"
                  "In the supervisor, Ctrl-C stops dispatch and lets workers finish.\n"
                  "Ctrl-K cancels this swarm's workers and returns their unfinished tickets.\n"
                  "Keys in a worker tab go to that agent. --once drains ready work.\n"
@@ -6888,7 +7180,7 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
     s.busy = -1;
     if (!sw_parse(&s, argc, argv, &dir)) {
         fprintf(stderr,
-                "swarm: expected a positive worker count and valid options (see agenticket swarm --help)\n");
+                "swarm: expected a positive worker count or --explain and valid options (see agenticket swarm --help)\n");
         return 2;
     }
     s.cli = sw_executable(program);
@@ -6903,6 +7195,25 @@ static int cmd_swarm(const char *program, const char *dir, int argc, char **argv
     if (dir && *dir && !sw_matches(sw_resolve_store(dir), sw_resolve_store(s.store))) {
         fprintf(stderr, "swarm: use the shared Git checkout's .tickets store\n");
         return 1;
+    }
+    setlocale(LC_CTYPE, "");
+    if (s.explain) return sw_inspect_queue(&s);
+    SwAlloc *mark = sw_allocations;
+    bool synced = sw_refresh(&s, false);
+    int refused = sw_inspect_queue(&s);
+    sw_clear(mark);
+    if (refused) return refused;
+    if (!synced && s.once) {
+        fprintf(stderr, "swarm: %s\n", s.sync);
+        return 1;
+    }
+    for (size_t i = 0; i < s.nworkers; i++) {
+        SwWorker *w = &s.workers[i];
+        w->binary = sw_executable(w->name);
+        if (!w->binary) {
+            fprintf(stderr, "swarm: missing worker executable: %s\n", w->name);
+            return 2;
+        }
     }
     /* A mux re-enters this command with --supervise after the caller has
      * checked its entire selection, before any window or claim exists. */
